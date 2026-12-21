@@ -1,0 +1,7 @@
+id = "retry-preserve-zero"
+text = "Explicit zero continues to disable retries."
+
+[[cases]]
+case_id = "retry-zero"
+args = [0]
+expect = 0

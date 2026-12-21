@@ -1,12 +1,12 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use blindhunk_core::report::{ExitKind, ExitState};
+use blindhunk_core::report::{ErrorClass, ExitKind, ExitState};
 use tempfile::TempDir;
 
 use super::cancel;
@@ -35,6 +35,56 @@ pub struct RunOutcome {
 
 pub fn work_dir() -> io::Result<TempDir> {
     tempfile::Builder::new().prefix("bh-work-").tempdir()
+}
+
+/// The repository root this binary was built from; remedies name it as the required cwd.
+pub fn checkout_root() -> PathBuf {
+    let raw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    raw.canonicalize().unwrap_or(raw)
+}
+
+/// `reason` plus the exact provisioning `action`, anchored at the checkout root.
+pub fn remedy(reason: &str, action: &str) -> String {
+    format!(
+        "{reason}; from the checkout root {}, {action}",
+        checkout_root().display()
+    )
+}
+
+/// A work directory pre-filled with `files` (relative path, text); every path must stay inside it.
+pub fn stage(files: &[(&str, &str)]) -> Result<TempDir, String> {
+    let io = |e: io::Error| format!("cannot prepare the work directory: {e}");
+    if let Some((rel, _)) = files.iter().find(|(rel, _)| {
+        !Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    }) {
+        return Err(format!(
+            "refusing to stage `{rel}` outside the work directory"
+        ));
+    }
+    let work = work_dir().map_err(io)?;
+    for (rel, text) in files {
+        let path = work.path().join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        fs::write(&path, text).map_err(io)?;
+    }
+    Ok(work)
+}
+
+/// The error class a run's exit state forces before any output is read.
+pub fn forced(outcome: &RunOutcome) -> Option<ErrorClass> {
+    if outcome.oversized {
+        return Some(ErrorClass::Protocol);
+    }
+    match outcome.exit.kind {
+        ExitKind::Cancelled => Some(ErrorClass::Cancelled),
+        ExitKind::Timeout => Some(ErrorClass::Timeout),
+        ExitKind::Signaled => Some(ErrorClass::NonAssertionFailure),
+        _ => None,
+    }
 }
 
 /// The only environment a child sees; `-I` makes `PYTHON*` variables irrelevant.
@@ -291,6 +341,18 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let text = format!("{}/a {}/b", real.display(), link.display());
         assert_eq!(rewrite(&text, &link), "{work}/a {work}/b");
+    }
+
+    #[test]
+    fn stage_rejects_paths_that_leave_the_work_dir() {
+        for rel in ["../x", "/abs", "a/../../x", "./x"] {
+            assert!(stage(&[(rel, "t")]).is_err(), "{rel}");
+        }
+        let work = stage(&[("a/b.txt", "t")]).unwrap();
+        assert_eq!(
+            fs::read_to_string(work.path().join("a/b.txt")).unwrap(),
+            "t"
+        );
     }
 
     #[test]

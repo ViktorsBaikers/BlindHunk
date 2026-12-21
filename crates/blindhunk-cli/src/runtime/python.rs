@@ -76,8 +76,6 @@ fn unsupported(production: &str, suite: Option<&str>) -> Observation {
 
 #[cfg(unix)]
 mod imp {
-    use std::fs;
-    use std::io;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -87,9 +85,11 @@ mod imp {
     use serde_json::Value;
 
     use super::Python;
-    use crate::fixture::{self, Fixture, Source};
+    use crate::fixture::{Fixture, Source};
     use crate::runtime::runner::{self, CaseOutcome, Invocation, RunOutcome};
-    use crate::runtime::{ProbeResult, blank, cancel, cancelled, finish, unmeasured};
+    use crate::runtime::{
+        ProbeResult, blank, cancel, cancelled, failed, finish, probe_failed, probe_outputs,
+    };
 
     const TIMEOUT: Duration = Duration::from_secs(60);
     const UV: &str = "uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv -r fixtures/retry/python/requirements-dev.txt";
@@ -104,15 +104,12 @@ mod imp {
         timeout: Duration,
     }
 
-    fn checkout_root() -> PathBuf {
-        let raw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        raw.canonicalize().unwrap_or(raw)
-    }
-
     fn remedy(reason: &str) -> String {
-        format!(
-            "{reason}; from the checkout root {root}, provision the runner with `{UV}` (without uv: `{PIP}`), or set BLINDHUNK_PYTHON to an interpreter that has pytest installed",
-            root = checkout_root().display()
+        runner::remedy(
+            reason,
+            &format!(
+                "provision the runner with `{UV}` (without uv: `{PIP}`), or set BLINDHUNK_PYTHON to an interpreter that has pytest installed"
+            ),
         )
     }
 
@@ -126,7 +123,7 @@ mod imp {
             (None, Some(path)) => {
                 std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(path))
             }
-            (None, None) => checkout_root().join("fixtures/retry/python/.venv/bin/python"),
+            (None, None) => runner::checkout_root().join("fixtures/retry/python/.venv/bin/python"),
         };
         if !python.is_file() {
             return Err(remedy(&format!(
@@ -183,27 +180,7 @@ mod imp {
     }
 
     fn asset(name: &str) -> Option<&'static str> {
-        let key = format!("python/{name}");
-        let (_, bytes) = fixture::embedded().iter().find(|(k, _)| *k == key)?;
-        std::str::from_utf8(bytes).ok()
-    }
-
-    fn stage(files: &[(&str, &str)]) -> Result<tempfile::TempDir, String> {
-        let io = |e: io::Error| format!("cannot prepare the work directory: {e}");
-        let work = runner::work_dir().map_err(io)?;
-        for (rel, text) in files {
-            let path = work.path().join(rel);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(io)?;
-            }
-            fs::write(&path, text).map_err(io)?;
-        }
-        Ok(work)
-    }
-
-    fn failed(mut obs: Observation, class: ErrorClass, remedy: String) -> Observation {
-        obs.remedy = Some(remedy);
-        finish(obs, Some(class))
+        crate::runtime::asset("python", name)
     }
 
     fn execute(
@@ -231,19 +208,6 @@ mod imp {
         obs.exit_state = outcome.exit.clone();
         obs.duration_ms = outcome.duration_ms;
         Ok(outcome)
-    }
-
-    /// The error class a run's exit state forces before any output is read.
-    fn forced(outcome: &RunOutcome) -> Option<ErrorClass> {
-        if outcome.oversized {
-            return Some(ErrorClass::Protocol);
-        }
-        match outcome.exit.kind {
-            ExitKind::Cancelled => Some(ErrorClass::Cancelled),
-            ExitKind::Timeout => Some(ErrorClass::Timeout),
-            ExitKind::Signaled => Some(ErrorClass::NonAssertionFailure),
-            _ => None,
-        }
     }
 
     fn is_ident(s: &str) -> bool {
@@ -320,7 +284,7 @@ mod imp {
                 "embedded pytest.ini is missing".into(),
             );
         };
-        let work = match stage(&[
+        let work = match runner::stage(&[
             ("pytest.ini", ini),
             (&fx.source_path, &production.text),
             (&fx.suite_path, &suite.text),
@@ -342,7 +306,7 @@ mod imp {
             Ok(o) => o,
             Err(e) => return failed(obs, ErrorClass::Internal, e),
         };
-        let class = match forced(&outcome) {
+        let class = match runner::forced(&outcome) {
             Some(ErrorClass::Cancelled) => return cancelled(&production.name, Some(&suite.name)),
             Some(class) => Some(class),
             None => classify(&mut obs, fx, &outcome, &junit, work.path()),
@@ -402,23 +366,6 @@ mod imp {
         }
     }
 
-    fn unavailable_probe(
-        mut obs: Observation,
-        production: &str,
-        inputs: usize,
-        remedy: &str,
-    ) -> ProbeResult {
-        obs.remedy = Some(remedy.to_owned());
-        ProbeResult {
-            observation: finish(obs, Some(ErrorClass::RunnerUnavailable)),
-            outputs: vec![None; inputs],
-            coverage: unmeasured(
-                production,
-                "coverage not measured: python runner unavailable",
-            ),
-        }
-    }
-
     fn broken(
         obs: Observation,
         production: &str,
@@ -426,11 +373,8 @@ mod imp {
         class: ErrorClass,
         why: String,
     ) -> ProbeResult {
-        ProbeResult {
-            observation: failed(obs, class, why.clone()),
-            outputs: vec![None; inputs],
-            coverage: unmeasured(production, &format!("coverage not measured: {why}")),
-        }
+        let reason = format!("coverage not measured: {why}");
+        probe_failed(obs, production, inputs, class, why, &reason)
     }
 
     pub fn probe(
@@ -454,7 +398,15 @@ mod imp {
                 if cancel::requested() {
                     return crate::runtime::cancelled_probe(&production.name, count);
                 }
-                return unavailable_probe(obs, &production.name, count, r);
+                let reason = "coverage not measured: python runner unavailable";
+                return probe_failed(
+                    obs,
+                    &production.name,
+                    count,
+                    ErrorClass::RunnerUnavailable,
+                    r.clone(),
+                    reason,
+                );
             }
         };
         let Some(probe_py) = asset("probe.py") else {
@@ -467,7 +419,7 @@ mod imp {
             );
         };
         let inputs_json = Value::from(inputs.to_vec()).to_string();
-        let work = match stage(&[
+        let work = match runner::stage(&[
             ("probe.py", probe_py),
             (&fx.source_path, &production.text),
             ("inputs.json", &inputs_json),
@@ -485,7 +437,7 @@ mod imp {
             Ok(o) => o,
             Err(e) => return broken(obs, &production.name, count, ErrorClass::Internal, e),
         };
-        if let Some(class) = forced(&outcome) {
+        if let Some(class) = runner::forced(&outcome) {
             if class == ErrorClass::Cancelled {
                 return crate::runtime::cancelled_probe(&production.name, count);
             }
@@ -528,26 +480,15 @@ mod imp {
                 "probe JSON has the wrong shape".into(),
             );
         };
-        let outputs: Vec<Option<Value>> = results
-            .iter()
-            .map(|r| (r["ok"] == true).then(|| r["value"].clone()))
-            .collect();
-        obs.tests_collected = count as u32;
-        obs.tests_passed = outputs.iter().flatten().count() as u32;
-        let class =
-            (outputs.iter().any(Option::is_none)).then_some(ErrorClass::NonAssertionFailure);
-        ProbeResult {
-            observation: finish(obs, class),
-            outputs,
-            coverage: Coverage {
-                production: production.name.clone(),
-                status: CoverageStatus::Measured,
-                numerator: Some(executed as u32),
-                denominator: Some(total as u32),
-                unit: CoverageUnit::ExecutableBodyLines,
-                reason: None,
-            },
-        }
+        let coverage = Coverage {
+            production: production.name.clone(),
+            status: CoverageStatus::Measured,
+            numerator: Some(executed as u32),
+            denominator: Some(total as u32),
+            unit: CoverageUnit::ExecutableBodyLines,
+            reason: None,
+        };
+        probe_outputs(obs, results, coverage)
     }
 
     #[cfg(test)]

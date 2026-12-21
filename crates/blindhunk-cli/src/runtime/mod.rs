@@ -30,7 +30,7 @@ pub fn registry(kind: RuntimeKind) -> Box<dyn Runtime> {
     match kind {
         RuntimeKind::NativeBuiltin => Box::new(native::Native),
         RuntimeKind::PythonPytest => Box::new(python::Python::default()),
-        RuntimeKind::TypescriptVitest => Box::new(typescript::Typescript),
+        RuntimeKind::TypescriptVitest => Box::new(typescript::Typescript::default()),
     }
 }
 
@@ -135,5 +135,57 @@ pub fn unavailable_probe(
         observation: unavailable(production, None, kind, reason),
         outputs: vec![None; inputs],
         coverage: unmeasured(production, reason),
+    }
+}
+
+/// The text of an embedded fixture file `<dir>/<name>`, if present and UTF-8.
+#[cfg(unix)]
+pub fn asset(dir: &str, name: &str) -> Option<&'static str> {
+    let key = format!("{dir}/{name}");
+    let (_, bytes) = crate::fixture::embedded().iter().find(|(k, _)| *k == key)?;
+    std::str::from_utf8(bytes).ok()
+}
+
+/// `obs` ended in `class` with `remedy` explaining it.
+#[cfg(unix)]
+pub fn failed(mut obs: Observation, class: ErrorClass, remedy: String) -> Observation {
+    obs.remedy = Some(remedy);
+    finish(obs, Some(class))
+}
+
+/// A probe that produced no outputs; coverage is unmeasured for `coverage_reason`.
+#[cfg(unix)]
+pub fn probe_failed(
+    obs: Observation,
+    production: &str,
+    inputs: usize,
+    class: ErrorClass,
+    remedy: String,
+    coverage_reason: &str,
+) -> ProbeResult {
+    ProbeResult {
+        observation: failed(obs, class, remedy),
+        outputs: vec![None; inputs],
+        coverage: unmeasured(production, coverage_reason),
+    }
+}
+
+/// Probe results from the harness `{ok, value}` entries, one per input.
+#[cfg(unix)]
+pub fn probe_outputs(mut obs: Observation, results: &[Value], coverage: Coverage) -> ProbeResult {
+    let outputs: Vec<Option<Value>> = results
+        .iter()
+        .map(|r| (r["ok"] == true).then(|| r["value"].clone()))
+        .collect();
+    obs.tests_collected = results.len() as u32;
+    obs.tests_passed = outputs.iter().flatten().count() as u32;
+    let class = outputs
+        .iter()
+        .any(Option::is_none)
+        .then_some(ErrorClass::NonAssertionFailure);
+    ProbeResult {
+        observation: finish(obs, class),
+        outputs,
+        coverage,
     }
 }

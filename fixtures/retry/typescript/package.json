@@ -1,0 +1,8 @@
+{
+  "name": "blindhunk-retry-typescript-fixture",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "vitest": "5.1.2"
+  }
+}
