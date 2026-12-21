@@ -122,7 +122,15 @@ fn trusted_local_probe_sees_only_allowlist_and_scratch_home() {
             (Cap::WallTime, 60_000, CapStatus::Enforced),
             (Cap::Stdout, 1 << 20, CapStatus::Enforced),
             (Cap::Stderr, 1 << 20, CapStatus::Enforced),
+            (Cap::ScratchBytes, 256 << 20, CapStatus::Detected),
+            (Cap::ScratchFiles, 10_000, CapStatus::Detected),
+            (Cap::FileSize, 256 << 20, CapStatus::Enforced),
+            (Cap::Memory, 2 << 30, CapStatus::Detected),
+            (Cap::Processes, 256, CapStatus::Detected),
             (Cap::CpuTime, 60_000, CapStatus::Enforced),
+            (Cap::CpuRate, 2, CapStatus::NotEnforced),
+            (Cap::ArtifactCount, 64, CapStatus::Enforced),
+            (Cap::ArtifactBytes, 256 << 20, CapStatus::Enforced),
         ]
     );
     assert!(empty_dir(&temp_root));
@@ -412,7 +420,8 @@ fn scratch_is_private_and_removed() {
     );
     assert!(empty_dir(&temp_root));
 
-    // A child that makes unreadable subdirectories cannot make the scratch outlive the run.
+    // A child that makes unreadable subdirectories cannot make the scratch outlive the run, and
+    // keeps its own exit.
     let r = execute(
         &sh("mkdir -p a/b; echo x > a/b/f; chmod 000 a/b a"),
         &context(&temp_root, Vec::new()),
@@ -679,7 +688,9 @@ fn wall_cap_times_out_and_term_gets_a_clean_exit_grace() {
     ));
     let r = execute(&p, &ctx);
     assert_eq!(r.termination, Termination::Cancelled);
-    assert_eq!(text(&r), "clean-exit\n");
+    // Stdout only: the shell may add its own `Terminated` job notice on stderr when it reaps the
+    // background `sleep` that the same TERM killed.
+    assert_eq!(String::from_utf8_lossy(&r.stdout), "clean-exit\n");
     assert_eq!(
         [survivors(&mark(401)), survivors(&mark(402))].concat(),
         Vec::<u32>::new()
@@ -714,6 +725,27 @@ fn concurrent_runs_with_failing_journals_both_end_in_errors() {
                 });
             }
         });
+    }
+    assert!(empty_dir(&temp_root));
+}
+
+/// `RLIMIT_CPU` works in whole seconds (SIGXCPU at `secs`, SIGKILL at `secs + 1`), so a cap of a
+/// few hundred milliseconds does not make an idle process's SIGKILL a cap death.
+#[test]
+fn a_short_cpu_cap_does_not_turn_every_sigkill_into_a_cap_death() {
+    let _watchdog = support::watchdog();
+    let (_tmp, dir) = canonical_tmp();
+    let temp_root = dir.join("temp");
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let ctx = context(&temp_root, Vec::new());
+    for (script, want) in [
+        ("kill -9 $$", Termination::Signaled(9)),
+        ("sh -c 'kill -9 $$'; exit $?", Termination::Exited(137)),
+        ("sh -c 'kill -24 $$'; exit $?", Termination::Exited(152)),
+    ] {
+        let mut p = sh(script);
+        p.caps.cpu_time = Duration::from_millis(200);
+        assert_eq!(execute(&p, &ctx).termination, want, "{script}");
     }
     assert!(empty_dir(&temp_root));
 }

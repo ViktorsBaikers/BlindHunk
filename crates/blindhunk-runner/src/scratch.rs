@@ -1,12 +1,12 @@
 //! Private scratch directories: a `bh-work-` directory with a guarded input import, guarded
 //! artifact collection, a usage walk and removal. Nothing here follows a symlink.
 
-use crate::outcome::{Artifact, Skipped};
+use crate::outcome::{Artifact, Cap, Skipped};
 use crate::plan::{Caps, Input};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +23,28 @@ pub enum Mode {
 pub struct Usage {
     pub bytes: u64,
     pub files: u64,
+    /// The length of the biggest single file seen.
+    pub largest: u64,
+    /// The tree is deeper than [`MAX_DEPTH`] and the walk stopped there.
+    pub deep: bool,
+}
+
+/// Why a collected artifact was refused: a cap, or a guard with its reason.
+enum Reject {
+    Cap(Cap),
+    Reason(String),
+}
+
+impl From<String> for Reject {
+    fn from(reason: String) -> Self {
+        Self::Reason(reason)
+    }
+}
+
+impl From<&str> for Reject {
+    fn from(reason: &str) -> Self {
+        Self::Reason(reason.into())
+    }
 }
 
 pub struct Scratch {
@@ -143,8 +165,13 @@ impl Scratch {
 
     /// Reads each named file under `work`, walking with `O_NOFOLLOW` so a child-made symlink is
     /// refused at any depth. A missing file is simply absent; a refused one is returned with why.
-    pub fn collect(&self, rels: &[PathBuf], caps: &Caps) -> (Vec<Artifact>, Vec<Skipped>) {
-        let (mut artifacts, mut refused) = (Vec::new(), Vec::new());
+    /// The third value is the first artifact cap a file ran into, if any.
+    pub fn collect(
+        &self,
+        rels: &[PathBuf],
+        caps: &Caps,
+    ) -> (Vec<Artifact>, Vec<Skipped>, Option<Cap>) {
+        let (mut artifacts, mut refused, mut capped) = (Vec::new(), Vec::new(), None);
         let mut total = 0u64;
         for rel in rels {
             match self.collect_one(rel, caps, artifacts.len() as u64, total) {
@@ -156,13 +183,26 @@ impl Scratch {
                     });
                 }
                 Ok(None) => {}
-                Err(reason) => refused.push(Skipped {
-                    rel: rel.clone(),
-                    reason,
-                }),
+                Err(reject) => {
+                    let reason = match reject {
+                        Reject::Cap(cap) => {
+                            capped = capped.or(Some(cap));
+                            match cap {
+                                Cap::ArtifactCount => "artifact count cap exceeded",
+                                _ => "artifact bytes cap exceeded",
+                            }
+                            .into()
+                        }
+                        Reject::Reason(reason) => reason,
+                    };
+                    refused.push(Skipped {
+                        rel: rel.clone(),
+                        reason,
+                    });
+                }
             }
         }
-        (artifacts, refused)
+        (artifacts, refused, capped)
     }
 
     fn collect_one(
@@ -171,20 +211,20 @@ impl Scratch {
         caps: &Caps,
         count: u64,
         total: u64,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<Vec<u8>>, Reject> {
         if !clean_rel(rel) || rel.as_os_str().is_empty() {
             return Err("path leaves the work directory".into());
         }
         let file = match self.open_nofollow(rel) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(errno_reason(&e)),
+            Err(e) => return Err(errno_reason(&e).into()),
         };
         if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("not a regular file".into());
         }
         if count >= caps.artifact_count {
-            return Err("artifact count cap exceeded".into());
+            return Err(Reject::Cap(Cap::ArtifactCount));
         }
         let room = caps.artifact_bytes.saturating_sub(total);
         let mut bytes = Vec::new();
@@ -192,87 +232,476 @@ impl Scratch {
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         if bytes.len() as u64 > room {
-            return Err("artifact bytes cap exceeded".into());
+            return Err(Reject::Cap(Cap::ArtifactBytes));
         }
         Ok(Some(bytes))
     }
 
     /// Opens `work/<rel>` one component at a time with `openat` and `O_NOFOLLOW`.
     fn open_nofollow(&self, rel: &Path) -> io::Result<File> {
-        let open = |dirfd: libc::c_int, name: &[u8], flags: libc::c_int| -> io::Result<OwnedFd> {
-            let name = CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
-            // SAFETY: `name` is NUL-terminated and outlives the call; `dirfd` is open or AT_FDCWD.
-            let fd = unsafe {
-                libc::openat(
-                    dirfd,
-                    name.as_ptr(),
-                    flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-        };
-        let mut dir = open(
-            libc::AT_FDCWD,
-            self.path().as_os_str().as_bytes(),
-            libc::O_RDONLY | libc::O_DIRECTORY,
-        )?;
-        let parts: Vec<&[u8]> = std::iter::once(&b"work"[..])
-            .chain(rel.components().map(|c| c.as_os_str().as_bytes()))
-            .collect();
-        let (last, parents) = parts.split_last().expect("work is always present");
+        let mut dir = self.open_root()?;
+        dir = openat_nofollow(dir.as_raw_fd(), b"work", libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let parts: Vec<&[u8]> = rel.components().map(|c| c.as_os_str().as_bytes()).collect();
+        let (last, parents) = parts.split_last().ok_or(io::ErrorKind::InvalidInput)?;
         for part in parents {
-            dir = open(dir.as_raw_fd(), part, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            dir = openat_nofollow(dir.as_raw_fd(), part, libc::O_RDONLY | libc::O_DIRECTORY)?;
         }
-        open(dir.as_raw_fd(), last, libc::O_RDONLY | libc::O_NONBLOCK).map(File::from)
+        openat_nofollow(dir.as_raw_fd(), last, libc::O_RDONLY | libc::O_NONBLOCK).map(File::from)
     }
 
-    /// Bytes and file count under the scratch directory, from `lstat` only. Unreadable
-    /// subdirectories are skipped.
+    /// Opens the scratch root itself, without following a symlink.
+    fn open_root(&self) -> io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        openat_nofollow(libc::AT_FDCWD, self.path().as_os_str().as_bytes(), flags)
+    }
+
+    /// Entries and bytes under the scratch directory, never following a symlink: every entry
+    /// that is not a directory adds its length to `bytes`, and every entry, directories included,
+    /// adds one to `files` (a directory bomb costs inodes too). Counting stops as soon as bytes
+    /// pass `max_bytes` or files pass `max_files`, so one walk never visits more than
+    /// `max_files + 1` entries, and it never goes deeper than [`MAX_DEPTH`] levels: a tree that
+    /// deep stops the walk with `deep` set, which counts as a file-count breach. This is the
+    /// poll-time walk: whatever it cannot read or finds changed under it (permissions, a
+    /// vanished entry, a directory swapped for a symlink) is skipped and counts as under the
+    /// caps. See [`Scratch::usage_exact`] for the final one.
+    pub fn usage_within(&self, max_bytes: u64, max_files: u64) -> Usage {
+        self.walk(max_bytes, max_files, false)
+            .expect("a lenient walk never fails")
+    }
+
+    /// The same walk run after the tree is dead and [`Scratch::open_up`] ran: only a vanished or
+    /// swapped entry is skipped; anything else it cannot read, or a scratch root it cannot open,
+    /// is an error naming the path, because then the caps cannot be checked.
+    pub fn usage_exact(&self, max_bytes: u64, max_files: u64) -> io::Result<Usage> {
+        self.walk(max_bytes, max_files, true)
+    }
+
+    /// Everything under the scratch directory.
     pub fn usage(&self) -> io::Result<Usage> {
-        fn walk(dir: &Path, usage: &mut Usage) -> io::Result<()> {
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                let meta = entry.metadata()?;
-                if meta.is_dir() {
-                    let _ = walk(&entry.path(), usage);
-                } else {
-                    usage.files += 1;
-                    usage.bytes += meta.len();
+        self.usage_exact(u64::MAX, u64::MAX)
+    }
+
+    /// Makes the directories owner-accessible again, down to [`MAX_DEPTH`] levels (the walks stop
+    /// there), so a final walk can read what a child shut. It works on open descriptors only:
+    /// every directory is opened relative to its parent without following a symlink and changed
+    /// through that descriptor, so nothing outside the scratch can be touched. Run it once, when
+    /// the tree is dead.
+    pub fn open_up(&self) {
+        let Ok(root) = open_dir_at(libc::AT_FDCWD, &self.root_name(), true) else {
+            return;
+        };
+        let mut stack = vec![root];
+        while let Some(dir) = stack.last() {
+            let fd = dir.fd();
+            match dir.next() {
+                Next::End => {
+                    stack.pop();
+                }
+                Next::Entry(entry) if entry.is_dir() && stack.len() <= MAX_DEPTH => {
+                    if let Ok(child) = open_dir_at(fd, &entry.name, true) {
+                        stack.push(child);
+                    }
+                }
+                Next::Entry(_) | Next::Unstatable(..) => {}
+            }
+        }
+    }
+
+    fn root_name(&self) -> CString {
+        CString::new(self.path().as_os_str().as_bytes()).unwrap_or_default()
+    }
+
+    fn walk(&self, max_bytes: u64, max_files: u64, strict: bool) -> io::Result<Usage> {
+        let mut usage = Usage {
+            bytes: 0,
+            files: 0,
+            largest: 0,
+            deep: false,
+        };
+        let gone = |e: &io::Error| {
+            matches!(
+                e.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+            )
+        };
+        let unreadable = |path: &Path, e: io::Error| {
+            io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))
+        };
+        let root = match open_dir_at(libc::AT_FDCWD, &self.root_name(), false) {
+            Ok(root) => root,
+            Err(e) if strict => return Err(unreadable(self.path(), e)),
+            Err(_) => return Ok(usage),
+        };
+        // The open directories from the root down, each with its name in its parent.
+        let mut stack = vec![(root, PathBuf::new())];
+        let here = |stack: &[(Dir, PathBuf)]| {
+            stack
+                .iter()
+                .fold(self.path().to_path_buf(), |path, (_, name)| path.join(name))
+        };
+        while let Some((dir, _)) = stack.last() {
+            let fd = dir.fd();
+            match dir.next() {
+                Next::End => {
+                    stack.pop();
+                }
+                Next::Unstatable(name, e) => {
+                    if strict && !gone(&e) {
+                        return Err(unreadable(&here(&stack).join(path_of(&name)), e));
+                    }
+                }
+                Next::Entry(entry) => {
+                    usage.files = usage.files.saturating_add(1);
+                    if entry.is_dir() {
+                        if stack.len() > MAX_DEPTH {
+                            usage.deep = true;
+                            return Ok(usage);
+                        }
+                        match open_dir_at(fd, &entry.name, false) {
+                            Ok(child) => stack.push((child, path_of(&entry.name))),
+                            Err(e) if strict && !gone(&e) => {
+                                return Err(unreadable(
+                                    &here(&stack).join(path_of(&entry.name)),
+                                    e,
+                                ));
+                            }
+                            Err(_) => {}
+                        }
+                    } else {
+                        usage.bytes = usage.bytes.saturating_add(entry.size);
+                        usage.largest = usage.largest.max(entry.size);
+                    }
+                    if usage.bytes > max_bytes || usage.files > max_files {
+                        return Ok(usage);
+                    }
                 }
             }
-            Ok(())
         }
-        let mut usage = Usage { bytes: 0, files: 0 };
-        walk(self.path(), &mut usage)?;
         Ok(usage)
     }
 }
 
-/// Makes every directory under `path` owner-accessible so removal can list it.
-fn open_up(path: &Path) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+/// How many levels of directories below the scratch root the walks and the removal keep open at
+/// once. A deeper tree is a file-count breach for the walks, and the removal moves what is
+/// deeper up to the root first, so descriptors and stack stay bounded whatever a child builds.
+pub const MAX_DEPTH: usize = 128;
+
+fn path_of(name: &CStr) -> PathBuf {
+    PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()))
+}
+
+/// An open directory stream, closed on drop.
+struct Dir(*mut libc::DIR);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        // SAFETY: the stream came from a successful `fdopendir` and is closed exactly once.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+/// An entry of a directory other than `.` and `..`, from `fstatat` without following a symlink.
+struct Entry {
+    name: CString,
+    mode: libc::mode_t,
+    size: u64,
+}
+
+impl Entry {
+    fn is_dir(&self) -> bool {
+        self.mode & libc::S_IFMT == libc::S_IFDIR
+    }
+}
+
+enum Next {
+    Entry(Entry),
+    /// The entry's name, and why it could not be examined.
+    Unstatable(CString, io::Error),
+    End,
+}
+
+impl Dir {
+    fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        let raw = fd.into_raw_fd();
+        // SAFETY: `raw` is an open directory descriptor; on success `fdopendir` owns it.
+        let handle = unsafe { libc::fdopendir(raw) };
+        if handle.is_null() {
+            let e = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so `raw` is still ours to close.
+            unsafe { libc::close(raw) };
+            return Err(e);
+        }
+        Ok(Self(handle))
+    }
+
+    fn fd(&self) -> libc::c_int {
+        // SAFETY: `self.0` is an open directory stream.
+        unsafe { libc::dirfd(self.0) }
+    }
+
+    fn next(&self) -> Next {
+        loop {
+            // SAFETY: `self.0` is an open directory stream owned by this value.
+            let entry = unsafe { libc::readdir(self.0) };
+            if entry.is_null() {
+                return Next::End;
+            }
+            // SAFETY: `d_name` is a NUL-terminated name inside the live entry.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_owned();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            // SAFETY: `stat` is plain data; an all-zero value is valid for `fstatat` to fill.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: the stream's descriptor is open, `name` is NUL-terminated, `st` is valid.
+            let rc = unsafe {
+                libc::fstatat(self.fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if rc != 0 {
+                return Next::Unstatable(name, io::Error::last_os_error());
+            }
+            return Next::Entry(Entry {
+                name,
+                mode: st.st_mode,
+                size: u64::try_from(st.st_size).unwrap_or(0),
+            });
+        }
+    }
+}
+
+/// `openat(dirfd, name, flags)` that never follows a symlink and closes on exec.
+fn openat_nofollow(dirfd: libc::c_int, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
+    let name = CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: `name` is NUL-terminated and outlives the call; `dirfd` is open or AT_FDCWD.
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Opens the directory `name` of `parent` without following a symlink. With `fix`, a directory
+/// without read permission is first made accessible, and every directory opened gets mode 0700,
+/// both through the descriptor, never through a path.
+fn open_dir_at(parent: libc::c_int, name: &CStr, fix: bool) -> io::Result<Dir> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+    let fd = match openat_nofollow(parent, name.to_bytes(), flags) {
+        Err(e) if fix && e.raw_os_error() == Some(libc::EACCES) => {
+            make_openable(parent, name)?;
+            openat_nofollow(parent, name.to_bytes(), flags)?
+        }
+        opened => opened?,
+    };
+    if fix {
+        // SAFETY: `fd` is an open descriptor; a failure leaves the mode as it was.
+        unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
+    }
+    Dir::from_fd(fd)
+}
+
+/// Gives the directory `name` of `parent` owner access although it cannot be opened for reading.
+/// It is pinned with `O_PATH | O_NOFOLLOW`, confirmed to be a directory by `fstat`, and changed
+/// through `/proc/self/fd`, so a symlink swapped in meanwhile is never followed.
+#[cfg(target_os = "linux")]
+fn make_openable(parent: libc::c_int, name: &CStr) -> io::Result<()> {
+    let pinned = openat_nofollow(parent, name.to_bytes(), libc::O_PATH)?;
+    // SAFETY: `stat` is plain data and `fstat` fills it from an open descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `pinned` is open and `st` is valid for writes.
+    if unsafe { libc::fstat(pinned.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    let link = CString::new(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: `link` is NUL-terminated and names the pinned directory.
+    if unsafe { libc::chmod(link.as_ptr(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Without `O_PATH`: `fchmodat` with `AT_SYMLINK_NOFOLLOW` after a no-follow `fstatat` check.
+#[cfg(not(target_os = "linux"))]
+fn make_openable(parent: libc::c_int, name: &CStr) -> io::Result<()> {
+    // SAFETY: `stat` is plain data and `fstatat` fills it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is NUL-terminated, `st` is valid for writes.
+    let rc = unsafe { libc::fstatat(parent, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    // SAFETY: `name` is NUL-terminated; the flag stops a symlink from being followed.
+    if unsafe { libc::fchmodat(parent, name.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Removes `path` and everything under it without recursion, without following a symlink and
+/// with a bounded number of descriptors. A directory that would sit deeper than [`MAX_DEPTH`]
+/// is first renamed up into the root, and the moved trees are emptied from there, one after the
+/// other, so any depth ends in the same few levels.
+fn remove_tree(path: &Path) {
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap_or_default();
+    let Ok(root) = open_dir_at(libc::AT_FDCWD, &name, true) else {
+        // Not a directory we can open: a symlink or file put in its place is removed as itself.
+        let _ = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+            Ok(_) => std::fs::remove_file(path),
+            Err(_) => Ok(()),
+        };
         return;
     };
-    if meta.is_dir() {
-        let _ = std::fs::set_permissions(path, Permissions::from_mode(0o700));
-        if let Ok(entries) = std::fs::read_dir(path) {
-            entries.flatten().for_each(|e| open_up(&e.path()));
+    // SAFETY: `dup` of an open descriptor; the copy stays open while the root stream is closed.
+    let anchor = unsafe { libc::dup(root.fd()) };
+    if anchor < 0 {
+        return;
+    }
+    // SAFETY: `anchor` is a fresh descriptor that nothing else owns.
+    let anchor = unsafe { OwnedFd::from_raw_fd(anchor) };
+    let mut moved: Vec<CString> = Vec::new();
+    let mut count = 0u64;
+    empty(root, anchor.as_raw_fd(), &mut moved, &mut count);
+    while let Some(name) = moved.pop() {
+        if let Ok(dir) = open_dir_at(anchor.as_raw_fd(), &name, true) {
+            empty(dir, anchor.as_raw_fd(), &mut moved, &mut count);
+            // SAFETY: `name` is NUL-terminated and `anchor` is open.
+            unsafe { libc::unlinkat(anchor.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+        }
+    }
+    drop(anchor);
+    if let Ok(path) = CString::new(path.as_os_str().as_bytes()) {
+        // SAFETY: `path` is NUL-terminated.
+        unsafe { libc::rmdir(path.as_ptr()) };
+    }
+}
+
+/// Staging names tried per over-deep directory before it is left where it is.
+const STAGING_TRIES: usize = 64;
+
+/// True when `rename` failed because the target name is held, by anything.
+fn is_taken(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EEXIST | libc::ENOTEMPTY | libc::ENOTDIR | libc::EISDIR)
+    )
+}
+
+/// Renames `from` to `to` without ever replacing an existing entry: `RENAME_NOREPLACE` on Linux,
+/// and an existence check first where that is not available (the owner is gone by then, so
+/// nothing races it).
+fn rename_new(
+    from_dir: libc::c_int,
+    from: &CStr,
+    to_dir: libc::c_int,
+    to: &CStr,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: both names are NUL-terminated and both directories are open.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                from_dir,
+                from.as_ptr(),
+                to_dir,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            return Err(e);
+        }
+    }
+    // SAFETY: `st` is written before it is read; the names are NUL-terminated.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let seen = unsafe { libc::fstatat(to_dir, to.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if seen == 0 {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    // SAFETY: as above.
+    if unsafe { libc::renameat(from_dir, from.as_ptr(), to_dir, to.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Deletes everything inside `top`, not `top` itself. Directories deeper than [`MAX_DEPTH`] are
+/// renamed into `anchor` (the root of the tree, on the same filesystem) and listed in `moved`.
+fn empty(top: Dir, anchor: libc::c_int, moved: &mut Vec<CString>, count: &mut u64) {
+    let mut stack = vec![(top, CString::default())];
+    while let Some((dir, _)) = stack.last() {
+        let fd = dir.fd();
+        match dir.next() {
+            Next::End => {
+                let (_, name) = stack.pop().expect("the stream was just read");
+                if let Some((parent, _)) = stack.last() {
+                    // SAFETY: `name` is NUL-terminated and the parent stream is open.
+                    unsafe { libc::unlinkat(parent.fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+                }
+            }
+            Next::Unstatable(name, _) => {
+                // SAFETY: `name` is NUL-terminated and `fd` is open.
+                unsafe { libc::unlinkat(fd, name.as_ptr(), 0) };
+            }
+            Next::Entry(entry) if !entry.is_dir() => {
+                // SAFETY: as above.
+                unsafe { libc::unlinkat(fd, entry.name.as_ptr(), 0) };
+            }
+            Next::Entry(entry) if stack.len() > MAX_DEPTH => {
+                // Opening it first gives it owner access, which renaming a directory to another
+                // parent needs.
+                if open_dir_at(fd, &entry.name, true).is_ok() {
+                    // The names are guessable, so a child may have taken some: the next one is
+                    // tried, a bounded number of times, and nothing existing is replaced.
+                    for _ in 0..STAGING_TRIES {
+                        *count += 1;
+                        let up = CString::new(format!(".bh-deep-{}-{count}", std::process::id()))
+                            .unwrap_or_default();
+                        match rename_new(fd, &entry.name, anchor, &up) {
+                            Ok(()) => {
+                                moved.push(up);
+                                break;
+                            }
+                            Err(e) if is_taken(&e) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            Next::Entry(entry) => {
+                if let Ok(child) = open_dir_at(fd, &entry.name, true) {
+                    stack.push((child, entry.name));
+                }
+            }
         }
     }
 }
 
 impl Drop for Scratch {
-    /// `remove_dir_all` does not follow symlinks; a child that chmods its directories shut
-    /// cannot keep the scratch alive.
+    /// Removal never follows a symlink and does not recurse: a child that chmods its
+    /// directories shut, or builds them very deep, cannot keep the scratch alive or overflow
+    /// the stack.
     fn drop(&mut self) {
-        if std::fs::remove_dir_all(self.path()).is_err() {
-            open_up(self.path());
-            let _ = std::fs::remove_dir_all(self.path());
-        }
+        remove_tree(self.path());
     }
 }
 
@@ -309,9 +738,15 @@ mod tests {
             scratch.usage().unwrap(),
             Usage {
                 bytes: 15,
-                files: 2
+                files: 5,
+                largest: 10,
+                deep: false
             }
         );
+        let stopped = scratch.usage_within(11, u64::MAX);
+        assert!(stopped.bytes > 11, "{stopped:?}");
+        assert_eq!(scratch.usage_within(u64::MAX, 4).files, 5);
+        assert_eq!(scratch.usage_within(u64::MAX, 5).bytes, 15);
         let dup = scratch.import(&[input("tool")]);
         assert_eq!(
             dup.len(),
@@ -321,6 +756,87 @@ mod tests {
         let path = scratch.path().to_path_buf();
         drop(scratch);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn walk_counts_directories_stops_at_the_cap_and_skips_or_names_what_it_cannot_read() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = Scratch::create(root.path(), Mode::Private).unwrap();
+        for n in 0..50 {
+            scratch.mkdirs(Path::new(&format!("work/d{n}"))).unwrap();
+        }
+        // `work` plus 50 directories; the walk stops at the first entry past the cap.
+        assert_eq!(scratch.usage().unwrap().files, 51);
+        assert_eq!(scratch.usage_within(u64::MAX, 3).files, 4);
+        // A symlink to a big tree is one entry, never followed.
+        std::os::unix::fs::symlink("/usr", scratch.work().join("link")).unwrap();
+        assert_eq!(scratch.usage().unwrap().files, 52);
+        // A shut directory is skipped by the poll walk and fatal for the exact one, which names
+        // it; once opened up the exact walk reads it.
+        let shut = scratch.work().join("d7");
+        std::fs::write(shut.join("f"), "12345").unwrap();
+        std::fs::set_permissions(&shut, Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(scratch.usage_within(u64::MAX, u64::MAX).files, 52);
+        let e = scratch.usage().unwrap_err();
+        assert!(e.to_string().contains("work/d7"), "{e}");
+        assert!(scratch.usage_exact(u64::MAX, 3).is_ok());
+        scratch.open_up();
+        assert_eq!(scratch.usage().unwrap().files, 53);
+        // A scratch root that is gone cannot be walked at all.
+        let path = scratch.path().to_path_buf();
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(
+            scratch
+                .usage()
+                .unwrap_err()
+                .to_string()
+                .contains("bh-work-")
+        );
+        assert_eq!(scratch.usage_within(u64::MAX, u64::MAX).files, 0);
+    }
+
+    /// Builds `levels` nested directories named `d` under `parent` with descriptors only.
+    fn chain(parent: &Path, levels: usize) {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let first = CString::new(parent.as_os_str().as_bytes()).unwrap();
+        // SAFETY: plain syscalls on NUL-terminated names and descriptors this function owns.
+        unsafe {
+            let mut fd = libc::open(first.as_ptr(), flags);
+            assert!(fd >= 0);
+            for _ in 0..levels {
+                assert_eq!(libc::mkdirat(fd, c"d".as_ptr(), 0o700), 0);
+                let next = libc::openat(fd, c"d".as_ptr(), flags);
+                libc::close(fd);
+                assert!(next >= 0);
+                fd = next;
+            }
+            libc::close(fd);
+        }
+    }
+
+    /// A tree thousands of levels deep, on a 256 KiB stack: the walks stop at the depth limit,
+    /// opening up reaches no deeper, and removal empties it all.
+    #[test]
+    fn deep_trees_need_neither_stack_nor_descriptors() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = Scratch::create(root.path(), Mode::Private).unwrap();
+        chain(&scratch.work(), 3000);
+        let path = scratch.path().to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let usage = scratch.usage_within(u64::MAX, u64::MAX);
+                assert!(
+                    usage.deep && usage.files <= MAX_DEPTH as u64 + 2,
+                    "{usage:?}"
+                );
+                assert!(scratch.usage_exact(u64::MAX, u64::MAX).unwrap().deep);
+                scratch.open_up();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!path.exists(), "the deep scratch was left behind");
     }
 
     #[test]
@@ -336,15 +852,17 @@ mod tests {
             artifact_bytes: bytes,
             ..Caps::default()
         };
-        let (got, refused) = scratch.collect(&rels, &caps(2, 100));
+        let (got, refused, capped) = scratch.collect(&rels, &caps(2, 100));
         assert_eq!(
-            (got.len(), refused[0].reason.as_str()),
-            (2, "artifact count cap exceeded")
+            (got.len(), refused[0].reason.as_str(), capped),
+            (2, "artifact count cap exceeded", Some(Cap::ArtifactCount))
         );
-        let (got, refused) = scratch.collect(&rels, &caps(9, 9));
+        let (got, refused, capped) = scratch.collect(&rels, &caps(9, 9));
         assert_eq!(
-            (got.len(), refused[0].reason.as_str()),
-            (2, "artifact bytes cap exceeded")
+            (got.len(), refused[0].reason.as_str(), capped),
+            (2, "artifact bytes cap exceeded", Some(Cap::ArtifactBytes))
         );
+        let (_, _, capped) = scratch.collect(&rels, &caps(9, 100));
+        assert_eq!(capped, None);
     }
 }

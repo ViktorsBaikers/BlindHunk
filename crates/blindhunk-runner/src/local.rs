@@ -14,7 +14,7 @@ use crate::outcome::{
     Artifact, Backend, Cap, CapRecord, CapStatus, Execution, RunObserver, RunResult, Skipped,
     Start, TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS, Termination,
 };
-use crate::plan::{Arg, Context, Plan};
+use crate::plan::{Arg, Caps, Context, Plan};
 use crate::scratch::{self, Mode, Scratch};
 use procfs::{Adopt, Identity};
 use std::collections::HashMap;
@@ -113,15 +113,7 @@ fn sweep_strays(proc_root: &Path, since: u64) {
     if strays.is_empty() {
         return;
     }
-    let mut swarm = Swarm {
-        proc_root,
-        tracked: strays,
-        keep: 0,
-        observer: None,
-        peak_ticks: 0,
-        last_scan: Instant::now(),
-        max_gap: Duration::ZERO,
-    };
+    let mut swarm = Swarm::new(proc_root, strays, 0, None);
     swarm.stop_sweep(None);
     swarm.signal(libc::SIGKILL);
     swarm.wait_dead();
@@ -156,20 +148,38 @@ impl Done {
     }
 }
 
-/// Limits are in milliseconds for time caps.
+/// Memory, process count and scratch are measured from `/proc` and a scratch walk, which only
+/// Linux offers; elsewhere those caps are not enforced at all.
+const POLLED: bool = cfg!(target_os = "linux");
+
+/// One record per cap, each status no stronger than its mechanism. Limits are in milliseconds
+/// for time caps. `cpu_rate` has no trusted-local mechanism: `RLIMIT_CPU` caps CPU time only.
 fn cap_records(plan: &Plan) -> Vec<CapRecord> {
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-    let enforced = |cap, limit| CapRecord {
-        cap,
-        limit,
-        status: CapStatus::Enforced,
+    let record = |cap, limit, status| CapRecord { cap, limit, status };
+    let enforced = |cap, limit| record(cap, limit, CapStatus::Enforced);
+    let polled = |cap, limit| {
+        let status = if POLLED {
+            CapStatus::Detected
+        } else {
+            CapStatus::NotEnforced
+        };
+        record(cap, limit, status)
     };
     let caps = &plan.caps;
     vec![
         enforced(Cap::WallTime, ms(caps.wall_time)),
         enforced(Cap::Stdout, caps.stdout),
         enforced(Cap::Stderr, caps.stderr),
+        polled(Cap::ScratchBytes, caps.scratch_bytes),
+        polled(Cap::ScratchFiles, caps.scratch_files),
+        enforced(Cap::FileSize, caps.scratch_bytes),
+        polled(Cap::Memory, caps.memory),
+        polled(Cap::Processes, caps.processes),
         enforced(Cap::CpuTime, ms(caps.cpu_time)),
+        record(Cap::CpuRate, caps.cpu_rate, CapStatus::NotEnforced),
+        enforced(Cap::ArtifactCount, caps.artifact_count),
+        enforced(Cap::ArtifactBytes, caps.artifact_bytes),
     ]
 }
 
@@ -261,13 +271,18 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut done = supervise(plan, ctx, cmd, &argv, &work, &active);
+    let mut done = supervise(plan, ctx, cmd, &argv, &scratch, &active);
     if matches!(
         done.termination,
         Termination::Exited(_) | Termination::Signaled(_)
     ) {
-        let (artifacts, refused) = scratch.collect(&plan.artifacts, &plan.caps);
-        (done.artifacts, done.refused_artifacts) = (artifacts, refused);
+        let (artifacts, refused, capped) = scratch.collect(&plan.artifacts, &plan.caps);
+        done.refused_artifacts = refused;
+        // A run that broke an artifact cap is inconclusive and hands back no partial artifacts.
+        match capped {
+            Some(cap) => done.termination = Termination::CapExceeded(cap),
+            None => done.artifacts = artifacts,
+        }
     }
     done.skipped_inputs = skipped_inputs;
     done
@@ -413,18 +428,47 @@ struct Swarm<'a> {
     /// The leading identities that are never pruned (the root of a run).
     keep: usize,
     observer: Option<&'a dyn RunObserver>,
-    /// The most CPU time, in clock ticks, any single tracked process was seen to have used.
-    peak_ticks: u64,
-    /// When the swarm was last scanned, and the longest gap between two scans: a process can
-    /// use no more CPU unseen than the time that passed between the scans that saw it.
+    /// For each process (past the `keep` leading ones) still present at the last scan that saw it:
+    /// its CPU time in clock ticks and when that scan ran.
+    seen: HashMap<(u32, u64), (u64, Instant)>,
+    /// The most CPU any process that has since gone can have used: what its last scan saw (plus
+    /// one tick, as `/proc` truncates), plus the time until the scan that found it gone (it can
+    /// use no more CPU than time passed).
+    gone_peak: Duration,
+    /// When the swarm was last scanned and the longest gap between two scans: a process never
+    /// seen lived and died inside one gap.
     last_scan: Instant,
     max_gap: Duration,
 }
 
+fn ticks_to_duration(ticks: u64) -> Duration {
+    Duration::from_secs_f64(ticks as f64 / procfs::clock_ticks_per_second() as f64)
+}
+
+impl<'a> Swarm<'a> {
+    fn new(
+        proc_root: &'a Path,
+        tracked: Vec<Identity>,
+        keep: usize,
+        observer: Option<&'a dyn RunObserver>,
+    ) -> Self {
+        Self {
+            proc_root,
+            tracked,
+            keep,
+            observer,
+            seen: HashMap::new(),
+            gone_peak: Duration::ZERO,
+            last_scan: Instant::now(),
+            max_gap: Duration::ZERO,
+        }
+    }
+}
+
 impl Swarm<'_> {
     /// Adds every new descendant and every orphan of a tracked session, reports each to the
-    /// observer, drops identities that no longer exist, and notes the busiest process. Returns
-    /// how many identities were new.
+    /// observer, drops identities that no longer exist, and bounds the CPU of each process per
+    /// process (see `seen`). Returns how many identities were new.
     fn scan(&mut self) -> io::Result<usize> {
         if !cfg!(target_os = "linux") {
             return Ok(0);
@@ -442,6 +486,20 @@ impl Swarm<'_> {
             .iter()
             .map(|(p, s)| ((*p, s.starttime), s.cpu_ticks))
             .collect();
+        for id in self.tracked.iter().skip(self.keep) {
+            let key = (id.pid, id.starttime);
+            match present.get(&key) {
+                Some(ticks) => {
+                    self.seen.insert(key, (*ticks, now));
+                }
+                None => {
+                    if let Some((ticks, at)) = self.seen.remove(&key) {
+                        let bound = ticks_to_duration(ticks + 1).saturating_add(now - at);
+                        self.gone_peak = self.gone_peak.max(bound);
+                    }
+                }
+            }
+        }
         let mut index = 0;
         self.tracked.retain(|id| {
             index += 1;
@@ -452,22 +510,35 @@ impl Swarm<'_> {
             if let Some(observer) = self.observer {
                 observer.on_proc(id.pid, id.starttime, id.pgid);
             }
-            self.tracked.push(id);
-        }
-        for id in &self.tracked {
-            if let Some(ticks) = present.get(&(id.pid, id.starttime)) {
-                self.peak_ticks = self.peak_ticks.max(*ticks);
+            let key = (id.pid, id.starttime);
+            if let Some(ticks) = present.get(&key) {
+                self.seen.insert(key, (*ticks, now));
             }
+            self.tracked.push(id);
         }
         Ok(new)
     }
 
-    /// The most CPU any single process can have used: what was seen, plus what it could have
-    /// used since it was last seen.
+    /// The most CPU any single process (the root aside, whose exact time is known) can have
+    /// used: for each, what was seen plus the time since it was last seen.
     fn peak_bound(&self) -> Duration {
-        let ticks = procfs::clock_ticks_per_second();
-        Duration::from_secs_f64(self.peak_ticks as f64 / ticks as f64)
-            .saturating_add(self.max_gap.max(POLL))
+        let now = Instant::now();
+        self.seen
+            .values()
+            .map(|(ticks, at)| ticks_to_duration(*ticks + 1).saturating_add(now - *at))
+            .fold(self.gone_peak, Duration::max)
+    }
+
+    /// Tree RSS in bytes (the sum over every live tracked process) and how many are live.
+    fn load(&self) -> (u64, u64) {
+        let live = self
+            .tracked
+            .iter()
+            .filter(|id| procfs::is_alive(self.proc_root, id));
+        live.fold((0, 0), |(rss, count), id| {
+            let mine = procfs::rss_bytes(self.proc_root, id.pid).unwrap_or(0);
+            (rss.saturating_add(mine), count + 1)
+        })
     }
 
     fn any_alive(&self) -> bool {
@@ -542,6 +613,11 @@ struct Live<'a> {
     pid: u32,
     /// The root's wait status, once reaped; `None` after it was reaped by someone else.
     status: Option<ExitStatus>,
+    /// The root's own CPU time in clock ticks (children it waited for not included), read from
+    /// its zombie `/proc` entry just before it was reaped.
+    root_ticks: Option<u64>,
+    /// The CPU time of the children the root waited for, from the same zombie entry.
+    root_child_ticks: Option<u64>,
     ended: bool,
     swarm: Swarm<'a>,
     done: bool,
@@ -558,15 +634,9 @@ impl<'a> Live<'a> {
             pid: child.id(),
             status: None,
             ended: false,
-            swarm: Swarm {
-                proc_root,
-                tracked: vec![root],
-                keep: 1,
-                observer,
-                peak_ticks: 0,
-                last_scan: Instant::now(),
-                max_gap: Duration::ZERO,
-            },
+            root_ticks: None,
+            root_child_ticks: None,
+            swarm: Swarm::new(proc_root, vec![root], 1, observer),
             done: false,
         }
     }
@@ -574,6 +644,28 @@ impl<'a> Live<'a> {
     fn root_gone(&mut self) -> bool {
         if self.ended {
             return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Peek without reaping: a zombie's `/proc` stat holds its final own CPU time, which
+            // `wait4` rusage would mix with that of the children it reaped.
+            // SAFETY: `siginfo_t` is plain data and `waitid` fills it; the id is this run's own child.
+            let (rc, exited) = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let rc = libc::waitid(
+                    libc::P_PID,
+                    self.pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                );
+                (rc, info.si_pid() != 0)
+            };
+            if rc == 0 && exited {
+                let zombie =
+                    procfs::read_stat(self.swarm.proc_root, self.pid).filter(|s| s.state == 'Z');
+                self.root_ticks = zombie.map(|s| s.cpu_ticks);
+                self.root_child_ticks = zombie.map(|s| s.child_ticks);
+            }
         }
         let mut raw = 0;
         loop {
@@ -655,20 +747,121 @@ impl Drop for Live<'_> {
     }
 }
 
-/// A root ended by `RLIMIT_CPU` dies of SIGXCPU, or of SIGKILL at the hard limit when it ignores
-/// SIGXCPU; a shell reports a child's death by either as exit code 128 + the signal. The
-/// ambiguous endings count only when a single process can have reached the cap (`peak_bound`):
-/// RLIMIT_CPU is per process, so a subtree that is busy only in total proves nothing.
-fn finish(status: Option<ExitStatus>, peak_bound: Duration, cap: Duration) -> Termination {
+/// A real breach outranks a tree too deep to check: nothing below the depth limit is measured, but
+/// no cap is known to be exceeded there either, so depth alone is unobservable, not a breach.
+fn scratch_over(usage: &scratch::Usage, caps: &Caps) -> Option<Stop> {
+    if usage.bytes > caps.scratch_bytes {
+        Some(Stop::Cap(Cap::ScratchBytes))
+    } else if usage.files > caps.scratch_files {
+        Some(Stop::Cap(Cap::ScratchFiles))
+    } else if usage.deep {
+        Some(Stop::Unobservable(format!(
+            "scratch deeper than {} levels cannot be measured",
+            scratch::MAX_DEPTH
+        )))
+    } else {
+        None
+    }
+}
+
+/// The first polled cap the run is over: tree RSS, then live process count, then scratch. The
+/// poll's walk skips what it cannot read, so a directory a child shuts for a moment never ends a
+/// run; the final walk after the tree is dead (`final_scratch_cap`) catches what hid there.
+fn polled_cap(swarm: &Swarm, scratch: &Scratch, caps: &Caps) -> Option<Stop> {
+    let (rss, live) = swarm.load();
+    if rss > caps.memory {
+        Some(Stop::Cap(Cap::Memory))
+    } else if live > caps.processes {
+        Some(Stop::Cap(Cap::Processes))
+    } else {
+        scratch_over(
+            &scratch.usage_within(caps.scratch_bytes, caps.scratch_files),
+            caps,
+        )
+    }
+}
+
+/// With the tree dead and the scratch opened up: walks it once. Only a walk that still cannot
+/// read what it must, which leaves the caps unchecked, is an error.
+fn final_scratch_cap(scratch: &Scratch, caps: &Caps) -> Result<Option<Stop>, String> {
+    let usage = scratch
+        .usage_exact(caps.scratch_bytes, caps.scratch_files)
+        .map_err(|e| e.to_string())?;
+    Ok(scratch_over(&usage, caps))
+}
+
+/// `RLIMIT_CPU` works in whole seconds: the soft limit is the cap rounded up, SIGXCPU follows
+/// when it is reached and SIGKILL one second later, at the hard limit.
+fn cpu_limit_secs(cap: Duration) -> u64 {
+    cap.as_secs()
+        .saturating_add(u64::from(cap.subsec_nanos() > 0))
+        .max(1)
+}
+
+/// True when a CPU reading shows a process reached a limit of `limit_secs`. The kernel compares
+/// tick-sampled CPU time against the limit, while `/proc` shows scaled estimates that ran 4 to 9%
+/// lower in measurement (a root killed at the 2 s hard limit read 1.82 to 1.92 s; children killed
+/// by SIGXCPU at 1 s read 0.93 to 0.95 s in their parent's totals). The reading counts from 80%
+/// of the limit, so a limit of whole seconds never lets a cap of a few hundred milliseconds
+/// make an idle SIGKILL a cap death.
+fn reaches(cpu: Duration, limit_secs: u64) -> bool {
+    cpu >= Duration::from_millis(limit_secs.saturating_mul(800))
+}
+
+/// What the supervisor learned about CPU use.
+struct Cpu {
+    /// The root's own final CPU time, from its zombie `/proc` entry (children it reaped excluded).
+    root: Option<Duration>,
+    /// The most any process the scans saw can have used (see `Swarm::peak_bound`).
+    peak: Duration,
+    /// The CPU time of the children the root waited for.
+    waited: Option<Duration>,
+    /// The longest gap between two scans: a process no scan saw lived and died inside one.
+    max_gap: Duration,
+}
+
+impl Cpu {
+    /// True when a process of the run can have reached `limit_secs`: the root, one a scan saw, or
+    /// one no scan saw (the children the root waited for used that much in total and a gap
+    /// between scans was as long).
+    fn some_reached(&self, limit_secs: u64) -> bool {
+        // A child the shell reported on was waited for, so no scan's loose bound (stretched by a
+        // stalled scan) can exceed what the root's children used in total.
+        let seen = self.waited.map_or(self.peak, |w| self.peak.min(w));
+        self.root.is_some_and(|c| reaches(c, limit_secs))
+            || reaches(seen, limit_secs)
+            || (self.waited.is_some_and(|w| reaches(w, limit_secs))
+                && reaches(self.max_gap, limit_secs))
+    }
+}
+
+/// A root ended by `RLIMIT_CPU` dies of SIGXCPU at the soft limit, or of SIGKILL at the hard limit
+/// when it ignores SIGXCPU. The SIGKILL counts only when the root's own final CPU time reached
+/// the hard limit. A shell reports a child's death by either signal as exit code 128 + the
+/// signal: 152 counts when some process can have reached the soft limit, 137 when one can have
+/// reached the hard limit (`Cpu::some_reached`). RLIMIT_CPU is per process, so a subtree that is
+/// busy only in total proves nothing. `RLIMIT_FSIZE` kills with SIGXFSZ; a shell reports that as
+/// exit code 153, and a child that ignores it gets EFBIG and exits on its own. Any non-zero
+/// ending counts as the file-size cap only when `fsize_hit` finds a file at the limit.
+fn finish(
+    status: Option<ExitStatus>,
+    cpu: &Cpu,
+    cap: Duration,
+    fsize_hit: impl Fn() -> bool,
+) -> Termination {
     let Some(status) = status else {
         return Termination::Error("the root's exit status was lost".into());
     };
-    let at_limit = peak_bound >= cap;
+    let (soft, hard) = (cpu_limit_secs(cap), cpu_limit_secs(cap) + 1);
     match (status.code(), status.signal()) {
         (_, Some(libc::SIGXCPU)) => Termination::CapExceeded(Cap::CpuTime),
-        (_, Some(libc::SIGKILL)) | (Some(137 | 152), _) if at_limit => {
+        (_, Some(libc::SIGKILL)) if cpu.root.is_some_and(|c| reaches(c, hard)) => {
             Termination::CapExceeded(Cap::CpuTime)
         }
+        (Some(137), _) if cpu.some_reached(hard) => Termination::CapExceeded(Cap::CpuTime),
+        (Some(152), _) if cpu.some_reached(soft) => Termination::CapExceeded(Cap::CpuTime),
+        (_, Some(libc::SIGXFSZ)) => Termination::CapExceeded(Cap::FileSize),
+        (code, _) if code != Some(0) && fsize_hit() => Termination::CapExceeded(Cap::FileSize),
         (Some(code), _) => Termination::Exited(code),
         (_, Some(signal)) => Termination::Signaled(signal),
         _ => Termination::Error("the child ended without a status".into()),
@@ -680,10 +873,11 @@ fn supervise(
     ctx: &Context,
     mut cmd: Command,
     argv: &[String],
-    work: &Path,
+    scratch: &Scratch,
     active: &Active,
 ) -> Done {
-    let fail = |msg: String| Done::error(msg, work.to_path_buf());
+    let work = &scratch.work();
+    let fail = |msg: String| Done::error(msg, work.clone());
     if !become_subreaper() {
         return fail("cannot become a child subreaper".into());
     }
@@ -698,11 +892,7 @@ fn supervise(
     };
     let (pr, gw) = (pid_read.as_raw_fd(), go_write.as_raw_fd());
     let (pw, gr) = (pid_write.as_raw_fd(), go_read.as_raw_fd());
-    let cpu_time = plan.caps.cpu_time;
-    let secs = cpu_time
-        .as_secs()
-        .saturating_add(u64::from(cpu_time.subsec_nanos() > 0));
-    let (cpu, fsize) = (secs.max(1), plan.caps.scratch_bytes);
+    let (cpu, fsize) = (cpu_limit_secs(plan.caps.cpu_time), plan.caps.scratch_bytes);
     // SAFETY: the closure runs between fork and exec and uses only async-signal-safe calls
     // (`close`, `syscall`, `setsid`, `getrlimit`, `setrlimit`, `getpid`, `write`, `read`); it allocates
     // nothing and captures plain integers.
@@ -778,7 +968,7 @@ fn supervise(
             return fail("the child never reported its pid".into());
         }
         (Err(_), Err(Failure::Unobservable(reason))) => {
-            return Done::new(Termination::BudgetUnobservable(reason), work.to_path_buf());
+            return Done::new(Termination::BudgetUnobservable(reason), work.clone());
         }
         (Err(_), Err(Failure::Journal(e))) => return fail(format!("cannot journal the run: {e}")),
         (Err(e), _) => return fail(format!("cannot start {}: {e}", argv[0])),
@@ -798,9 +988,13 @@ fn supervise(
     };
     let began = Instant::now();
     let (mut next_tick, mut tick) = (began + POLL, 0u64);
+    // A polled cap found at a tick is acted on at the next check, after wall time, cancel and the
+    // output caps: what the user or the clock decided outranks what the poll measured.
+    let mut over = None;
     let stop = loop {
         if live.root_gone() {
-            break None;
+            // A breach already measured counts even though the root left before it was acted on.
+            break over;
         }
         if began.elapsed() >= plan.caps.wall_time {
             break Some(Stop::Wall);
@@ -814,6 +1008,9 @@ fn supervise(
         if drains.1.exceeded.load(Ordering::SeqCst) {
             break Some(Stop::Cap(Cap::Stderr));
         }
+        if over.is_some() {
+            break over;
+        }
         // Ticks follow the clock from the start, not the observers' speed.
         if Instant::now() >= next_tick {
             (next_tick, tick) = (next_tick + POLL, tick + 1);
@@ -826,18 +1023,52 @@ fn supervise(
             if let Some(observer) = live.swarm.observer {
                 observer.on_poll(tick);
             }
+            if POLLED {
+                over = polled_cap(&live.swarm, scratch, &plan.caps);
+            }
         }
         std::thread::sleep(SLICE);
     };
     live.kill_tree(matches!(stop, Some(Stop::Wall | Stop::Cancel)));
     let termination = match stop {
-        None => finish(live.status, live.swarm.peak_bound(), plan.caps.cpu_time),
+        None => {
+            // The tree is dead: open what the child shut so the walks below can read it.
+            if POLLED {
+                scratch.open_up();
+            }
+            let fsize_hit = || {
+                let limit = plan.caps.scratch_bytes;
+                let usage = scratch.usage_within(u64::MAX, plan.caps.scratch_files);
+                usage.largest >= limit
+            };
+            let cpu = Cpu {
+                root: live.root_ticks.map(ticks_to_duration),
+                peak: live.swarm.peak_bound(),
+                waited: live.root_child_ticks.map(ticks_to_duration),
+                max_gap: live.swarm.max_gap,
+            };
+            let ended = finish(live.status, &cpu, plan.caps.cpu_time, fsize_hit);
+            // A child that filled the scratch and left before the next poll, or hid it in a
+            // directory it shut, is over the cap too; a scratch the final walk cannot read
+            // leaves the caps unchecked.
+            if POLLED && matches!(ended, Termination::Exited(_) | Termination::Signaled(_)) {
+                match final_scratch_cap(scratch, &plan.caps) {
+                    Ok(Some(Stop::Cap(cap))) => Termination::CapExceeded(cap),
+                    Ok(Some(Stop::Unobservable(why))) | Err(why) => {
+                        Termination::BudgetUnobservable(why)
+                    }
+                    Ok(_) => ended,
+                }
+            } else {
+                ended
+            }
+        }
         Some(Stop::Wall) => Termination::Timeout,
         Some(Stop::Cancel) => Termination::Cancelled,
         Some(Stop::Cap(cap)) => Termination::CapExceeded(cap),
         Some(Stop::Unobservable(reason)) => Termination::BudgetUnobservable(reason),
     };
-    let mut done = Done::new(termination, work.to_path_buf());
+    let mut done = Done::new(termination, work.clone());
     (done.stdout, done.stderr) = (drains.0.finish(), drains.1.finish());
     done
 }

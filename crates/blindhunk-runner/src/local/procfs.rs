@@ -22,6 +22,9 @@ pub struct Stat {
     pub session: u32,
     /// `utime` plus `stime`, in clock ticks.
     pub cpu_ticks: u64,
+    /// `cutime` plus `cstime`: the CPU time of the children this process waited for (and of
+    /// theirs, which they waited for in turn), in clock ticks.
+    pub child_ticks: u64,
     pub starttime: u64,
 }
 
@@ -54,14 +57,17 @@ pub fn parse_stat(text: &str) -> Option<Stat> {
     // Skip tty_nr .. cmajflt (fields 7..=13); utime and stime are fields 14 and 15.
     let utime: u64 = fields.nth(7)?.parse().ok()?;
     let stime: u64 = fields.next()?.parse().ok()?;
-    // Skip cutime .. itrealvalue (fields 16..=21); the next is starttime (field 22).
-    let starttime = fields.nth(6)?.parse().ok()?;
+    let cutime: u64 = fields.next()?.parse().ok()?;
+    let cstime: u64 = fields.next()?.parse().ok()?;
+    // Skip priority .. itrealvalue (fields 18..=21); the next is starttime (field 22).
+    let starttime = fields.nth(4)?.parse().ok()?;
     Some(Stat {
         state,
         ppid,
         pgid,
         session,
         cpu_ticks: utime.saturating_add(stime),
+        child_ticks: cutime.saturating_add(cstime),
         starttime,
     })
 }
@@ -138,7 +144,7 @@ pub fn rss_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
     let pages: u64 = text.split_ascii_whitespace().nth(1)?.parse().ok()?;
     // SAFETY: `sysconf` reads a constant.
     let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
-    Some(pages * page)
+    Some(pages.saturating_mul(page))
 }
 
 /// True while the identity is a live (not zombie) process with the same start time.
@@ -164,13 +170,14 @@ mod tests {
 
     #[test]
     fn stat_parses_comm_with_parens() {
-        let line = "4242 (we ) (ird) S 7 99 98 0 -1 0 0 0 0 0 30 12 0 0 20 0 1 0 123456 4096 100 18446744073709551615\n";
+        let line = "4242 (we ) (ird) S 7 99 98 0 -1 0 0 0 0 0 30 12 5 2 20 0 1 0 123456 4096 100 18446744073709551615\n";
         let want = Stat {
             state: 'S',
             ppid: 7,
             pgid: 99,
             session: 98,
             cpu_ticks: 42,
+            child_ticks: 7,
             starttime: 123_456,
         };
         assert_eq!(parse_stat(line), Some(want));
@@ -186,6 +193,7 @@ mod tests {
             pgid: session,
             session,
             cpu_ticks: 0,
+            child_ticks: 0,
             starttime,
         };
         let root = Identity {
