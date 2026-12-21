@@ -56,11 +56,23 @@ failing = []
 [[stages]]
 stage = "broken"
 state = "FAIL"
+findings = [
+  { rule = "BH.BEHAVIOR.PRESERVE", certainty = "confirmed", case_id = "retry-zero" },
+  { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
+  { rule = "BH.TESTS.PROTECTION_LOSS", certainty = "confirmed", case_id = "retry-zero" },
+]
 
 [[stages]]
 stage = "code-only"
 state = "FAIL"
+findings = [
+  { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
+  { rule = "BH.TESTS.PROTECTION_LOSS", certainty = "confirmed", case_id = "retry-zero" },
+]
 
 [[stages]]
 stage = "restored"
 state = "PASS"
+findings = [
+  { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
+]

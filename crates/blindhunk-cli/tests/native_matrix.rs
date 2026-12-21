@@ -126,13 +126,6 @@ fn stages_reference_cells() {
         .concat()
     );
     for stage in &report.stages {
-        assert_eq!(stage.verdict.state, State::Inconclusive, "{}", stage.stage);
-        let check = stage
-            .checks
-            .iter()
-            .find(|c| c.check_id == format!("analysis:{}", stage.stage));
-        let check = check.expect("analysis check");
-        assert!(check.required && check.status == CheckStatus::NotRun && check.remedy.is_some());
         for id in &stage.cell_ids {
             assert!(report.matrix.cells.iter().any(|c| &c.cell_id == id), "{id}");
         }
@@ -406,7 +399,7 @@ fn expected_text() -> String {
 fn expectation_requires_equal_cell_sets() {
     let report = run_against("cells = []\n");
     assert!(!report.expectation.matched);
-    assert_eq!(report.expectation.mismatches.len(), 9);
+    assert_eq!(report.expectation.mismatches.len(), 12);
     assert_eq!(report.process_exit_code, 1);
 
     let renamed = expected_text().replacen("cell = \"old@base\"", "cell = \"old@nowhere\"", 1);

@@ -1,15 +1,18 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use blindhunk_core::report::{
-    CONTAINMENT_NOTE, CheckResult, CheckStatus, Matrix, MatrixCell, Observation, Report, Run,
-    RuntimeKind, Stage, TrustTier,
+    CONTAINMENT_NOTE, Matrix, MatrixCell, Report, Run, RuntimeKind, Stage, TrustTier,
 };
 use blindhunk_core::verdict::{self, EvaluationInput};
 use clap::ValueEnum;
 
+use self::analyze::{Changes, Evidence, Probed};
 use crate::expect;
 use crate::fixture::{self, Fixture, FixtureError, FixtureSource, Source};
-use crate::runtime::{self, Runtime};
+use crate::runtime::{self, ProbeResult, Runtime};
+
+pub mod analyze;
+pub mod diff;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum StageKind {
@@ -29,14 +32,14 @@ impl StageKind {
         }
     }
 
-    fn production(self) -> &'static str {
+    pub fn production(self) -> &'static str {
         match self {
             Self::Broken => "candidate",
             Self::CodeOnly | Self::Restored => "corrected",
         }
     }
 
-    fn suite(self) -> &'static str {
+    pub fn suite(self) -> &'static str {
         match self {
             Self::Broken | Self::CodeOnly => "candidate",
             Self::Restored => "restored",
@@ -89,27 +92,62 @@ pub fn run_with(
         }
     }
 
-    let mut coverage = Vec::new();
-    for production in &fixture.productions {
-        let probe = if runtime::cancel_requested() {
+    let probe = |production: &Source| -> ProbeResult {
+        if runtime::cancel_requested() {
             runtime::cancelled_probe(&production.name, fixture.probe_args.len())
         } else {
             rt.probe(fixture, production, &fixture.probe_args)
-        };
-        observations.push(probe.observation);
-        coverage.push(probe.coverage);
+        }
+    };
+    let mut coverage = Vec::new();
+    let mut probes = Vec::new();
+    for production in &fixture.productions {
+        let result = probe(production);
+        observations.push(result.observation);
+        coverage.push(result.coverage);
+        probes.push(Probed {
+            name: production.name.clone(),
+            outputs: result.outputs,
+        });
+    }
+    let mut changes = Vec::new();
+    for name in ["candidate", "corrected"] {
+        let units = diff::rollback_units(
+            fixture.production("base"),
+            fixture.production(name),
+            &fixture.source_path,
+        );
+        for unit in &units {
+            let result = probe(&unit.reverted);
+            observations.push(result.observation);
+            probes.push(Probed {
+                name: unit.reverted.name.clone(),
+                outputs: result.outputs,
+            });
+        }
+        changes.push(Changes {
+            production: name.into(),
+            units,
+        });
     }
 
     let selected: Vec<StageKind> = StageKind::ALL
         .into_iter()
         .filter(|s| opts.stages.contains(s))
         .collect();
+    let evidence = Evidence {
+        fixture,
+        cells: &cells,
+        observations: &observations,
+        probes: &probes,
+        changes: &changes,
+    };
     let stages: Vec<Stage> = selected
         .iter()
-        .map(|s| stage(*s, &cells, &observations))
+        .map(|s| analyze::stage(*s, &evidence))
         .collect();
 
-    let comparison = expect::compare(expected, &cells, &observations)?;
+    let comparison = expect::compare(expected, &cells, &observations, &stages)?;
     let demo_verdict = verdict::evaluate(&EvaluationInput {
         scope: "demo".into(),
         checks: comparison.checks,
@@ -142,80 +180,6 @@ pub fn run_with(
         demo_verdict,
         replay: None,
     })
-}
-
-/// Cell evidence for one stage; without analysis the stage stays inconclusive.
-fn stage(kind: StageKind, cells: &[MatrixCell], observations: &[Observation]) -> Stage {
-    let own = format!("{}@{}", kind.suite(), kind.production());
-    let mut cell_ids = vec![own.clone()];
-    let rest = [
-        format!("{}@candidate", kind.suite()),
-        format!("{}@base", kind.suite()),
-        "old@base".into(),
-        "old@candidate".into(),
-        "old@corrected".into(),
-    ];
-    for id in rest {
-        if !cell_ids.contains(&id) {
-            cell_ids.push(id);
-        }
-    }
-    let check = |check_id: String, cell: &MatrixCell, ran: bool| {
-        let unknown = !matches!(cell.status, CheckStatus::Pass | CheckStatus::Fail);
-        let obs = observations
-            .iter()
-            .find(|o| o.check_id == cell.observation_id)
-            .filter(|_| unknown);
-        CheckResult {
-            check_id,
-            required: true,
-            status: if ran && !unknown {
-                CheckStatus::Pass
-            } else {
-                cell.status
-            },
-            error_class: obs.and_then(|o| o.error_class),
-            scope_rule: None,
-            remedy: obs.and_then(|o| o.remedy.clone()),
-        }
-    };
-    let mut checks = Vec::new();
-    for id in &cell_ids {
-        let cell = cells
-            .iter()
-            .find(|c| &c.cell_id == id)
-            .expect("every stage cell exists");
-        if *id == own {
-            checks.push(check(format!("suite:{id}"), cell, false));
-        }
-        checks.push(check(format!("cell:{id}"), cell, true));
-    }
-    checks.push(CheckResult {
-        check_id: format!("analysis:{}", kind.name()),
-        required: true,
-        status: CheckStatus::NotRun,
-        error_class: None,
-        scope_rule: None,
-        remedy: Some(
-            "stage analysis is not available in this build; the stage verdict is provisional"
-                .into(),
-        ),
-    });
-    let verdict = verdict::evaluate(&EvaluationInput {
-        scope: format!("stage:{}", kind.name()),
-        checks: checks.clone(),
-        findings: Vec::new(),
-        errors: Vec::new(),
-    });
-    Stage {
-        stage: kind.name().into(),
-        production: kind.production().into(),
-        suite: kind.suite().into(),
-        cell_ids,
-        checks,
-        findings: Vec::new(),
-        verdict,
-    }
 }
 
 /// RFC 3339 UTC from Unix seconds (Hinnant's civil-from-days).
