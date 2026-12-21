@@ -196,7 +196,7 @@ pub fn read_file(root: &Path, rel: &str) -> io::Result<ReadOutcome> {
 
 /// Name as a string; invalid UTF-8 bytes become `\xHH`. Not injective on its own (a valid name may
 /// literally spell `\xHH`), so `walk` makes non-UTF-8 keys unique.
-fn display_name(bytes: &[u8]) -> String {
+pub(crate) fn display_name(bytes: &[u8]) -> String {
     let mut out = String::new();
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());

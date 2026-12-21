@@ -31,10 +31,11 @@ pub enum ErrorCode {
     AmbiguousRoot,
     StoreError,
     StoreBusy,
+    GitFailed,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::InvalidArgument,
         Self::UnknownArgument,
         Self::ConflictingArguments,
@@ -49,6 +50,7 @@ impl ErrorCode {
         Self::AmbiguousRoot,
         Self::StoreError,
         Self::StoreBusy,
+        Self::GitFailed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -67,6 +69,7 @@ impl ErrorCode {
             Self::AmbiguousRoot => "ambiguous_root",
             Self::StoreError => "store_error",
             Self::StoreBusy => "store_busy",
+            Self::GitFailed => "git_failed",
         }
     }
 
@@ -126,6 +129,9 @@ impl ErrorCode {
             Self::StoreError => "fix the store path or file named in the message, then rerun",
             Self::StoreBusy => {
                 "retry when the other blindhunk process using the store has finished"
+            }
+            Self::GitFailed => {
+                "check that `git --version` reports 2.44 or newer, then rerun; see `blindhunk snapshot --help`"
             }
         }
     }
@@ -315,7 +321,8 @@ Error codes:
   unknown_task_start (exit 3)
   ambiguous_root (exit 3)
   store_error (exit 3)
-  store_busy (exit 2)";
+  store_busy (exit 2)
+  git_failed (exit 3)";
 
 #[derive(Args, Debug)]
 #[command(after_help = SNAPSHOT_AFTER_HELP)]
@@ -323,6 +330,9 @@ pub struct SnapshotArgs {
     /// Directory to snapshot (default: the current directory)
     #[arg(value_name = "PATH")]
     pub path: Option<PathBuf>,
+    /// Compare the index against HEAD instead of the worktree
+    #[arg(long)]
+    pub staged: bool,
     #[arg(long, value_enum, default_value = "text")]
     pub format: Format,
     /// Same as `--format json`

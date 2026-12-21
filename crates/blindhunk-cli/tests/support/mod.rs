@@ -1,0 +1,276 @@
+#![allow(dead_code)]
+//! Shared fixtures for tests that drive `blindhunk` against real Git repositories (built with the
+//! `git` CLI at test time, never checked in). Frozen after the git-snapshot slice.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, SystemTime};
+
+use serde_json::Value;
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
+
+pub fn digest(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+/// A Git repository in a temporary directory; `dir` is canonical.
+pub struct GitRepo {
+    pub tmp: tempfile::TempDir,
+    pub dir: PathBuf,
+}
+
+impl GitRepo {
+    pub fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        fs::create_dir(&dir).unwrap();
+        let repo = Self {
+            dir: dir.canonicalize().unwrap(),
+            tmp,
+        };
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo
+    }
+
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .env("LC_ALL", "C");
+        cmd
+    }
+
+    /// Runs `git` in the repository and returns stdout; any failure fails the test.
+    pub fn git_out(&self, args: &[&str]) -> Vec<u8> {
+        let out = self.command().args(args).output().expect("spawn git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        out.stdout
+    }
+
+    pub fn git(&self, args: &[&str]) -> String {
+        String::from_utf8(self.git_out(args)).unwrap().trim().into()
+    }
+
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.dir.join(rel)
+    }
+
+    pub fn write(&self, rel: &str, bytes: &str) {
+        let path = self.path(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    pub fn commit_all(&self, message: &str) -> String {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", message]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+}
+
+/// Runs the binary and fails the test when it does not finish within a minute.
+pub fn run_blindhunk_env(args: &[&str], cwd: &Path, env: &[(&str, &Path)]) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn blindhunk");
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("blindhunk {args:?} did not finish within 60 s");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+pub fn run_blindhunk(args: &[&str], cwd: &Path) -> Output {
+    run_blindhunk_env(args, cwd, &[])
+}
+
+/// `snapshot --format json` of `dir` with extra flags; exit 0 and valid JSON are asserted.
+pub fn snapshot_json(dir: &Path, extra: &[&str]) -> Value {
+    let mut args = vec!["snapshot", "--format", "json"];
+    args.extend_from_slice(extra);
+    let out = run_blindhunk(&args, dir);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+pub fn entry<'a>(v: &'a Value, path: &str) -> &'a Value {
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == path)
+        .unwrap_or_else(|| panic!("no entry {path}: {}", v["entries"]))
+}
+
+fn manifest_walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+    for e in fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let md = fs::symlink_metadata(&path).unwrap();
+        if md.is_dir() {
+            manifest_walk(root, &path, out);
+        } else if md.is_symlink() {
+            let target = fs::read_link(&path).unwrap();
+            out.insert(rel, format!("link:{}", target.display()));
+        } else {
+            let sum = digest(&fs::read(&path).unwrap());
+            out.insert(rel, format!("{:o}:{sum}", md.mode()));
+        }
+    }
+}
+
+/// BLAKE3 of every file in the worktree and under `.git/` (mode included), plus the `.git/index`
+/// mtime in nanoseconds under the key `.git/index mtime`.
+pub fn tree_manifest(root: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    manifest_walk(root, root, &mut out);
+    let md = fs::metadata(root.join(".git/index")).unwrap();
+    out.insert(
+        ".git/index mtime".into(),
+        format!("{}.{:09}", md.mtime(), md.mtime_nsec()),
+    );
+    out
+}
+
+fn set_mtime(path: &Path, secs_ago: u64) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(secs_ago))
+        .unwrap();
+}
+
+/// A dirty checkout armed to trip a careless reader: an untracked file, `src/lib.rs` staged as `v2`
+/// and edited to `v3`, a stash, a tracked file with a touched mtime and unchanged content, and a
+/// `.git/index` older than that file so a refresh would rewrite it.
+pub fn armed_dirty_repo() -> GitRepo {
+    let r = GitRepo::new();
+    r.write("src/lib.rs", "v1\n");
+    r.write("tests/t.rs", "t\n");
+    r.write("touched.txt", "same\n");
+    r.write("stashed.txt", "s1\n");
+    r.commit_all("base");
+    r.write("src/lib.rs", "v2\n");
+    r.git(&["add", "src/lib.rs"]);
+    r.write("src/lib.rs", "v3\n");
+    r.write("stashed.txt", "s2\n");
+    r.git(&["stash", "push", "-q", "--", "stashed.txt"]);
+    r.write("untracked.txt", "u\n");
+    set_mtime(&r.path("touched.txt"), 60);
+    set_mtime(&r.path(".git/index"), 2 * 86_400);
+    r
+}
+
+/// A dirty repo whose config would run code on every Git command that honours it: clean, smudge,
+/// textconv, external diff, fsmonitor (with the index extension) and three hooks, each creating a
+/// marker file in `markers` (empty when this returns). The clean filter upper-cases bytes, so a
+/// digest of filtered content never equals the raw one.
+pub struct ConfigRepo {
+    pub repo: GitRepo,
+    pub markers: PathBuf,
+}
+
+impl ConfigRepo {
+    pub fn marker_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.markers)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn clear_markers(&self) {
+        for e in fs::read_dir(&self.markers).unwrap() {
+            fs::remove_file(e.unwrap().path()).unwrap();
+        }
+    }
+}
+
+pub fn armed_config_repo() -> ConfigRepo {
+    let r = GitRepo::new();
+    let markers = r.tmp.path().join("markers");
+    fs::create_dir(&markers).unwrap();
+    let m = markers.display();
+    r.write("src/lib.rs", "alpha\n");
+    r.write("b.txt", "beta\n");
+    r.write("c.txt", "gamma\n");
+    r.write("d.txt", "delta\n");
+    r.commit_all("base");
+    r.write(".gitattributes", "* filter=mark diff=mark\n");
+    r.commit_all("attributes");
+    r.write("b.txt", "beta2\n");
+    r.git(&["add", "b.txt"]);
+    r.write("src/lib.rs", "alpha-edit\n");
+    let fsmonitor = r.tmp.path().join("fsmonitor.sh");
+    fs::write(
+        &fsmonitor,
+        format!("#!/bin/sh\ntouch {m}/fsmonitor\nprintf '\\0/'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(
+        &fsmonitor,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let configs = [
+        ("filter.mark.clean", format!("touch {m}/clean; tr a-z A-Z")),
+        ("filter.mark.smudge", format!("touch {m}/smudge; cat")),
+        ("diff.mark.textconv", format!("touch {m}/textconv; cat")),
+        ("diff.external", format!("touch {m}/external; true")),
+        ("core.fsmonitor", fsmonitor.display().to_string()),
+    ];
+    for (key, value) in configs {
+        r.git(&["config", key, &value]);
+    }
+    for hook in ["pre-commit", "post-checkout", "post-index-change"] {
+        let path = r.path(&format!(".git/hooks/{hook}"));
+        fs::write(&path, format!("#!/bin/sh\ntouch {m}/{hook}\n")).unwrap();
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    r.git(&["update-index", "--fsmonitor"]);
+    let repo = ConfigRepo { repo: r, markers };
+    repo.clear_markers();
+    // Same content, different stat data: a refresh (`diff-files`, `diff-index`) must run the clean
+    // filter on it to find out, so any injected one fires the marker.
+    set_mtime(&repo.repo.path("d.txt"), 60);
+    repo
+}
+
+/// Two independent copies of the same fixture: one to measure, one to run the positive control on.
+pub fn twin<T>(build: impl Fn() -> T) -> (T, T) {
+    (build(), build())
+}
+
+/// A directory holding an executable `git` that runs `body`; put it alone on `PATH`.
+pub fn stub_git(body: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("git");
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}

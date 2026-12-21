@@ -86,6 +86,7 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `ambiguous_root` | 3 | A root alias matches more than one stored root; `details.root_ids` lists them |
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait; retryable |
+| `git_failed` | 3 | `snapshot` found `git` but a run timed out (120 s), failed or broke the plumbing output format; a missing `git` is not an error (exit 2, `comparison.reason` `git unavailable`) |
 
 ## Provisioning the external runners
 

@@ -213,6 +213,28 @@ fn every_error_code_has_its_exact_remedy() {
             "{args:?}: {e}"
         );
     }
+    // `git_failed` needs a git that breaks the plumbing contract: a stub that succeeds silently.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = dir.path().join("bin");
+        fs::create_dir(&stub).unwrap();
+        fs::write(stub.join("git"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(stub.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(BIN)
+            .args(["snapshot", "--json"])
+            .env("PATH", &stub)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let e = json_error(&out);
+        assert_eq!(e["code"], "git_failed", "{e}");
+        assert_eq!(
+            e["remedy"],
+            "check that `git --version` reports 2.44 or newer, then rerun; see `blindhunk snapshot --help`"
+        );
+        assert_eq!(e["retryable"], false);
+    }
     let out = bh(&[]);
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),

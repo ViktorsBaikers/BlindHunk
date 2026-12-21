@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use blindhunk_repo::classify::Class;
-use blindhunk_repo::record::SnapshotRecord;
+use blindhunk_repo::record::{ComparisonReason, SelectionMode, SnapshotRecord};
 use blindhunk_repo::snapshot::{self, Selection, SnapshotError};
 use serde::Serialize;
 
@@ -16,6 +16,7 @@ impl From<SnapshotError> for CliError {
     fn from(e: SnapshotError) -> Self {
         match e {
             SnapshotError::Io { .. } => Self::new(ErrorCode::IoError, e.to_string()),
+            SnapshotError::Git(_) => Self::new(ErrorCode::GitFailed, e.to_string()),
         }
     }
 }
@@ -33,6 +34,26 @@ fn cell(s: &str) -> String {
     escape(s).replace('\n', "\\u{a}")
 }
 
+/// The resolved base and head, one line each (`head` is `worktree` or `index` when no commit).
+fn revisions(record: &SnapshotRecord) -> String {
+    let selection = &record.selection;
+    let side = |rev: &Option<blindhunk_repo::record::RevisionRef>| {
+        rev.as_ref()
+            .map(|r| format!("{} {}", cell(&r.spec), r.commit))
+    };
+    let head = side(&selection.head).unwrap_or_else(|| {
+        match selection.mode {
+            SelectionMode::Staged => "index",
+            _ => "worktree",
+        }
+        .into()
+    });
+    format!(
+        "base {}\nhead {head}",
+        side(&selection.base).unwrap_or_else(|| "-".into())
+    )
+}
+
 pub fn text(record: &SnapshotRecord) -> String {
     let root = &record.root;
     let mut out = format!(
@@ -45,6 +66,9 @@ pub fn text(record: &SnapshotRecord) -> String {
     );
     if let Some(reason) = &record.comparison.reason {
         let _ = write!(out, ": {}", tag(reason));
+    }
+    if record.selection.mode != SelectionMode::Directory {
+        let _ = write!(out, "\n{}", revisions(record));
     }
     out.push_str("\nstatus\tmode\tpath\tincomplete\n");
     for e in &record.entries {
@@ -87,7 +111,12 @@ pub fn execute(args: &SnapshotArgs, out: &mut dyn Write) -> Result<u8, CliError>
             Path::new(&cwd)
         }
     };
-    let snapshot = snapshot::resolve(dir, &Selection::Directory)?;
+    let selection = if args.staged {
+        Selection::Staged
+    } else {
+        Selection::Worktree
+    };
+    let snapshot = snapshot::resolve(dir, &selection, None)?;
     let body = match args.format() {
         Format::Json => {
             let mut json =
@@ -97,9 +126,15 @@ pub fn execute(args: &SnapshotArgs, out: &mut dyn Write) -> Result<u8, CliError>
         }
         Format::Text => text(&snapshot.record),
     };
+    // The directory identities are still printed when git is missing; the comparison is not.
+    let code = if snapshot.record.comparison.reason == Some(ComparisonReason::GitUnavailable) {
+        2
+    } else {
+        0
+    };
     match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => Ok(0),
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(0),
+        Ok(()) => Ok(code),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(code),
         Err(e) => Err(CliError::new(
             ErrorCode::IoError,
             format!("cannot write snapshot: {e}"),

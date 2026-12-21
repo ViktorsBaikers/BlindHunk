@@ -1,1 +1,827 @@
-//! Hardened git argv runner and plumbing wrappers (added with the git slice).
+//! Hardened, read-only git runner and plumbing wrappers (DEC-003, DEC-011).
+//!
+//! Only plumbing that never refreshes the index, applies a filter, textconv or external diff, or
+//! runs a hook: no `status`, `diff`, `diff-index`, `diff-files` and no `cat-file --filters`. The
+//! environment is cleared, global and system config are disabled, fsmonitor is forced off and
+//! `core.hooksPath` points at a private empty directory. Revisions always follow `--end-of-options`.
+
+use crate::record::Mode;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// Wall-clock limit per git invocation.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Cap on buffered listings; the `cat-file --batch` stream is capped per object instead.
+pub const MAX_LISTING_BYTES: usize = 512 * 1024 * 1024;
+/// Largest blob whose bytes are read (EDGE-006).
+pub const MAX_BLOB_BYTES: u64 = crate::walk::MAX_FILE_BYTES;
+const MAX_STDERR_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug)]
+pub enum GitError {
+    /// No runnable `git` on `PATH`.
+    Unavailable,
+    TimedOut(String),
+    /// Output that does not follow the documented plumbing format.
+    Protocol(String),
+    Failed {
+        args: String,
+        code: Option<i32>,
+        stderr: String,
+    },
+    Io(io::Error),
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("git unavailable"),
+            Self::TimedOut(args) => write!(f, "git timed out after 120 s: {args}"),
+            Self::Protocol(why) => write!(f, "git protocol error: {why}"),
+            Self::Failed { args, code, stderr } => {
+                let code = code.map_or_else(|| "a signal".into(), |c| c.to_string());
+                write!(f, "git {args} failed with {code}: {}", stderr.trim())
+            }
+            Self::Io(e) => write!(f, "cannot run git: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for GitError {}
+
+fn protocol(why: impl Into<String>) -> GitError {
+    GitError::Protocol(why.into())
+}
+
+/// A private, empty directory removed on drop; hooks resolve inside it and find nothing.
+struct EmptyDir(PathBuf);
+
+impl EmptyDir {
+    fn create() -> io::Result<Self> {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
+        let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("blindhunk-hooks-{name}"));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for EmptyDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Kills the child's whole process group, then reaps the child.
+fn kill_group(child: &mut Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: plain syscall; the group was created by `process_group(0)` for this child.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs `cmd` with `input` on stdin, hands stdout to `read`, and kills and reaps the child at `limit`.
+fn supervise<T: Send>(
+    mut cmd: Command,
+    input: &[u8],
+    limit: Duration,
+    read: impl FnOnce(ChildStdout) -> Result<T, GitError> + Send,
+    what: &str,
+) -> Result<(T, ExitStatus, Vec<u8>), GitError> {
+    // Its own process group, so a timeout can kill helpers that inherited the pipes too.
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => GitError::Unavailable,
+            _ => GitError::Io(e),
+        })?;
+    let (mut stdin, stdout, mut stderr) = (
+        child.stdin.take().expect("piped stdin"),
+        child.stdout.take().expect("piped stdout"),
+        child.stderr.take().expect("piped stderr"),
+    );
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // The child may exit before reading everything; its status tells the story.
+            let _ = stdin.write_all(input);
+        });
+        let out = scope.spawn(move || read(stdout));
+        let err = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut stderr).take(MAX_STDERR_BYTES).read_to_end(&mut buf);
+            let _ = io::copy(&mut stderr, &mut io::sink());
+            buf
+        });
+        let deadline = Instant::now() + limit;
+        let waited = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(None) => {
+                    kill_group(&mut child);
+                    break Err(GitError::TimedOut(what.into()));
+                }
+                Err(e) => {
+                    kill_group(&mut child);
+                    break Err(GitError::Io(e));
+                }
+            }
+        };
+        let out = out
+            .join()
+            .unwrap_or_else(|_| Err(protocol("reader thread panicked")));
+        let err = err.join().unwrap_or_default();
+        let status = waited?;
+        Ok((out?, status, err))
+    })
+}
+
+fn read_capped(mut stdout: ChildStdout) -> Result<Vec<u8>, GitError> {
+    let mut buf = Vec::new();
+    (&mut stdout)
+        .take(MAX_LISTING_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(GitError::Io)?;
+    if buf.len() > MAX_LISTING_BYTES {
+        return Err(protocol("listing exceeds 512 MiB"));
+    }
+    Ok(buf)
+}
+
+fn parse_mode(text: &str) -> Result<Mode, GitError> {
+    Mode::ALL
+        .into_iter()
+        .find(|m| m.as_str() == text)
+        .ok_or_else(|| protocol(format!("unexpected file mode {text:?}")))
+}
+
+/// Paths come from untrusted objects: absolute or `..` paths are never accepted.
+fn safe_path(path: &[u8]) -> Result<Vec<u8>, GitError> {
+    if path.is_empty() || path[0] == b'/' || path.split(|b| *b == b'/').any(|c| c == b"..") {
+        return Err(protocol(format!(
+            "unsafe path {:?}",
+            String::from_utf8_lossy(path)
+        )));
+    }
+    Ok(path.to_vec())
+}
+
+/// `NUL`-terminated records, the last one included.
+fn records(bytes: &[u8]) -> Result<Vec<&[u8]>, GitError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = bytes
+        .strip_suffix(&[0])
+        .ok_or_else(|| protocol("listing is not NUL terminated"))?;
+    Ok(body.split(|b| *b == 0).collect())
+}
+
+fn text(bytes: &[u8]) -> Result<&str, GitError> {
+    std::str::from_utf8(bytes).map_err(|_| protocol("non-UTF-8 metadata"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub mode: Mode,
+    pub oid: String,
+    pub path: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexEntry {
+    pub mode: Mode,
+    pub oid: String,
+    pub stage: u8,
+    pub path: Vec<u8>,
+}
+
+/// Object header from `cat-file --batch-check`: `None` when the object is absent.
+pub type ObjectSize = Option<u64>;
+
+/// `fixed` options, then `--end-of-options`, then the user-controlled `tail`: a revision can never
+/// be read as an option.
+fn args_with_revisions(fixed: &[&str], tail: &[&str]) -> Vec<String> {
+    fixed
+        .iter()
+        .copied()
+        .chain(["--end-of-options"])
+        .chain(tail.iter().copied())
+        .map(String::from)
+        .collect()
+}
+
+fn rev_verify_args(rev: &str) -> Vec<String> {
+    args_with_revisions(
+        &["rev-parse", "--verify", "--quiet"],
+        &[&format!("{rev}^{{commit}}")],
+    )
+}
+
+fn merge_base_args(a: &str, b: &str) -> Vec<String> {
+    args_with_revisions(&["merge-base"], &[a, b])
+}
+
+fn first_parent_args(commit: &str) -> Vec<String> {
+    args_with_revisions(&["rev-list", "--max-count=1", "--parents"], &[commit])
+}
+
+fn ls_tree_args(tree_ish: &str) -> Vec<String> {
+    args_with_revisions(&["ls-tree", "-r", "-z", "-l", "--full-tree"], &[tree_ish])
+}
+
+pub struct Git {
+    cwd: PathBuf,
+    /// Created on first use; `None` when no private directory could be made, in which case hooks
+    /// resolve below `/dev/null` (also empty, and plumbing never runs hooks anyway).
+    hooks: OnceLock<Option<EmptyDir>>,
+    timeout: Duration,
+    program: OsString,
+}
+
+impl Git {
+    /// Runs every command with `cwd` as its working directory.
+    pub fn new(cwd: &Path) -> Result<Self, GitError> {
+        Ok(Self {
+            cwd: cwd.to_owned(),
+            hooks: OnceLock::new(),
+            timeout: GIT_TIMEOUT,
+            program: "git".into(),
+        })
+    }
+
+    fn hooks_path(&self) -> &Path {
+        match self.hooks.get_or_init(|| EmptyDir::create().ok()) {
+            Some(dir) => &dir.0,
+            None => Path::new("/dev/null"),
+        }
+    }
+
+    /// The same runner rooted at `dir` (the work tree's top level once discovered).
+    pub fn with_dir(mut self, dir: PathBuf) -> Self {
+        self.cwd = dir;
+        self
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.cwd
+    }
+
+    fn command(&self, args: &[String]) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        cmd.envs([
+            ("LC_ALL", "C"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_ATTR_NOSYSTEM", "1"),
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+        ]);
+        cmd.current_dir(&self.cwd)
+            .args(["--no-pager", "-c", "core.fsmonitor=false", "-c"])
+            .arg(format!("core.hooksPath={}", self.hooks_path().display()))
+            .args(["-c", "core.untrackedCache=false"])
+            .args(args);
+        cmd
+    }
+
+    /// Buffered run; the caller inspects the exit status.
+    fn run(&self, args: &[String], input: &[u8]) -> Result<Output, GitError> {
+        let what = args.join(" ");
+        let (stdout, status, stderr) =
+            supervise(self.command(args), input, self.timeout, read_capped, &what)?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn failed(args: &[String], out: &Output) -> GitError {
+        GitError::Failed {
+            args: args.join(" "),
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    /// Stdout of a command that must succeed.
+    fn ok<S: AsRef<str>>(&self, args: &[S], input: &[u8]) -> Result<Vec<u8>, GitError> {
+        let args: Vec<String> = args.iter().map(|a| a.as_ref().into()).collect();
+        let out = self.run(&args, input)?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(Self::failed(&args, &out))
+        }
+    }
+
+    fn path_line(out: &[u8]) -> Result<PathBuf, GitError> {
+        let line = out.strip_suffix(b"\n").unwrap_or(out);
+        if line.is_empty() {
+            return Err(protocol("empty path"));
+        }
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(line)))
+    }
+
+    /// The work tree's top level, or `None` outside a Git work tree.
+    pub fn toplevel(&self) -> Result<Option<PathBuf>, GitError> {
+        let args = ["rev-parse", "--show-toplevel"].map(String::from);
+        let out = self.run(&args, b"")?;
+        if out.status.success() {
+            return Self::path_line(&out.stdout).map(Some);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("not a git repository") || stderr.contains("must be run in a work tree")
+        {
+            return Ok(None);
+        }
+        Err(Self::failed(&args, &out))
+    }
+
+    pub fn common_dir(&self) -> Result<PathBuf, GitError> {
+        let out = self.ok(
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            b"",
+        )?;
+        Self::path_line(&out)
+    }
+
+    pub fn is_shallow(&self) -> Result<bool, GitError> {
+        let out = self.ok(&["rev-parse", "--is-shallow-repository"], b"")?;
+        Ok(out.trim_ascii() == b"true")
+    }
+
+    /// The commit `rev` names, or `None` when it does not resolve to one.
+    pub fn rev_parse_commit(&self, rev: &str) -> Result<Option<String>, GitError> {
+        let args = rev_verify_args(rev);
+        let out = self.run(&args, b"")?;
+        match out.status.code() {
+            Some(0) => Ok(Some(text(out.stdout.trim_ascii())?.to_owned())),
+            Some(1) => Ok(None),
+            _ => Err(Self::failed(&args, &out)),
+        }
+    }
+
+    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>, GitError> {
+        let args = merge_base_args(a, b);
+        let out = self.run(&args, b"")?;
+        match out.status.code() {
+            Some(0) => Ok(Some(text(out.stdout.trim_ascii())?.to_owned())),
+            Some(1) => Ok(None),
+            _ => Err(Self::failed(&args, &out)),
+        }
+    }
+
+    /// The first parent of `commit`, `None` for a root commit.
+    pub fn first_parent(&self, commit: &str) -> Result<Option<String>, GitError> {
+        let out = self.ok(&first_parent_args(commit), b"")?;
+        Ok(text(&out)?.split_whitespace().nth(1).map(String::from))
+    }
+
+    /// Every blob and gitlink below `tree_ish`, in git's path order.
+    pub fn ls_tree(&self, tree_ish: &str) -> Result<Vec<TreeEntry>, GitError> {
+        let out = self.ok(&ls_tree_args(tree_ish), b"")?;
+        records(&out)?
+            .into_iter()
+            .map(|rec| {
+                let tab = rec
+                    .iter()
+                    .position(|b| *b == b'\t')
+                    .ok_or_else(|| protocol("ls-tree record without a tab"))?;
+                let mut head = text(&rec[..tab])?.split_whitespace();
+                let (Some(mode), Some(_kind), Some(oid)) = (head.next(), head.next(), head.next())
+                else {
+                    return Err(protocol("short ls-tree header"));
+                };
+                Ok(TreeEntry {
+                    mode: parse_mode(mode)?,
+                    oid: oid.to_owned(),
+                    path: safe_path(&rec[tab + 1..])?,
+                })
+            })
+            .collect()
+    }
+
+    /// Index entries, one per stage (a conflicted path has stages 1 to 3).
+    pub fn ls_files_stage(&self) -> Result<Vec<IndexEntry>, GitError> {
+        let out = self.ok(&["ls-files", "-s", "-z"], b"")?;
+        records(&out)?
+            .into_iter()
+            .map(|rec| {
+                let tab = rec
+                    .iter()
+                    .position(|b| *b == b'\t')
+                    .ok_or_else(|| protocol("ls-files record without a tab"))?;
+                let mut head = text(&rec[..tab])?.split(' ');
+                let (Some(mode), Some(oid), Some(stage)) = (head.next(), head.next(), head.next())
+                else {
+                    return Err(protocol("short ls-files header"));
+                };
+                Ok(IndexEntry {
+                    mode: parse_mode(mode)?,
+                    oid: oid.to_owned(),
+                    stage: stage
+                        .parse()
+                        .map_err(|_| protocol("bad index stage number"))?,
+                    path: safe_path(&rec[tab + 1..])?,
+                })
+            })
+            .collect()
+    }
+
+    /// Paths whose index entry is flagged skip-worktree (`ls-files -t` tag `S`).
+    pub fn ls_files_skip_worktree(&self) -> Result<Vec<Vec<u8>>, GitError> {
+        let out = self.ok(&["ls-files", "-t", "-z"], b"")?;
+        records(&out)?
+            .into_iter()
+            .filter_map(|rec| rec.strip_prefix(b"S "))
+            .map(safe_path)
+            .collect()
+    }
+
+    fn ls_files_others(&self, extra: &[&str]) -> Result<Vec<Vec<u8>>, GitError> {
+        let mut args = vec!["ls-files", "-z", "--others", "--exclude-standard"];
+        args.extend_from_slice(extra);
+        let out = self.ok(&args, b"")?;
+        records(&out)?.into_iter().map(safe_path).collect()
+    }
+
+    /// Untracked, non-ignored paths; a nested repository is listed as `dir/`.
+    pub fn ls_files_untracked(&self) -> Result<Vec<Vec<u8>>, GitError> {
+        self.ls_files_others(&[])
+    }
+
+    /// Ignored paths (a wholly ignored directory is listed as `dir/`); never read or hashed.
+    pub fn ls_files_ignored(&self) -> Result<Vec<Vec<u8>>, GitError> {
+        self.ls_files_others(&["--ignored", "--directory"])
+    }
+
+    /// Whether each path has `linguist-generated` set, read from `source` (a tree) or the worktree.
+    pub fn check_attr(
+        &self,
+        source: Option<&str>,
+        paths: &[Vec<u8>],
+    ) -> Result<Vec<bool>, GitError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let source = source.map(|s| format!("--source={s}"));
+        let mut args = vec!["check-attr", "-z", "--stdin"];
+        args.extend(source.as_deref());
+        args.push("linguist-generated");
+        let input: Vec<u8> = paths
+            .iter()
+            .flat_map(|p| p.iter().chain(&[0]))
+            .copied()
+            .collect();
+        let out = self.ok(&args, &input)?;
+        let recs = records(&out)?;
+        if recs.len() != paths.len() * 3 {
+            return Err(protocol("check-attr answered a different number of paths"));
+        }
+        Ok(recs
+            .chunks(3)
+            .map(|c| matches!(c[2], b"set" | b"true"))
+            .collect())
+    }
+
+    /// Object sizes from `cat-file --batch-check`, in input order.
+    pub fn object_sizes(&self, oids: &[String]) -> Result<Vec<ObjectSize>, GitError> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let input: String = oids.iter().map(|o| format!("{o}\n")).collect();
+        let out = self.ok(&["cat-file", "--batch-check"], input.as_bytes())?;
+        let lines: Vec<&str> = text(&out)?.lines().collect();
+        if lines.len() != oids.len() {
+            return Err(protocol(
+                "batch-check answered a different number of objects",
+            ));
+        }
+        lines
+            .into_iter()
+            .map(|line| {
+                let mut f = line.split(' ');
+                match (f.next(), f.next(), f.next()) {
+                    (Some(_), Some("missing"), None) => Ok(None),
+                    (Some(_), Some(_kind), Some(size)) => size
+                        .parse()
+                        .map(Some)
+                        .map_err(|_| protocol("bad object size")),
+                    _ => Err(protocol("short batch-check line")),
+                }
+            })
+            .collect()
+    }
+
+    /// Streams `cat-file --batch` (never `--filters`): `visit` sees each object's raw bytes (at most
+    /// `MAX_BLOB_BYTES`; a larger one is a protocol error, so check sizes first) and only its result
+    /// is kept. A missing object yields `None`.
+    pub fn read_objects<T: Send>(
+        &self,
+        oids: &[String],
+        visit: impl Fn(&[u8]) -> T + Send,
+    ) -> Result<Vec<Option<T>>, GitError> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args = ["cat-file", "--batch"].map(String::from);
+        let input: String = oids.iter().map(|o| format!("{o}\n")).collect();
+        let count = oids.len();
+        let (results, status, stderr) = supervise(
+            self.command(&args),
+            input.as_bytes(),
+            self.timeout,
+            move |stdout| {
+                let mut reader = io::BufReader::new(stdout);
+                let mut found = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut header = String::new();
+                    let n =
+                        io::BufRead::read_line(&mut reader, &mut header).map_err(GitError::Io)?;
+                    if n == 0 {
+                        return Err(protocol("batch stream ended early"));
+                    }
+                    let mut f = header.trim_end().split(' ');
+                    let size: u64 = match (f.next(), f.next(), f.next()) {
+                        (Some(_), Some("missing"), None) => {
+                            found.push(None);
+                            continue;
+                        }
+                        (Some(_), Some(_), Some(size)) => {
+                            size.parse().map_err(|_| protocol("bad object size"))?
+                        }
+                        _ => return Err(protocol("short batch header")),
+                    };
+                    if size > MAX_BLOB_BYTES {
+                        return Err(protocol("object above the read cap"));
+                    }
+                    let mut body = vec![0u8; size as usize + 1];
+                    reader.read_exact(&mut body).map_err(GitError::Io)?;
+                    if body.pop() != Some(b'\n') {
+                        return Err(protocol("object not newline terminated"));
+                    }
+                    found.push(Some(visit(&body)));
+                }
+                Ok(found)
+            },
+            &args.join(" "),
+        )?;
+        if status.success() {
+            Ok(results)
+        } else {
+            Err(Self::failed(
+                &args,
+                &Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr,
+                },
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as Std;
+
+    #[test]
+    fn timeout_kills_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("echo $$ > {}; exec sleep 30", pidfile.display()));
+        let start = Instant::now();
+        let err =
+            supervise(cmd, b"", Duration::from_millis(400), read_capped, "sleep").unwrap_err();
+        assert!(matches!(err, GitError::TimedOut(_)), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let pid = fs::read_to_string(&pidfile).unwrap();
+        assert!(
+            !Path::new("/proc").join(pid.trim()).exists(),
+            "child {pid} must be killed and reaped"
+        );
+    }
+
+    fn init_repo() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        ] {
+            let out = Std::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        tmp
+    }
+
+    fn plain_commit(dir: &Path) {
+        let out = Std::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["commit", "-q", "--allow-empty", "-m", "again"])
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn revisions_passed_after_end_of_options() {
+        let cases = [
+            (rev_verify_args("--all"), vec!["--all^{commit}"]),
+            (
+                merge_base_args("--octopus", "--all"),
+                vec!["--octopus", "--all"],
+            ),
+            (first_parent_args("--all"), vec!["--all"]),
+            (ls_tree_args("--name-only"), vec!["--name-only"]),
+        ];
+        for (args, revisions) in cases {
+            let marker = args.iter().position(|a| a == "--end-of-options").unwrap();
+            assert_eq!(args[marker + 1..], revisions, "{args:?}");
+            assert!(
+                args[..marker]
+                    .iter()
+                    .all(|a| !revisions.contains(&a.as_str()))
+            );
+        }
+        let repo = init_repo();
+        plain_commit(repo.path());
+        let git = Git::new(repo.path()).unwrap();
+        // Without the marker each of these would succeed: `merge-base --octopus HEAD` prints HEAD,
+        // `rev-list --max-count=1 --parents --all` names the newest commit and its parent.
+        assert!(!matches!(git.merge_base("--octopus", "HEAD"), Ok(Some(_))));
+        assert!(git.first_parent("--all").is_err());
+        assert!(git.ls_tree("--name-only").is_err());
+        assert_eq!(git.rev_parse_commit("--all").unwrap(), None);
+        let head = git.rev_parse_commit("HEAD").unwrap().unwrap();
+        assert_eq!(head.len(), 40);
+        assert!(git.first_parent(&head).unwrap().is_some());
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_process_group_through_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("pid");
+        let stub = script(
+            tmp.path(),
+            "git",
+            &format!("sleep 8 &\necho $! > {}\nwait", pidfile.display()),
+        );
+        let mut git = Git::new(tmp.path()).unwrap();
+        git.program = stub.into();
+        git.timeout = Duration::from_millis(300);
+        let start = Instant::now();
+        // A parallel test's fork can briefly hold the just-written stub open for writing (ETXTBSY).
+        let err = loop {
+            match git.is_shallow().unwrap_err() {
+                GitError::Io(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => break other,
+            }
+        };
+        assert!(matches!(err, GitError::TimedOut(_)), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "a grandchild kept the pipe open: {:?}",
+            start.elapsed()
+        );
+        let pid = fs::read_to_string(&pidfile).unwrap();
+        let proc = Path::new("/proc").join(pid.trim());
+        let gone = (0..60).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !proc.exists()
+        });
+        assert!(gone, "grandchild {pid} survived the timeout");
+    }
+
+    #[test]
+    fn hooks_never_run_through_the_runner() {
+        let repo = init_repo();
+        let marker = repo.path().join("hook-ran");
+        script(
+            &repo.path().join(".git/hooks"),
+            "pre-commit",
+            &format!("touch {}", marker.display()),
+        );
+        let git = Git::new(repo.path()).unwrap();
+        git.ok(
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "y",
+            ],
+            b"",
+        )
+        .unwrap();
+        assert!(!marker.exists(), "the runner ran a hook");
+        let effective = git.ok(&["config", "--get", "core.hooksPath"], b"").unwrap();
+        let effective = PathBuf::from(String::from_utf8(effective).unwrap().trim());
+        assert_eq!(fs::read_dir(effective).unwrap().count(), 0);
+        plain_commit(repo.path());
+        assert!(marker.exists(), "control: a plain commit runs the hook");
+    }
+
+    #[test]
+    fn plumbing_wrappers_answer_on_a_tiny_repo() {
+        let repo = init_repo();
+        let git = Git::new(repo.path()).unwrap();
+        let head = git.rev_parse_commit("HEAD").unwrap().unwrap();
+        assert_eq!(git.first_parent(&head).unwrap(), None);
+        assert_eq!(git.merge_base("HEAD", "HEAD").unwrap(), Some(head));
+        assert!(!git.is_shallow().unwrap());
+        assert_eq!(
+            git.toplevel().unwrap(),
+            Some(repo.path().canonicalize().unwrap())
+        );
+        assert_eq!(
+            git.common_dir().unwrap(),
+            repo.path().canonicalize().unwrap().join(".git")
+        );
+        fs::write(repo.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(
+            repo.path().join(".gitattributes"),
+            "gen.txt linguist-generated\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("ignored.txt"), "i").unwrap();
+        assert_eq!(git.ls_files_ignored().unwrap(), [b"ignored.txt".to_vec()]);
+        let paths = [b"gen.txt".to_vec(), b"other.txt".to_vec()];
+        assert_eq!(git.check_attr(None, &paths).unwrap(), [true, false]);
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(Git::new(outside.path()).unwrap().toplevel().unwrap(), None);
+    }
+
+    #[test]
+    fn unsafe_paths_are_rejected() {
+        for bad in [&b"/abs"[..], b"a/../b", b"..", b""] {
+            assert!(safe_path(bad).is_err(), "{bad:?}");
+        }
+        assert!(safe_path(b"a/b..c/d").is_ok());
+    }
+}
