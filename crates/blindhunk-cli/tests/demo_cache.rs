@@ -290,12 +290,22 @@ fn demo_inputs_use_snapshot_identity() {
     );
 }
 
+/// A cache database that cannot be opened only costs the cache; the run still completes and
+/// records its history (DEC-024, narrowed by DEC-026).
 #[test]
 fn demo_runs_when_store_unavailable() {
     let s = scratch();
     let healthy_home = tempfile::tempdir().unwrap();
     let healthy = report_of(&demo_in(&s.copy, healthy_home.path(), &[]));
-    fs::write(&s.home, "a regular file").unwrap();
+    run(&s, &[]);
+    let roots = s.home.join("cache/roots");
+    for root in fs::read_dir(&roots).unwrap() {
+        let dir = root.unwrap().path();
+        for name in ["cache.sqlite-wal", "cache.sqlite-shm"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        fs::write(dir.join("cache.sqlite"), b"not a database ".repeat(300)).unwrap();
+    }
     let out = demo_in(&s.copy, &s.home, &[]);
     let (broken, raw) = report_of(&out);
     let cache = broken.run.cache.as_ref().unwrap();
@@ -316,6 +326,24 @@ fn demo_runs_when_store_unavailable() {
         Some(i32::from(healthy.0.process_exit_code))
     );
     assert_eq!(judgments(raw), judgments(healthy.1));
+}
+
+/// A store that cannot open cannot take the run-history row either, so the run fails with
+/// `store_error` and prints no report.
+#[test]
+fn demo_fails_when_store_is_unusable() {
+    let s = scratch();
+    fs::write(&s.home, "a regular file").unwrap();
+    let out = demo_in(&s.copy, &s.home, &[]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(out.stdout.is_empty(), "no report without a usable store");
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    let error = &error["error"];
+    assert_eq!(error["code"], "store_error");
+    assert_eq!(error["retryable"], false);
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains(s.home.to_str().unwrap()), "{message}");
+    assert!(!error["remedy"].as_str().unwrap().is_empty());
     assert_eq!(fs::read(&s.home).unwrap(), b"a regular file");
 }
 
@@ -615,11 +643,38 @@ fn runner_build_change_reexecutes_all_cells() {
     );
 }
 
+/// Writes an executable script under a temporary name, syncs and closes it, then renames it into
+/// place, so no spawn ever sees a half-written file.
 #[cfg(unix)]
 fn script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp-script");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o755)
+        .open(&tmp)
+        .unwrap();
+    file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    fs::rename(&tmp, path).unwrap();
+}
+
+/// Runs a spawn that must succeed again while it fails: another test thread forking while a script
+/// is being written leaves the file briefly "text file busy" (os error 26), which passes in a moment.
+#[cfg(unix)]
+fn until_spawned<T>(mut spawn: impl FnMut() -> Option<T>) -> Option<T> {
+    for _ in 0..50 {
+        if let Some(done) = spawn() {
+            return Some(done);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    spawn()
 }
 
 #[cfg(unix)]
@@ -641,8 +696,7 @@ fn runner_identity_tracks_interpreter_node_and_versions() {
                 site.display()
             ),
         );
-        Python::with_runner(path, t)
-            .identity()
+        until_spawned(|| Python::with_runner(path.clone(), t).identity())
             .expect("fake interpreter is usable")
     };
     let base = py("python-a", "8.1", "");
@@ -691,15 +745,16 @@ fn runner_identity_tracks_interpreter_node_and_versions() {
         script(&path, &format!("echo {node} # {comment}"));
         Typescript::with_runner(path, &vitest, t).identity()
     };
+    let spawned = |name: &str, node: &str, comment: &str| {
+        until_spawned(|| ts(name, node, comment)).expect("fake node is usable")
+    };
     package("3.0.0");
     assert!(
         ts("node-a", "v22.18.0", "").is_none(),
         "no lock state: never cached"
     );
     fs::write(&lock, "{\"packages\":{}}").unwrap();
-    let ts = |name: &str, node: &str, comment: &str| {
-        ts(name, node, comment).expect("fake node is usable")
-    };
+    let ts = spawned;
     let base = ts("node-a", "v22.18.0", "");
     assert_eq!(base, ts("node-a", "v22.18.0", ""));
     assert_ne!(

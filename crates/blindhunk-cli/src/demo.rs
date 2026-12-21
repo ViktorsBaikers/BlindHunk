@@ -15,10 +15,11 @@ use blindhunk_repo::classify::{Class, classify};
 use blindhunk_repo::identity;
 use blindhunk_repo::snapshot::{self, Selection, Snapshot};
 use blindhunk_repo::store::fingerprint::env_fingerprint;
-use blindhunk_repo::store::{Location, RunManifest, Store};
+use blindhunk_repo::store::{Location, RunManifest, Store, StoreError};
 use clap::ValueEnum;
 
 use self::analyze::{Changes, Evidence, Probed};
+use crate::cli::CliError;
 use crate::expect;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -68,7 +69,34 @@ pub struct Options {
     pub variant: String,
 }
 
-pub fn run_in(opts: &Options, source: &FixtureSource) -> Result<Report, FixtureError> {
+/// Why a run stopped: a bad fixture, or run history that could not be recorded.
+#[derive(Debug)]
+pub enum RunError {
+    Fixture(FixtureError),
+    History(StoreError),
+}
+
+impl From<FixtureError> for RunError {
+    fn from(e: FixtureError) -> Self {
+        Self::Fixture(e)
+    }
+}
+
+impl From<RunError> for CliError {
+    fn from(e: RunError) -> Self {
+        match e {
+            RunError::Fixture(e) => e.into(),
+            RunError::History(e) => {
+                let message = format!("run history was not recorded: {e}");
+                let mut error = Self::from(e);
+                error.message = message;
+                error
+            }
+        }
+    }
+}
+
+pub fn run_in(opts: &Options, source: &FixtureSource) -> Result<Report, RunError> {
     // The snapshot comes first: whatever `load` reads afterwards that differs from it is caught by
     // the staleness checks, never keyed under the wrong bytes.
     let snapshot = match source.root_path() {
@@ -86,7 +114,8 @@ pub fn run_in(opts: &Options, source: &FixtureSource) -> Result<Report, FixtureE
     let rt = runtime::registry(opts.runtime);
     match (snapshot, source.root_path()) {
         (Some(snapshot), Some(root)) => {
-            let mut dir = Directory::open(snapshot, root.to_path_buf(), &*rt, &fixture, &expected);
+            let mut dir = Directory::open(snapshot, root.to_path_buf(), &*rt, &fixture, &expected)
+                .map_err(RunError::History)?;
             run_cells(
                 &*rt,
                 &fixture,
@@ -96,7 +125,7 @@ pub fn run_in(opts: &Options, source: &FixtureSource) -> Result<Report, FixtureE
                 IdentityKind::SnapshotV1,
             )
         }
-        _ => run_with(&*rt, &fixture, &expected, opts),
+        _ => Ok(run_with(&*rt, &fixture, &expected, opts)?),
     }
 }
 
@@ -152,7 +181,7 @@ impl Directory {
         rt: &dyn Runtime,
         fixture: &Fixture,
         expected: &Source,
-    ) -> Self {
+    ) -> Result<Self, StoreError> {
         let mut shared: Vec<String> = snapshot
             .record
             .entries
@@ -186,18 +215,18 @@ impl Directory {
             })
             .collect();
         let record = &snapshot.record.root;
-        let opened = Location::from_env().and_then(|loc| {
-            let store = Store::open(&loc)?;
-            let cache = Cache::open(&store, &record.root_id, &record.root_alias, &root)?;
-            Ok((store, cache))
-        });
-        let (store, cache, unavailable) = match opened {
-            Ok((store, cache)) => (Some(store), Some(cache), None),
-            Err(e) => {
-                eprintln!("warning: component cache unavailable, every cell will run: {e}");
-                (None, None, Some(format!("{}: {e}", e.code())))
-            }
-        };
+        // A store that cannot open also cannot take the run-history row, so it fails the run; only
+        // the disposable cache degrades.
+        let store = Location::from_env().and_then(|loc| Store::open(&loc))?;
+        let (cache, unavailable) =
+            match Cache::open(&store, &record.root_id, &record.root_alias, &root) {
+                Ok(cache) => (Some(cache), None),
+                Err(e) => {
+                    eprintln!("warning: component cache unavailable, every cell will run: {e}");
+                    (None, Some(format!("{}: {e}", e.code())))
+                }
+            };
+        let store = Some(store);
         // The evaluator build (this executable) and the resolved runner are key material: a rebuilt
         // evaluator, another interpreter or another runner version must not reuse a result.
         let build = std::env::current_exe()
@@ -212,7 +241,7 @@ impl Directory {
             }
             _ => String::new(),
         };
-        Self {
+        Ok(Self {
             snapshot,
             root,
             shared,
@@ -223,7 +252,7 @@ impl Directory {
             env_fingerprint,
             changed,
             components: Vec::new(),
-        }
+        })
     }
 
     /// Stops using the cache for the rest of the run; results stay correct, only slower.
@@ -428,7 +457,13 @@ impl Directory {
     }
 
     /// Stores each executed cell that is still sound, then records the run manifest.
-    fn finish(&mut self, observations: &[Observation], run_id: &str, started_at: &str) {
+    /// A run-history row that cannot be written is an error, never a warning: history is not disposable.
+    fn finish(
+        &mut self,
+        observations: &[Observation],
+        run_id: &str,
+        started_at: &str,
+    ) -> Result<(), StoreError> {
         let worktree_id = self.snapshot.record.root.worktree_id.clone();
         for i in 0..self.components.len() {
             let Some(key) = self.components[i].put.take() else {
@@ -452,11 +487,13 @@ impl Directory {
                 self.degrade("write", &e);
             }
         }
-        self.record(run_id, started_at);
+        self.record(run_id, started_at)
     }
 
-    fn record(&mut self, run_id: &str, started_at: &str) {
-        let Some(store) = &self.store else { return };
+    fn record(&mut self, run_id: &str, started_at: &str) -> Result<(), StoreError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
         let record = &self.snapshot.record.root;
         let components = self
             .components
@@ -481,12 +518,9 @@ impl Directory {
             env: Vec::new(),
             components,
         };
-        let written = store
-            .history(&record.root_id, &record.root_alias, &self.root)
-            .and_then(|h| h.record_run(manifest));
-        if let Err(e) = written {
-            eprintln!("warning: run history was not recorded: {e}");
-        }
+        store
+            .history(&record.root_id, &record.root_alias, &self.root)?
+            .record_run(manifest)
     }
 
     fn report(&self) -> RunCache {
@@ -603,6 +637,11 @@ pub fn run_with(
         None,
         IdentityKind::ProvisionalBlake3,
     )
+    .map_err(|e| match e {
+        RunError::Fixture(e) => e,
+        // No directory means no store, so history is never written here.
+        RunError::History(e) => FixtureError::new(e.to_string()),
+    })
 }
 
 fn run_cells(
@@ -612,7 +651,7 @@ fn run_cells(
     opts: &Options,
     mut dir: Option<&mut Directory>,
     identity: IdentityKind,
-) -> Result<Report, FixtureError> {
+) -> Result<Report, RunError> {
     EXECUTIONS.fetch_add(1, Ordering::Relaxed);
     check_rollback_work(fixture)?;
     let started = SystemTime::now()
@@ -694,7 +733,8 @@ fn run_cells(
 
     if let Some(d) = dir.as_deref_mut() {
         d.mark_stale(fixture, &mut observations, &mut cells);
-        d.finish(&observations, &run_id, &rfc3339(started.as_secs()));
+        d.finish(&observations, &run_id, &rfc3339(started.as_secs()))
+            .map_err(RunError::History)?;
     }
 
     let selected: Vec<StageKind> = StageKind::ALL

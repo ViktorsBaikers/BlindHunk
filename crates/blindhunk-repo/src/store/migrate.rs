@@ -1,10 +1,10 @@
 use super::StoreError;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Migration {
@@ -114,6 +114,31 @@ fn known_backup(db: &Path, from: u32, own: Option<PathBuf>) -> Option<PathBuf> {
     })
 }
 
+/// Runs `step` again while it fails busy, sleeping briefly, until `deadline`, and resets the
+/// connection's busy timeout to what is left before each try. SQLite returns `SQLITE_BUSY` at once,
+/// without calling the busy handler, for some lock upgrades (the first journal-mode switch of a new
+/// database among them), so `busy_timeout` alone is not enough.
+fn retry_busy<T>(
+    conn: &Connection,
+    deadline: Instant,
+    mut step: impl FnMut() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    loop {
+        conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        match step() {
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Opens (creating owner-only) a WAL database and brings it to the latest of `migrations`:
 /// open, back up when upgrading, migrate in one transaction, map errors.
 pub fn open_db(
@@ -127,9 +152,16 @@ pub fn open_db(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    // One deadline covers both retried steps, so they wait about one busy timeout, not two.
+    let deadline = Instant::now() + busy_timeout;
+    retry_busy(&conn, deadline, || {
+        conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+    })?;
+    let from: u32 = retry_busy(&conn, deadline, || {
+        conn.pragma_query_value(None, "user_version", |r| r.get(0))
+    })?;
+    // Back to the full timeout for the migration and for whoever uses the connection next.
     conn.busy_timeout(busy_timeout)?;
-    conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
-    let from: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if from > latest {
         return Err(StoreError::Store(format!(
             "{} has schema v{from}, newer than this blindhunk (v{latest}); upgrade blindhunk",
@@ -167,6 +199,36 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap()
+    }
+
+    /// Fresh-database races: every opener waits for the others instead of failing busy.
+    #[test]
+    fn concurrent_first_opens_all_succeed() {
+        for round in 0..30 {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("h.sqlite");
+            let gate = std::sync::Barrier::new(6);
+            let results: Vec<Result<u32, String>> = std::thread::scope(|s| {
+                let jobs: Vec<_> = (0..6)
+                    .map(|_| {
+                        s.spawn(|| {
+                            gate.wait();
+                            open_db(&db, &MIGRATIONS, Duration::from_secs(5))
+                                .map(|c| {
+                                    c.pragma_query_value(None, "user_version", |r| r.get(0))
+                                        .unwrap()
+                                })
+                                .map_err(|e| e.to_string())
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().map(|j| j.join().unwrap()).collect()
+            });
+            assert!(
+                results.iter().all(|r| *r == Ok(1)),
+                "round {round}: {results:?}"
+            );
+        }
     }
 
     #[test]

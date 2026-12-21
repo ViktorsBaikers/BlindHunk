@@ -101,6 +101,23 @@ impl ErrorCode {
                 _ => {}
             }
         }
+        if command == Some("cache") {
+            match self {
+                Self::InvalidArgument => {
+                    return "`blindhunk cache stats` lists the root IDs and aliases; `blindhunk cache --help` lists the flags";
+                }
+                Self::ConflictingArguments => {
+                    return "drop one of the conflicting options; see `blindhunk cache --help`";
+                }
+                Self::StoreError => {
+                    return "run `blindhunk cache repair` if the message names a damaged cache database; otherwise fix the store path or file it names";
+                }
+                Self::StoreBusy => {
+                    return "retry the `blindhunk cache` command when the other blindhunk process using the store has finished";
+                }
+                _ => {}
+            }
+        }
         match self {
             Self::InvalidArgument => "`blindhunk demo --help` lists the accepted values and flags",
             Self::UnknownArgument => "run `blindhunk --help` for the available flags and commands",
@@ -250,6 +267,8 @@ pub enum Command {
     Demo(DemoArgs),
     /// Print the snapshot record of a directory
     Snapshot(SnapshotArgs),
+    /// Inspect, prune and repair the disposable result cache
+    Cache(CacheArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -365,6 +384,89 @@ pub struct SnapshotArgs {
     /// Accepted for compatibility; snapshot output is never coloured
     #[arg(long)]
     pub no_color: bool,
+}
+
+const CACHE_AFTER_HELP: &str = "\
+Exit codes:
+  0  done, or a prune preview (nothing deleted without --yes)
+  2  inconclusive: store_busy, the only retryable error
+  3  invalid invocation or refusal; stderr carries the error code and its remedy
+
+Error codes:
+  invalid_argument (exit 3)
+  unknown_argument (exit 3)
+  conflicting_arguments (exit 3)
+  io_error (exit 3)
+  ambiguous_root (exit 3)
+  store_error (exit 3)
+  store_busy (exit 2)
+
+The cache is disposable; run history is never read or changed by these commands.";
+
+#[derive(Args, Debug)]
+#[command(after_help = CACHE_AFTER_HELP)]
+pub struct CacheArgs {
+    #[command(subcommand)]
+    pub command: CacheCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CacheCommand {
+    /// Entry count, bytes and age per root, plus the data and cache directories
+    Stats(CacheOpts),
+    /// Evict old or surplus entries; previews unless --yes is given
+    Prune(PruneArgs),
+    /// Quarantine corrupt entries and recreate an unreadable cache database
+    Repair(CacheOpts),
+}
+
+#[derive(Args, Debug)]
+pub struct CacheOpts {
+    /// Limit the command to one root, by root ID or unique alias
+    #[arg(long, value_name = "ID|ALIAS")]
+    pub root: Option<String>,
+    #[arg(long, value_enum, default_value = "text")]
+    pub format: Format,
+    /// Same as `--format json`
+    #[arg(long, conflicts_with = "format")]
+    pub json: bool,
+    /// Accepted for compatibility; cache output is never coloured
+    #[arg(long)]
+    pub no_color: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct PruneArgs {
+    #[command(flatten)]
+    pub opts: CacheOpts,
+    /// Remove entries unused for more than N days
+    #[arg(long, value_name = "N", default_value_t = 30)]
+    pub retain_days: u64,
+    /// After the age cut, remove the oldest entries until at most N bytes remain
+    #[arg(long, value_name = "N")]
+    pub max_bytes: Option<u64>,
+    /// Delete the listed entries (without it nothing is deleted)
+    #[arg(long)]
+    pub yes: bool,
+}
+
+impl CacheArgs {
+    pub fn opts(&self) -> &CacheOpts {
+        match &self.command {
+            CacheCommand::Stats(o) | CacheCommand::Repair(o) => o,
+            CacheCommand::Prune(p) => &p.opts,
+        }
+    }
+
+    pub fn format(&self) -> Format {
+        self.opts().format()
+    }
+}
+
+impl CacheOpts {
+    pub fn format(&self) -> Format {
+        if self.json { Format::Json } else { self.format }
+    }
 }
 
 impl SnapshotArgs {

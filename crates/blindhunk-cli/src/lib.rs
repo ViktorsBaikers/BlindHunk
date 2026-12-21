@@ -1,3 +1,4 @@
+pub mod cache_cmd;
 pub mod cli;
 pub mod demo;
 pub mod expect;
@@ -201,8 +202,10 @@ pub fn run() -> ExitCode {
         }
         Err(e) => {
             let mut error = CliError::from_clap(&e);
-            if argv.get(1).is_some_and(|a| a == "snapshot") {
-                error = error.in_command("snapshot");
+            for command in ["snapshot", "cache"] {
+                if argv.get(1).is_some_and(|a| a == command) {
+                    error = error.in_command(command);
+                }
             }
             error.print(cli::wants_json(&argv), &mut err);
             return ExitCode::from(EXIT_INVALID);
@@ -212,6 +215,10 @@ pub fn run() -> ExitCode {
         Command::Demo(args) => (execute(args, &mut out, &mut err), args.format()),
         Command::Snapshot(args) => (
             snapshot_cmd::execute(args, &mut out).map_err(|e| e.in_command("snapshot")),
+            args.format(),
+        ),
+        Command::Cache(args) => (
+            cache_cmd::execute(args, &mut out).map_err(|e| e.in_command("cache")),
             args.format(),
         ),
     };

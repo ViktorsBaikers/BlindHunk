@@ -3,6 +3,8 @@
 //! A result is reused only on exact key equality. Whatever cannot be proved (undeclared
 //! dependencies, opaque files) refuses reuse instead of guessing.
 
+pub mod maintenance;
+
 use crate::classify::{Class, Pattern, classify};
 use crate::record::{ComparisonStatus, IncompleteReason, SelectionMode, Side, SnapshotRecord};
 use crate::snapshot::Snapshot;
@@ -455,6 +457,39 @@ struct Row {
     source_run_id: Option<String>,
 }
 
+impl Row {
+    /// Why this row cannot be reused, or `None` when payload, checksum, length and run ID agree.
+    /// `lookup` (a miss) and `cache repair` (quarantine) share this one rule.
+    fn fault(&self) -> Option<&'static str> {
+        let (Some(payload), Some(sum), Some(bytes), Some(_)) = (
+            &self.payload,
+            &self.checksum,
+            self.bytes,
+            &self.source_run_id,
+        ) else {
+            return Some("malformed_row");
+        };
+        if checksum(payload) != *sum {
+            Some("checksum_mismatch")
+        } else if usize::try_from(bytes) != Ok(payload.len()) {
+            Some("length_mismatch")
+        } else {
+            None
+        }
+    }
+}
+
+/// Test hook: signals `in-write` while the `put` transaction is
+/// open and uncommitted, then waits up to 30 s so a test can SIGKILL the process mid-write.
+#[cfg(feature = "test-hooks")]
+fn kill_point() {
+    if let Some(dir) = std::env::var_os("BLINDHUNK_TEST_KILL_POINT_DIR")
+        && std::fs::write(Path::new(&dir).join("in-write"), b"").is_ok()
+    {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
 impl Cache {
     pub fn open(
         store: &Store,
@@ -506,13 +541,10 @@ impl Cache {
                 reason: MissReason::NotFound,
             });
         };
-        let sound = match (row.payload, row.checksum, row.bytes, row.source_run_id) {
-            (Some(payload), Some(sum), Some(bytes), Some(source_run_id))
-                if checksum(&payload) == sum && usize::try_from(bytes) == Ok(payload.len()) =>
-            {
-                Some((payload, source_run_id))
-            }
-            _ => None,
+        let sound = if row.fault().is_none() {
+            row.payload.zip(row.source_run_id)
+        } else {
+            None
         };
         let Some((payload, source_run_id)) = sound else {
             (self.warn)(&format!(
@@ -574,6 +606,8 @@ impl Cache {
                 source_run_id,
             ],
         )?;
+        #[cfg(feature = "test-hooks")]
+        kill_point();
         tx.commit()?;
         Ok(())
     }
