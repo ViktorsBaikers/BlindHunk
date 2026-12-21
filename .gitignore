@@ -1,0 +1,3 @@
+/target
+fixtures/retry/python/.venv/
+fixtures/retry/typescript/node_modules/

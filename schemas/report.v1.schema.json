@@ -1,0 +1,1122 @@
+{
+  "$defs": {
+    "Category": {
+      "enum": [
+        "regression",
+        "intended_change",
+        "protection_loss",
+        "observed_divergence"
+      ],
+      "type": "string"
+    },
+    "Certainty": {
+      "enum": [
+        "confirmed",
+        "observed",
+        "heuristic",
+        "semantic"
+      ],
+      "type": "string"
+    },
+    "CheckResult": {
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "error_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorClass"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remedy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "scope_rule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        }
+      },
+      "required": [
+        "check_id",
+        "error_class",
+        "remedy",
+        "required",
+        "scope_rule",
+        "status"
+      ],
+      "type": "object"
+    },
+    "CheckStatus": {
+      "enum": [
+        "pass",
+        "fail",
+        "inconclusive",
+        "not_run",
+        "not_applicable",
+        "cancelled",
+        "stale"
+      ],
+      "type": "string"
+    },
+    "ContractDigest": {
+      "properties": {
+        "blake3": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "blake3",
+        "id",
+        "path"
+      ],
+      "type": "object"
+    },
+    "Coverage": {
+      "properties": {
+        "denominator": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "numerator": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "production": {
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/CoverageStatus"
+        },
+        "unit": {
+          "$ref": "#/$defs/CoverageUnit"
+        }
+      },
+      "required": [
+        "denominator",
+        "numerator",
+        "production",
+        "reason",
+        "status",
+        "unit"
+      ],
+      "type": "object"
+    },
+    "CoverageStatus": {
+      "enum": [
+        "measured",
+        "unavailable"
+      ],
+      "type": "string"
+    },
+    "CoverageUnit": {
+      "enum": [
+        "executable body lines"
+      ],
+      "type": "string"
+    },
+    "Digest": {
+      "properties": {
+        "blake3": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "blake3",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ErrorClass": {
+      "enum": [
+        "no_tests",
+        "collection",
+        "dependency",
+        "timeout",
+        "protocol",
+        "runner_unavailable",
+        "non_assertion_failure",
+        "ambiguous_oracle",
+        "unsupported_platform",
+        "cancelled",
+        "internal"
+      ],
+      "type": "string"
+    },
+    "ExitKind": {
+      "enum": [
+        "exited",
+        "signaled",
+        "timeout",
+        "cancelled",
+        "in_process"
+      ],
+      "type": "string"
+    },
+    "ExitState": {
+      "properties": {
+        "code": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ExitKind"
+        }
+      },
+      "required": [
+        "code",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "Expectation": {
+      "properties": {
+        "matched": {
+          "type": "boolean"
+        },
+        "mismatches": {
+          "items": {
+            "$ref": "#/$defs/Mismatch"
+          },
+          "type": "array"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "matched",
+        "mismatches",
+        "source"
+      ],
+      "type": "object"
+    },
+    "FailingAssertion": {
+      "properties": {
+        "assertion": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "production": {
+          "type": "string"
+        },
+        "suite": {
+          "type": "string"
+        },
+        "test_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "assertion",
+        "location",
+        "message",
+        "production",
+        "suite",
+        "test_id"
+      ],
+      "type": "object"
+    },
+    "Failure": {
+      "properties": {
+        "assertion": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "test_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "assertion",
+        "location",
+        "message",
+        "test_id"
+      ],
+      "type": "object"
+    },
+    "Finding": {
+      "properties": {
+        "category": {
+          "$ref": "#/$defs/Category"
+        },
+        "certainty": {
+          "$ref": "#/$defs/Certainty"
+        },
+        "evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "failing_assertion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FailingAssertion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/Location"
+        },
+        "message": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "repair": {
+          "$ref": "#/$defs/Repair"
+        },
+        "reproduce": {
+          "$ref": "#/$defs/Reproduce"
+        },
+        "requirement_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rollback": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rollback"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rule": {
+          "type": "string"
+        },
+        "rule_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "test_diff": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "witness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Witness"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "category",
+        "certainty",
+        "evidence_ids",
+        "failing_assertion",
+        "id",
+        "location",
+        "message",
+        "origin",
+        "repair",
+        "reproduce",
+        "requirement_ids",
+        "rollback",
+        "rule",
+        "rule_version",
+        "severity",
+        "test_diff",
+        "witness"
+      ],
+      "type": "object"
+    },
+    "Freshness": {
+      "enum": [
+        "fresh"
+      ],
+      "type": "string"
+    },
+    "IdentityKind": {
+      "enum": [
+        "provisional-blake3"
+      ],
+      "type": "string"
+    },
+    "Inputs": {
+      "properties": {
+        "base_production": {
+          "$ref": "#/$defs/Digest"
+        },
+        "candidate_production": {
+          "$ref": "#/$defs/Digest"
+        },
+        "candidate_suite": {
+          "$ref": "#/$defs/Digest"
+        },
+        "contracts": {
+          "items": {
+            "$ref": "#/$defs/ContractDigest"
+          },
+          "type": "array"
+        },
+        "corrected_production": {
+          "$ref": "#/$defs/Digest"
+        },
+        "identity": {
+          "$ref": "#/$defs/IdentityKind"
+        },
+        "old_suite": {
+          "$ref": "#/$defs/Digest"
+        },
+        "requirements": {
+          "$ref": "#/$defs/Digest"
+        },
+        "restored_suite": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [
+        "base_production",
+        "candidate_production",
+        "candidate_suite",
+        "contracts",
+        "corrected_production",
+        "identity",
+        "old_suite",
+        "requirements",
+        "restored_suite"
+      ],
+      "type": "object"
+    },
+    "Location": {
+      "properties": {
+        "byte_offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "byte_offset",
+        "line",
+        "path"
+      ],
+      "type": "object"
+    },
+    "Matrix": {
+      "properties": {
+        "cells": {
+          "items": {
+            "$ref": "#/$defs/MatrixCell"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "cells"
+      ],
+      "type": "object"
+    },
+    "MatrixCell": {
+      "properties": {
+        "cell_id": {
+          "type": "string"
+        },
+        "failing_test_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "observation_id": {
+          "type": "string"
+        },
+        "passed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "production": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "suite": {
+          "type": "string"
+        },
+        "total": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cell_id",
+        "failing_test_ids",
+        "observation_id",
+        "passed",
+        "production",
+        "status",
+        "suite",
+        "total"
+      ],
+      "type": "object"
+    },
+    "Mismatch": {
+      "properties": {
+        "expected": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/MismatchKind"
+        },
+        "observed": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expected",
+        "id",
+        "kind",
+        "observed"
+      ],
+      "type": "object"
+    },
+    "MismatchKind": {
+      "enum": [
+        "cell",
+        "stage",
+        "finding"
+      ],
+      "type": "string"
+    },
+    "Observation": {
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "check_id": {
+          "type": "string"
+        },
+        "command_template": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorClass"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exit_state": {
+          "$ref": "#/$defs/ExitState"
+        },
+        "failing_test_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "failures": {
+          "items": {
+            "$ref": "#/$defs/Failure"
+          },
+          "type": "array"
+        },
+        "freshness": {
+          "$ref": "#/$defs/Freshness"
+        },
+        "kind": {
+          "$ref": "#/$defs/ObservationKind"
+        },
+        "production": {
+          "type": "string"
+        },
+        "remedy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runner_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "suite": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tests_collected": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tests_failed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tests_passed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "argv",
+        "check_id",
+        "command_template",
+        "duration_ms",
+        "error_class",
+        "exit_state",
+        "failing_test_ids",
+        "failures",
+        "freshness",
+        "kind",
+        "production",
+        "remedy",
+        "runner_version",
+        "status",
+        "suite",
+        "tests_collected",
+        "tests_failed",
+        "tests_passed"
+      ],
+      "type": "object"
+    },
+    "ObservationKind": {
+      "enum": [
+        "suite",
+        "probe"
+      ],
+      "type": "string"
+    },
+    "Origin": {
+      "enum": [
+        "behavior_comparison",
+        "suite_matrix"
+      ],
+      "type": "string"
+    },
+    "Reason": {
+      "properties": {
+        "check_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "code": {
+          "$ref": "#/$defs/ReasonCode"
+        },
+        "finding_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "remedy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "check_id",
+        "code",
+        "finding_id",
+        "message",
+        "remedy"
+      ],
+      "type": "object"
+    },
+    "ReasonCode": {
+      "enum": [
+        "check_cancelled",
+        "evaluation_error",
+        "invalid_finding",
+        "blocking_finding",
+        "required_check_failed",
+        "required_check_unknown",
+        "scope_rule_missing",
+        "contradictory_status",
+        "advisory_finding",
+        "optional_check_not_passing"
+      ],
+      "type": "string"
+    },
+    "Repair": {
+      "properties": {
+        "actions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "actions",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "Replay": {
+      "properties": {
+        "replayed_at": {
+          "type": "string"
+        },
+        "source_run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "replayed_at",
+        "source_run_id"
+      ],
+      "type": "object"
+    },
+    "Reproduce": {
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "argv"
+      ],
+      "type": "object"
+    },
+    "RevertedOutput": {
+      "properties": {
+        "args": {
+          "items": true,
+          "type": "array"
+        },
+        "candidate": true,
+        "case_id": {
+          "type": "string"
+        },
+        "reverted": true
+      },
+      "required": [
+        "args",
+        "candidate",
+        "case_id",
+        "reverted"
+      ],
+      "type": "object"
+    },
+    "Rollback": {
+      "properties": {
+        "reverted_outputs": {
+          "items": {
+            "$ref": "#/$defs/RevertedOutput"
+          },
+          "type": "array"
+        },
+        "unit": {
+          "type": "string"
+        },
+        "violated_requirement_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "reverted_outputs",
+        "unit",
+        "violated_requirement_ids"
+      ],
+      "type": "object"
+    },
+    "Run": {
+      "properties": {
+        "containment_note": {
+          "type": "string"
+        },
+        "inputs": {
+          "$ref": "#/$defs/Inputs"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "runtime": {
+          "$ref": "#/$defs/RuntimeKind"
+        },
+        "seed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "selected_checks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "tool_version": {
+          "type": "string"
+        },
+        "trust_tier": {
+          "$ref": "#/$defs/TrustTier"
+        },
+        "variant": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "containment_note",
+        "inputs",
+        "run_id",
+        "runtime",
+        "seed",
+        "selected_checks",
+        "started_at",
+        "tool_version",
+        "trust_tier",
+        "variant"
+      ],
+      "type": "object"
+    },
+    "RuntimeKind": {
+      "enum": [
+        "native-builtin",
+        "python-pytest",
+        "typescript-vitest"
+      ],
+      "type": "string"
+    },
+    "Severity": {
+      "enum": [
+        "error",
+        "warning",
+        "info"
+      ],
+      "type": "string"
+    },
+    "Stage": {
+      "properties": {
+        "cell_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/CheckResult"
+          },
+          "type": "array"
+        },
+        "findings": {
+          "items": {
+            "$ref": "#/$defs/Finding"
+          },
+          "type": "array"
+        },
+        "production": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "suite": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict"
+        }
+      },
+      "required": [
+        "cell_ids",
+        "checks",
+        "findings",
+        "production",
+        "stage",
+        "suite",
+        "verdict"
+      ],
+      "type": "object"
+    },
+    "State": {
+      "description": "Declared in precedence order, lowest first, so `Ord` is the §4.4 precedence.",
+      "enum": [
+        "PASS",
+        "WARN",
+        "INCONCLUSIVE",
+        "FAIL",
+        "ERROR",
+        "CANCELLED"
+      ],
+      "type": "string"
+    },
+    "TrustTier": {
+      "enum": [
+        "trusted-local"
+      ],
+      "type": "string"
+    },
+    "Verdict": {
+      "properties": {
+        "blocking": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "exit_code": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mandatory_complete": {
+          "type": "boolean"
+        },
+        "omissions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reasons": {
+          "items": {
+            "$ref": "#/$defs/Reason"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/State"
+        },
+        "unknown_checks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "blocking",
+        "exit_code",
+        "mandatory_complete",
+        "omissions",
+        "reasons",
+        "scope",
+        "state",
+        "unknown_checks"
+      ],
+      "type": "object"
+    },
+    "Witness": {
+      "properties": {
+        "args": {
+          "items": true,
+          "type": "array"
+        },
+        "base": true,
+        "candidate": true,
+        "case_id": {
+          "type": "string"
+        },
+        "input_domain": {
+          "type": "string"
+        },
+        "reverted": true
+      },
+      "required": [
+        "args",
+        "base",
+        "candidate",
+        "case_id",
+        "input_domain",
+        "reverted"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "coverage": {
+      "items": {
+        "$ref": "#/$defs/Coverage"
+      },
+      "type": "array"
+    },
+    "demo_verdict": {
+      "$ref": "#/$defs/Verdict"
+    },
+    "expectation": {
+      "$ref": "#/$defs/Expectation"
+    },
+    "matrix": {
+      "$ref": "#/$defs/Matrix"
+    },
+    "observations": {
+      "items": {
+        "$ref": "#/$defs/Observation"
+      },
+      "type": "array"
+    },
+    "process_exit_code": {
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "replay": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Replay"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "run": {
+      "$ref": "#/$defs/Run"
+    },
+    "schema_version": {
+      "const": 1,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "stages": {
+      "items": {
+        "$ref": "#/$defs/Stage"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "coverage",
+    "demo_verdict",
+    "expectation",
+    "matrix",
+    "observations",
+    "process_exit_code",
+    "run",
+    "schema_version",
+    "stages"
+  ],
+  "title": "Report",
+  "type": "object"
+}
