@@ -6,6 +6,7 @@ pub mod native;
 pub mod render;
 pub mod replay;
 pub mod runtime;
+pub mod snapshot_cmd;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -90,7 +91,7 @@ pub fn emit(report: &Report, format: Format, out: &mut dyn Write, err: &mut dyn 
     };
     deliver(report, &plain, out, err).unwrap_or_else(|e| {
         e.print(false, err);
-        EXIT_INVALID
+        e.code.exit_code()
     })
 }
 
@@ -199,14 +200,24 @@ pub fn run() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            CliError::from_clap(&e).print(cli::wants_json(&argv), &mut err);
+            let mut error = CliError::from_clap(&e);
+            if argv.get(1).is_some_and(|a| a == "snapshot") {
+                error = error.in_command("snapshot");
+            }
+            error.print(cli::wants_json(&argv), &mut err);
             return ExitCode::from(EXIT_INVALID);
         }
     };
-    let Command::Demo(args) = cli.command;
-    ExitCode::from(execute(&args, &mut out, &mut err).unwrap_or_else(|e| {
-        e.print(args.format() == Format::Json, &mut err);
-        EXIT_INVALID
+    let (result, format) = match &cli.command {
+        Command::Demo(args) => (execute(args, &mut out, &mut err), args.format()),
+        Command::Snapshot(args) => (
+            snapshot_cmd::execute(args, &mut out).map_err(|e| e.in_command("snapshot")),
+            args.format(),
+        ),
+    };
+    ExitCode::from(result.unwrap_or_else(|e| {
+        e.print(format == Format::Json, &mut err);
+        e.code.exit_code()
     }))
 }
 

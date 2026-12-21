@@ -21,6 +21,7 @@ the exit code the command returns.
 blindhunk demo [--runtime native|python|typescript] [--stage broken|code-only|restored]...
                [--variant NAME] [--fixture-dir PATH] [--format text|json | --json]
                [--output PATH] [--replay FILE] [--no-color] [--offline] [--no-input]
+blindhunk snapshot [PATH] [--format text|json | --json] [--no-color]
 blindhunk --help | --version
 ```
 
@@ -40,36 +41,51 @@ Reports follow `schemas/report.v1.schema.json`. A replayed text report starts wi
 replayed JSON report carries `replay.source_run_id` (the stored `run.run_id`); both exit 0 whatever the stored
 run concluded. Replay reads at most 16 MiB.
 
+`blindhunk snapshot` prints the snapshot record of PATH (default: the current directory): the root, the comparison
+status, every file with its class, mode and BLAKE3 digest, and one identity per path class. A directory that is not a
+Git repository has `comparison: unavailable` with reason `not a git repository`. Symlinks are never followed (their
+digest is that of the link text) and special files are never opened; a file over 16 MiB is `incomplete: too_large`.
+The JSON record follows `schemas/snapshot.v1.schema.json`; fields are described in
+[docs/snapshot-record.md](docs/snapshot-record.md).
+
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay |
 | 1 | The demonstration did not match its expectations |
-| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed |
-| 3 | Invalid invocation (see Errors) |
+| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, or `snapshot` found the store busy |
+| 3 | Invalid invocation or refusal (see Errors) |
 | 130 | Cancelled by SIGINT; stdout stays empty, stderr says `cancelled; N cells not run`, and an `--output` file is not left behind |
 
 ## Errors
 
-Every invalid invocation exits 3. With `--format json` or `--json`, stderr is one JSON object; otherwise one
-plain `error:` line followed by a `remedy:` line.
+Every invalid invocation exits 3, except `store_busy`, which exits 2. With `--format json` or `--json`, stderr is
+one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 
 ```json
-{"error":{"code":"invalid_argument","details":{"argument":"--runtime <RUNTIME>","value":"ruby"},"exit_code":3,"message":"invalid value 'ruby' for '--runtime <RUNTIME>'; accepted: native, python, typescript","remedy":"`blindhunk demo --help` lists the accepted values and flags"}}
+{"error":{"code":"invalid_argument","details":{"argument":"--runtime <RUNTIME>","value":"ruby"},"exit_code":3,"message":"invalid value 'ruby' for '--runtime <RUNTIME>'; accepted: native, python, typescript","remedy":"`blindhunk demo --help` lists the accepted values and flags","retryable":false}}
 ```
 
-`remedy` is a string and `details` an object or `null`. `code` is one of this closed set:
+`remedy` is a string, `details` an object or `null` and `retryable` a boolean that is true only for `store_busy`.
+`code` is one of this closed set:
 
-| Code | When |
-| --- | --- |
-| `invalid_argument` | A flag value is not accepted (`--runtime`, `--stage`, `--variant`, `--format`) |
-| `unknown_argument` | An unknown flag or command |
-| `conflicting_arguments` | Options that exclude each other: `--json` with `--format`, `--replay` with an execution flag, `--fixture-dir` with `python` or `typescript` |
-| `invalid_fixture` | `--fixture-dir` is missing, unreadable, over a size limit, holds symlinks or special files, or its manifest or TOML is wrong |
-| `invalid_replay` | The `--replay` file is unreadable, over 16 MiB, not JSON, `schema_version` is not 1, or it is not a report v1 |
-| `output_exists` | The `--output` path already exists (even as a dangling symlink); its bytes stay unchanged |
-| `io_error` | Writing the report failed (missing directory, permissions, closed disk) |
+| Code | Exit | When |
+| --- | --- | --- |
+| `invalid_argument` | 3 | A flag value is not accepted (`--runtime`, `--stage`, `--variant`, `--format`) |
+| `unknown_argument` | 3 | An unknown flag or command |
+| `conflicting_arguments` | 3 | Options that exclude each other: `--json` with `--format`, `--replay` with an execution flag, `--fixture-dir` with `python` or `typescript` |
+| `invalid_fixture` | 3 | `--fixture-dir` is missing, unreadable, over a size limit, holds symlinks or special files, or its manifest or TOML is wrong |
+| `invalid_replay` | 3 | The `--replay` file is unreadable, over 16 MiB, not JSON, `schema_version` is not 1, or it is not a report v1 |
+| `output_exists` | 3 | The `--output` path already exists (even as a dangling symlink); its bytes stay unchanged |
+| `io_error` | 3 | Writing the report failed (missing directory, permissions, closed disk), or the `snapshot` PATH cannot be read |
+| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit |
+| `missing_merge_base` | 3 | `snapshot --merge-base` found no common ancestor of the two revisions |
+| `shallow_history` | 3 | A revision or merge base is missing because the clone is shallow |
+| `unknown_task_start` | 3 | `snapshot --task-start` names an ID that was never captured for this worktree |
+| `ambiguous_root` | 3 | A root alias matches more than one stored root; `details.root_ids` lists them |
+| `store_error` | 3 | The user-private store cannot be created, opened or migrated; the message names the value or backup |
+| `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait; retryable |
 
 ## Provisioning the external runners
 

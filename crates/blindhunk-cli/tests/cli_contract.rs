@@ -42,6 +42,7 @@ fn json_error(out: &Output) -> Value {
         "{v}"
     );
     assert!(e["details"].is_null() || e["details"].is_object(), "{v}");
+    assert_eq!(e["retryable"], false, "{v}");
     assert!(
         ErrorCode::ALL.iter().any(|c| e["code"] == c.as_str()),
         "{v}"
@@ -142,7 +143,7 @@ fn every_error_code_has_its_exact_remedy() {
         missing.to_str().unwrap(),
     );
     let invalid = "`blindhunk demo --help` lists the accepted values and flags";
-    let cases: [(&[&str], &str, &str); 9] = [
+    let cases: [(&[&str], &str, &str); 12] = [
         (
             &["demo", "--runtime", "ruby", "--json"],
             "invalid_argument",
@@ -187,6 +188,21 @@ fn every_error_code_has_its_exact_remedy() {
             &["demo", "--output", missing, "--json"],
             "io_error",
             "check that the path exists and is writable",
+        ),
+        (
+            &["snapshot", "--format", "xml", "--json"],
+            "invalid_argument",
+            "`blindhunk snapshot --help` lists the accepted values and flags",
+        ),
+        (
+            &["snapshot", "--format", "text", "--json"],
+            "conflicting_arguments",
+            "drop one of the conflicting options; see `blindhunk snapshot --help`",
+        ),
+        (
+            &["snapshot", "/no/such/dir", "--json"],
+            "io_error",
+            "check that the path exists and is readable",
         ),
     ];
     for (args, code, remedy) in cases {
@@ -457,10 +473,13 @@ fn fixture_format_doc_examples_parse() {
 
 fn parse(extra: &[&str]) -> blindhunk_cli::cli::DemoArgs {
     let argv = [&["blindhunk", "demo"][..], extra].concat();
-    let blindhunk_cli::cli::Command::Demo(args) = blindhunk_cli::cli::Cli::try_parse_from(argv)
+    match blindhunk_cli::cli::Cli::try_parse_from(argv)
         .unwrap()
-        .command;
-    args
+        .command
+    {
+        blindhunk_cli::cli::Command::Demo(args) => args,
+        other => panic!("expected the demo command: {other:?}"),
+    }
 }
 
 #[test]

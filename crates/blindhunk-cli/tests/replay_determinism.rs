@@ -300,7 +300,9 @@ fn replay_never_enters_the_demo_engine() {
     let file = stored(dir.path(), "r.json", &native_report(&[]));
     let run = |extra: &[&str]| {
         let argv = [&["blindhunk", "demo"][..], extra].concat();
-        let Command::Demo(args) = Cli::try_parse_from(argv).unwrap().command;
+        let Command::Demo(args) = Cli::try_parse_from(argv).unwrap().command else {
+            unreachable!()
+        };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = execute(&args, &mut out, &mut err).unwrap();
         (code, String::from_utf8(out).unwrap())

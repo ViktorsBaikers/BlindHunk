@@ -24,10 +24,17 @@ pub enum ErrorCode {
     InvalidReplay,
     OutputExists,
     IoError,
+    InvalidRevision,
+    MissingMergeBase,
+    ShallowHistory,
+    UnknownTaskStart,
+    AmbiguousRoot,
+    StoreError,
+    StoreBusy,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 14] = [
         Self::InvalidArgument,
         Self::UnknownArgument,
         Self::ConflictingArguments,
@@ -35,6 +42,13 @@ impl ErrorCode {
         Self::InvalidReplay,
         Self::OutputExists,
         Self::IoError,
+        Self::InvalidRevision,
+        Self::MissingMergeBase,
+        Self::ShallowHistory,
+        Self::UnknownTaskStart,
+        Self::AmbiguousRoot,
+        Self::StoreError,
+        Self::StoreBusy,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -46,10 +60,44 @@ impl ErrorCode {
             Self::InvalidReplay => "invalid_replay",
             Self::OutputExists => "output_exists",
             Self::IoError => "io_error",
+            Self::InvalidRevision => "invalid_revision",
+            Self::MissingMergeBase => "missing_merge_base",
+            Self::ShallowHistory => "shallow_history",
+            Self::UnknownTaskStart => "unknown_task_start",
+            Self::AmbiguousRoot => "ambiguous_root",
+            Self::StoreError => "store_error",
+            Self::StoreBusy => "store_busy",
         }
     }
 
-    fn remedy(self) -> &'static str {
+    /// Only a busy store is inconclusive (2); every other invocation error is 3.
+    pub fn exit_code(self) -> u8 {
+        if self == Self::StoreBusy {
+            2
+        } else {
+            EXIT_INVALID
+        }
+    }
+
+    /// True only where rerunning the same command later can succeed.
+    pub fn retryable(self) -> bool {
+        self == Self::StoreBusy
+    }
+
+    /// `command` is the failing subcommand when it is not the demo, so the remedy points at its help.
+    fn remedy(self, command: Option<&str>) -> &'static str {
+        if command == Some("snapshot") {
+            match self {
+                Self::InvalidArgument => {
+                    return "`blindhunk snapshot --help` lists the accepted values and flags";
+                }
+                Self::ConflictingArguments => {
+                    return "drop one of the conflicting options; see `blindhunk snapshot --help`";
+                }
+                Self::IoError => return "check that the path exists and is readable",
+                _ => {}
+            }
+        }
         match self {
             Self::InvalidArgument => "`blindhunk demo --help` lists the accepted values and flags",
             Self::UnknownArgument => "run `blindhunk --help` for the available flags and commands",
@@ -66,6 +114,19 @@ impl ErrorCode {
                 "choose a path that does not exist; blindhunk never overwrites files"
             }
             Self::IoError => "check that the path exists and is writable",
+            Self::InvalidRevision => {
+                "check the spelling of the revision, then run `git fetch --all --tags` if it is a remote revision"
+            }
+            Self::MissingMergeBase => {
+                "compare two explicit revisions with `blindhunk snapshot --base <A> --head <B>`"
+            }
+            Self::ShallowHistory => "fetch the missing history with `git fetch --unshallow`",
+            Self::UnknownTaskStart => "pick one of the IDs in `details.task_start_ids`",
+            Self::AmbiguousRoot => "pass a full root ID from `details.root_ids`",
+            Self::StoreError => "fix the store path or file named in the message, then rerun",
+            Self::StoreBusy => {
+                "retry when the other blindhunk process using the store has finished"
+            }
         }
     }
 }
@@ -75,6 +136,8 @@ pub struct CliError {
     pub code: ErrorCode,
     pub message: String,
     pub details: Option<Value>,
+    /// The subcommand that failed (`snapshot`), `None` for the demo and for errors before one is known.
+    pub command: Option<&'static str>,
 }
 
 impl CliError {
@@ -83,7 +146,13 @@ impl CliError {
             code,
             message: message.into(),
             details: None,
+            command: None,
         }
+    }
+
+    pub fn in_command(mut self, command: &'static str) -> Self {
+        self.command = Some(command);
+        self
     }
 
     pub fn from_clap(e: &clap::Error) -> Self {
@@ -120,18 +189,20 @@ impl CliError {
             code,
             message,
             details: (!details.is_empty()).then_some(Value::Object(details)),
+            command: None,
         }
     }
 
     /// One JSON object, or one plain line plus the remedy.
     pub fn print(&self, json: bool, err: &mut dyn Write) {
-        let remedy = self.code.remedy();
+        let remedy = self.code.remedy(self.command);
         let _ = if json {
             let body = json!({"error": {
                 "code": self.code.as_str(),
                 "message": self.message,
-                "exit_code": EXIT_INVALID,
+                "exit_code": self.code.exit_code(),
                 "remedy": remedy,
+                "retryable": self.code.retryable(),
                 "details": self.details,
             }});
             writeln!(err, "{body}")
@@ -171,6 +242,8 @@ pub struct Cli {
 pub enum Command {
     /// Run the green-PR retry demonstration
     Demo(DemoArgs),
+    /// Print the snapshot record of a directory
+    Snapshot(SnapshotArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -223,6 +296,47 @@ pub struct DemoArgs {
     /// Accepted for compatibility; the demo never prompts
     #[arg(long)]
     pub no_input: bool,
+}
+
+const SNAPSHOT_AFTER_HELP: &str = "\
+Exit codes:
+  0  snapshot printed
+  2  inconclusive: store_busy, the only retryable error
+  3  invalid invocation or refusal; stderr carries the error code and its remedy
+
+Error codes:
+  invalid_argument (exit 3)
+  unknown_argument (exit 3)
+  conflicting_arguments (exit 3)
+  io_error (exit 3)
+  invalid_revision (exit 3)
+  missing_merge_base (exit 3)
+  shallow_history (exit 3)
+  unknown_task_start (exit 3)
+  ambiguous_root (exit 3)
+  store_error (exit 3)
+  store_busy (exit 2)";
+
+#[derive(Args, Debug)]
+#[command(after_help = SNAPSHOT_AFTER_HELP)]
+pub struct SnapshotArgs {
+    /// Directory to snapshot (default: the current directory)
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "text")]
+    pub format: Format,
+    /// Same as `--format json`
+    #[arg(long, conflicts_with = "format")]
+    pub json: bool,
+    /// Accepted for compatibility; snapshot output is never coloured
+    #[arg(long)]
+    pub no_color: bool,
+}
+
+impl SnapshotArgs {
+    pub fn format(&self) -> Format {
+        if self.json { Format::Json } else { self.format }
+    }
 }
 
 impl DemoArgs {

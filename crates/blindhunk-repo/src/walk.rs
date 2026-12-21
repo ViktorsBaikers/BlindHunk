@@ -1,1 +1,361 @@
-//! No-follow filesystem reads for worktree and directory sides (added with the directory slice).
+//! No-follow filesystem reads for worktree and directory sides.
+//!
+//! Every content open is relative to an already verified directory descriptor with `O_NOFOLLOW`; a
+//! symlink is never opened (its digest is the BLAKE3 of its link text) and only regular files are ever
+//! read. Only the bytes are fd-protected: directory names come from `read_dir` on the path and are
+//! lookup keys only, so a directory swapped mid-walk yields unreadable or missing entries, never bytes
+//! from outside the root.
+
+use crate::identity::file_digest;
+use crate::record::{IncompleteReason, Mode};
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString, OsString};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path};
+
+/// Largest file whose bytes are read (EDGE-006); a bigger file is `incomplete: too_large`.
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const BINARY_SCAN_BYTES: usize = 8000;
+/// Directories nested deeper than this are one `unreadable` entry instead of being descended.
+pub const MAX_DEPTH: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Digested {
+    pub digest: String,
+    pub binary: bool,
+}
+
+/// What reading one path produced; `mode` is `None` when the path is not a file, symlink or gitlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOutcome {
+    pub mode: Option<Mode>,
+    pub content: Result<Digested, IncompleteReason>,
+}
+
+impl ReadOutcome {
+    fn incomplete(mode: Option<Mode>, reason: IncompleteReason) -> Self {
+        Self {
+            mode,
+            content: Err(reason),
+        }
+    }
+
+    fn unreadable() -> Self {
+        Self::incomplete(None, IncompleteReason::Unreadable)
+    }
+}
+
+fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC);
+    Ok(options.open(path)?.into())
+}
+
+fn openat(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    let flags = flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    // SAFETY: `name` is NUL-terminated and `dir` is an open descriptor; the new descriptor is owned
+    // only when the call succeeded.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn lstat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+    let mut st = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `name` is NUL-terminated, `dir` is open and `st` is writable for one `stat`.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstatat` returned 0, so it filled `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn read_link_at(dir: &OwnedFd, name: &CStr) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `name` is NUL-terminated and `buf` is writable for `buf.len()` bytes.
+        let n = unsafe {
+            libc::readlinkat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
+// `st_dev`/`st_ino` widths differ by platform; the casts are no-ops on Linux only.
+#[allow(clippy::unnecessary_cast)]
+fn read_regular(dir: &OwnedFd, name: &CStr, st: &libc::stat) -> ReadOutcome {
+    let mode = if st.st_mode & 0o100 != 0 {
+        Mode::Executable
+    } else {
+        Mode::File
+    };
+    let too_large = || ReadOutcome::incomplete(Some(mode), IncompleteReason::TooLarge);
+    if u64::try_from(st.st_size).is_ok_and(|size| size > MAX_FILE_BYTES) {
+        return too_large();
+    }
+    // O_NONBLOCK: a file swapped for a FIFO after the lstat must not block the open.
+    let Ok(fd) = openat(dir, name, libc::O_NONBLOCK) else {
+        return ReadOutcome::unreadable();
+    };
+    let file = File::from(fd);
+    let Ok(opened) = file.metadata() else {
+        return ReadOutcome::unreadable();
+    };
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (st.st_dev as u64, st.st_ino as u64) {
+        return ReadOutcome::unreadable();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return ReadOutcome::unreadable();
+    }
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return too_large();
+    }
+    ReadOutcome {
+        mode: Some(mode),
+        content: Ok(Digested {
+            digest: file_digest(&bytes),
+            binary: bytes.iter().take(BINARY_SCAN_BYTES).any(|b| *b == 0),
+        }),
+    }
+}
+
+/// Reads one non-directory entry below `dir`; errors only when the entry cannot be examined.
+fn read_at(dir: &OwnedFd, name: &CStr) -> io::Result<ReadOutcome> {
+    let st = lstat_at(dir, name)?;
+    Ok(match st.st_mode & libc::S_IFMT {
+        libc::S_IFLNK => match read_link_at(dir, name) {
+            Ok(text) => ReadOutcome {
+                mode: Some(Mode::Symlink),
+                content: Ok(Digested {
+                    digest: file_digest(&text),
+                    binary: false,
+                }),
+            },
+            Err(_) => ReadOutcome::unreadable(),
+        },
+        libc::S_IFREG => read_regular(dir, name, &st),
+        // FIFOs, sockets and devices are never opened.
+        _ => ReadOutcome::unreadable(),
+    })
+}
+
+/// Reads `rel` (relative, `/`-separated, no `..`) below `root`; a symlink in a parent position or a
+/// missing path is an error.
+pub fn read_file(root: &Path, rel: &str) -> io::Result<ReadOutcome> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, format!("invalid path `{rel}`"));
+    let parts: Vec<&str> = rel.split('/').collect();
+    let Some((last, parents)) = parts.split_last() else {
+        return Err(invalid());
+    };
+    if Path::new(rel)
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    let mut dir = open_dir(root)?;
+    for part in parents {
+        let name = CString::new(*part).map_err(|_| invalid())?;
+        dir = openat(&dir, &name, libc::O_DIRECTORY)?;
+    }
+    read_at(&dir, &CString::new(*last).map_err(|_| invalid())?)
+}
+
+/// Name as a string; invalid UTF-8 bytes become `\xHH`. Not injective on its own (a valid name may
+/// literally spell `\xHH`), so `walk` makes non-UTF-8 keys unique.
+fn display_name(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out
+}
+
+fn walk(
+    dir: &OwnedFd,
+    path: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut BTreeMap<String, ReadOutcome>,
+) -> io::Result<()> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path)? {
+        names.push(entry?.file_name());
+    }
+    // Valid names first, so a non-UTF-8 name that displays like one yields and gets a distinct key.
+    let invalid = |n: &OsString| std::str::from_utf8(n.as_bytes()).is_err();
+    names.sort_by(|a, b| (invalid(a), a.as_bytes()).cmp(&(invalid(b), b.as_bytes())));
+    for name in names {
+        let bytes = name.as_bytes();
+        if depth == 0 && bytes == b".git" {
+            continue;
+        }
+        let mut rel = format!("{prefix}{}", display_name(bytes));
+        if invalid(&name) {
+            while out.contains_key(&rel) {
+                rel.push('\\');
+            }
+            out.insert(
+                rel,
+                ReadOutcome::incomplete(None, IncompleteReason::NonUtf8Path),
+            );
+            continue;
+        }
+        let Ok(cname) = CString::new(bytes) else {
+            out.insert(rel, ReadOutcome::unreadable());
+            continue;
+        };
+        let is_dir =
+            lstat_at(dir, &cname).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR);
+        if !is_dir {
+            let outcome = read_at(dir, &cname).unwrap_or_else(|_| ReadOutcome::unreadable());
+            out.insert(rel, outcome);
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            out.insert(rel, ReadOutcome::unreadable());
+            continue;
+        }
+        let Ok(sub) = openat(dir, &cname, libc::O_DIRECTORY) else {
+            out.insert(rel, ReadOutcome::unreadable());
+            continue;
+        };
+        if lstat_at(&sub, c".git").is_ok() {
+            out.insert(
+                rel,
+                ReadOutcome::incomplete(None, IncompleteReason::NestedRepository),
+            );
+            continue;
+        }
+        let child = path.join(&name);
+        if walk(&sub, &child, &format!("{rel}/"), depth + 1, out).is_err() {
+            out.insert(rel, ReadOutcome::unreadable());
+        }
+    }
+    Ok(())
+}
+
+/// Every file, symlink and special entry below `root` (a directory path the caller canonicalized),
+/// keyed by `/`-separated relative path. The root `.git` entry is skipped; a subdirectory holding
+/// `.git` is one `nested_repository` entry and is not descended.
+pub fn read_tree(root: &Path) -> io::Result<BTreeMap<String, ReadOutcome>> {
+    let dir = open_dir(root)?;
+    let mut out = BTreeMap::new();
+    walk(&dir, root, "", 0, &mut out)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn tree_skips_root_git_and_stops_at_nested_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        fs::create_dir_all(root.join("sub/.git")).unwrap();
+        fs::write(root.join("sub/a.rs"), "x").unwrap();
+        fs::create_dir(root.join("plain")).unwrap();
+        fs::write(root.join("plain/b.rs"), "y").unwrap();
+        let bad = std::ffi::OsStr::from_bytes(b"bad\xffname");
+        fs::write(root.join(bad), "z").unwrap();
+        let tree = read_tree(root).unwrap();
+        let keys: Vec<&str> = tree.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["bad\\xffname", "plain/b.rs", "sub"]);
+        assert_eq!(tree["sub"].content, Err(IncompleteReason::NestedRepository));
+        assert_eq!(
+            tree["bad\\xffname"].content,
+            Err(IncompleteReason::NonUtf8Path)
+        );
+    }
+
+    #[test]
+    fn colliding_display_names_keep_both_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (literal, raw) = (b"a\\xffb".as_slice(), b"a\xffb".as_slice());
+        fs::write(
+            tmp.path().join(std::ffi::OsStr::from_bytes(literal)),
+            "valid",
+        )
+        .unwrap();
+        fs::write(tmp.path().join(std::ffi::OsStr::from_bytes(raw)), "raw").unwrap();
+        let tree = read_tree(tmp.path()).unwrap();
+        assert_eq!(tree.len(), 2, "{tree:?}");
+        let complete: Vec<&String> = tree
+            .iter()
+            .filter(|(_, o)| o.content.is_ok())
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(complete, ["a\\xffb"], "the valid name keeps its real path");
+        let other = tree.values().find(|o| o.content.is_err()).unwrap();
+        assert_eq!(other.content, Err(IncompleteReason::NonUtf8Path));
+    }
+
+    #[test]
+    fn deep_trees_stop_at_the_depth_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chain = vec!["d"; MAX_DEPTH + 40].join("/");
+        fs::create_dir_all(tmp.path().join(&chain)).unwrap();
+        fs::write(tmp.path().join(&chain).join("f"), "x").unwrap();
+        fs::write(tmp.path().join("top"), "y").unwrap();
+        let tree = read_tree(tmp.path()).unwrap();
+        let capped = vec!["d"; MAX_DEPTH + 1].join("/");
+        let keys: Vec<&str> = tree.keys().map(String::as_str).collect();
+        assert_eq!(keys, [capped.as_str(), "top"]);
+        assert_eq!(tree[&capped].content, Err(IncompleteReason::Unreadable));
+    }
+
+    #[test]
+    fn read_file_refuses_symlinked_parents_and_missing_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("f"), "secret").unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        fs::write(root.join("f"), "ok").unwrap();
+        assert!(read_file(&root, "f").unwrap().content.is_ok());
+        assert!(read_file(&root, "link/f").is_err());
+        assert!(read_file(&root, "gone").is_err());
+        assert!(read_file(&root, "../outside/f").is_err());
+    }
+}
