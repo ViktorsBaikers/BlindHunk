@@ -37,6 +37,17 @@ impl Runtime for Typescript {
         KIND
     }
 
+    fn identity(&self) -> Option<super::RunnerIdentity> {
+        #[cfg(unix)]
+        {
+            imp::identity(self)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     fn run_suite(&self, fixture: &Fixture, production: &Source, suite: &Source) -> Observation {
         #[cfg(unix)]
         {
@@ -92,6 +103,7 @@ mod imp {
         node: PathBuf,
         vitest: PathBuf,
         version: String,
+        node_version: String,
         timeout: Duration,
     }
 
@@ -199,6 +211,7 @@ mod imp {
             node,
             vitest,
             version,
+            node_version: node_version.to_owned(),
             timeout,
         })
     }
@@ -216,6 +229,36 @@ mod imp {
                 })
                 .as_ref()
         }
+    }
+
+    /// The dependency lock state next to the resolved vitest package: npm's
+    /// `node_modules/.package-lock.json`, else the project `package-lock.json` above it.
+    fn lock_state(vitest: &Path) -> Option<Vec<u8>> {
+        let modules = vitest.parent()?;
+        [
+            modules.join(".package-lock.json"),
+            modules.parent()?.join("package-lock.json"),
+        ]
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+    }
+
+    /// The vitest and node versions, the resolved paths, the node binary digest and the lock
+    /// state; `None` (never cached) when there is no lock state to pin the installed packages.
+    pub fn identity(rt: &Typescript) -> Option<crate::runtime::RunnerIdentity> {
+        let run = rt.runner().ok()?;
+        let node = std::fs::read(&run.node).ok()?;
+        let lock = lock_state(&run.vitest)?;
+        let digest = blindhunk_repo::identity::file_digest;
+        Some(crate::runtime::RunnerIdentity {
+            version: format!("vitest {} node {}", run.version, run.node_version),
+            env: vec![
+                ("node".into(), run.node.display().to_string()),
+                ("node_digest".into(), digest(&node)),
+                ("vitest".into(), run.vitest.display().to_string()),
+                ("node_modules_lock".into(), digest(&lock)),
+            ],
+        })
     }
 
     fn asset(name: &str) -> Option<&'static str> {

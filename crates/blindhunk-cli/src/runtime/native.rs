@@ -23,6 +23,13 @@ impl Runtime for Native {
         RuntimeKind::NativeBuiltin
     }
 
+    fn identity(&self) -> Option<super::RunnerIdentity> {
+        Some(super::RunnerIdentity {
+            version: RUNNER.to_owned(),
+            env: Vec::new(),
+        })
+    }
+
     fn run_suite(&self, fixture: &Fixture, production: &Source, suite: &Source) -> Observation {
         let started = Instant::now();
         let mut obs = blank(

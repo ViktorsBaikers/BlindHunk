@@ -68,7 +68,7 @@ fn state_name(state: State) -> String {
 }
 
 /// Equal passes. Otherwise a cancelled observed item or dependent evidence is `cancelled`, an
-/// inconclusive one `inconclusive`, and anything else a real mismatch.
+/// inconclusive or stale one `inconclusive`, and anything else a real mismatch.
 fn stage_status(equal: bool, observed: Option<State>, evidence: &[&CheckResult]) -> CheckStatus {
     if equal {
         CheckStatus::Pass
@@ -86,8 +86,8 @@ fn stage_status(equal: bool, observed: Option<State>, evidence: &[&CheckResult])
 }
 
 /// The expected and observed cell sets must be equal. Each expected cell gets one required check:
-/// equal results pass; a cancelled or inconclusive observation keeps that status and anything
-/// else is a real mismatch. An observed cell with no expectation, or an expected cell that was
+/// equal results pass; a cancelled, stale or inconclusive observation keeps that status and
+/// anything else is a real mismatch. An observed cell with no expectation, or an expected cell that was
 /// not observed, fails. Each selected stage gets a check against its expected state, and its
 /// finding set when one is declared; a selected stage with no expectation fails. Stage
 /// expectations name their variant (default `standard`); only those of `variant` apply and each must name one of `variants`.
@@ -140,7 +140,10 @@ pub fn compare(
                       status: CheckStatus,
                       got: String,
                       cause: Option<(Option<ErrorClass>, Option<String>)>| {
-        let unknown = matches!(status, CheckStatus::Inconclusive | CheckStatus::Cancelled);
+        let unknown = matches!(
+            status,
+            CheckStatus::Inconclusive | CheckStatus::Cancelled | CheckStatus::Stale
+        );
         if status != CheckStatus::Pass {
             mismatches.push(Mismatch {
                 kind,
@@ -175,6 +178,7 @@ pub fn compare(
                     CheckStatus::Cancelled => {
                         (CheckStatus::Cancelled, format!("{got} (cancelled)"))
                     }
+                    CheckStatus::Stale => (CheckStatus::Stale, format!("{got} (stale)")),
                     other => (
                         CheckStatus::Inconclusive,
                         format!("{got} ({})", other.as_str()),

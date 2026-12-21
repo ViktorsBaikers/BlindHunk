@@ -1,0 +1,763 @@
+//! Directory-source demos take their input identities from `blindhunk-repo` and reuse suite cells
+//! from the component cache. Every spawn gets its own temporary `BLINDHUNK_HOME` (DEC-012).
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use blindhunk_core::report::{CacheStatus, CacheStore, Freshness, IdentityKind, Report};
+use blindhunk_repo::identity;
+use serde_json::Value;
+use support::{BIN, GitRepo};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A scratch directory with the native fixture copied to `copy/` and an empty `home/`.
+struct Scratch {
+    _tmp: tempfile::TempDir,
+    copy: PathBuf,
+    home: PathBuf,
+}
+
+fn scratch() -> Scratch {
+    let tmp = tempfile::tempdir().unwrap();
+    let (copy, home) = (tmp.path().join("copy"), tmp.path().join("home"));
+    copy_tree(&repo_root().join("fixtures/retry/native"), &copy);
+    Scratch {
+        _tmp: tmp,
+        copy: copy.canonicalize().unwrap(),
+        home,
+    }
+}
+
+fn demo_in(dir: &Path, home: &Path, extra: &[&str]) -> Output {
+    Command::new(BIN)
+        .args([
+            "demo",
+            "--runtime",
+            "native",
+            "--format",
+            "json",
+            "--fixture-dir",
+        ])
+        .arg(dir)
+        .args(extra)
+        .env("BLINDHUNK_HOME", home)
+        .output()
+        .unwrap()
+}
+
+fn report_of(out: &Output) -> (Report, Value) {
+    let raw: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    (serde_json::from_value(raw.clone()).unwrap(), raw)
+}
+
+fn run(s: &Scratch, extra: &[&str]) -> Report {
+    let out = demo_in(&s.copy, &s.home, extra);
+    assert!(out.status.code().is_some_and(|c| c <= 1), "{out:?}");
+    report_of(&out).0
+}
+
+fn append_blank_line(path: &Path) {
+    let mut text = fs::read_to_string(path).unwrap();
+    text.push('\n');
+    fs::write(path, text).unwrap();
+}
+
+/// Component name to (status, reason) of a report's cache section.
+fn components(r: &Report) -> BTreeMap<String, (CacheStatus, Option<String>)> {
+    r.run
+        .cache
+        .as_ref()
+        .expect("directory run reports run.cache")
+        .components
+        .iter()
+        .map(|c| (c.component.clone(), (c.status, c.reason.clone())))
+        .collect()
+}
+
+fn executed(r: &Report) -> Vec<String> {
+    components(r)
+        .into_iter()
+        .filter(|(_, (s, _))| *s == CacheStatus::Executed)
+        .map(|(c, _)| c)
+        .collect()
+}
+
+fn history_db(home: &Path, dir: &Path) -> rusqlite::Connection {
+    let root = identity::root_id(dir);
+    let path = home.join("data/roots").join(root).join("history.sqlite");
+    rusqlite::Connection::open(path).unwrap()
+}
+
+/// Everything judged, minus run identity and per-cell cache freshness.
+fn judgments(mut raw: Value) -> Value {
+    raw["run"].as_object_mut().unwrap().remove("run_id");
+    raw["run"].as_object_mut().unwrap().remove("started_at");
+    raw["run"].as_object_mut().unwrap().remove("cache");
+    for o in raw["observations"].as_array_mut().unwrap() {
+        o["freshness"] = "fresh".into();
+        o["duration_ms"] = 0.into();
+    }
+    raw
+}
+
+#[test]
+fn second_run_reuses_all_nine_cells() {
+    let s = scratch();
+    let first = run(&s, &[]);
+    assert_eq!(executed(&first).len(), 9);
+    assert!(
+        components(&first)
+            .values()
+            .all(|(_, why)| why.as_deref() == Some("not_found"))
+    );
+    let second = run(&s, &[]);
+    let cache = second.run.cache.as_ref().unwrap();
+    assert_eq!(cache.store, CacheStore::Available);
+    assert_eq!(cache.components.len(), 9);
+    for c in &cache.components {
+        assert_eq!(c.status, CacheStatus::Reused, "{c:?}");
+        let proof = c.proof.as_ref().expect("a reuse carries its proof");
+        assert_eq!(proof.source_run_id, first.run.run_id);
+        assert_eq!(
+            proof.matched.len(),
+            3,
+            "manifest, suite and production: {proof:?}"
+        );
+    }
+    let cells: Vec<_> = second
+        .observations
+        .iter()
+        .filter(|o| o.check_id.starts_with("cell:"))
+        .collect();
+    assert_eq!(cells.len(), 9);
+    assert!(cells.iter().all(|o| o.freshness == Freshness::Reused));
+    assert!(
+        second
+            .observations
+            .iter()
+            .filter(|o| o.check_id.starts_with("probe:"))
+            .all(|o| o.freshness == Freshness::Fresh),
+        "probes always run"
+    );
+}
+
+#[test]
+fn suite_edit_reexecutes_exactly_three_cells() {
+    let s = scratch();
+    run(&s, &[]);
+    append_blank_line(&s.copy.join("suites/candidate/retries.bhxt"));
+    let after = run(&s, &[]);
+    assert_eq!(
+        executed(&after),
+        [
+            "demo-cell:candidate@base",
+            "demo-cell:candidate@candidate",
+            "demo-cell:candidate@corrected"
+        ]
+    );
+    assert_eq!(
+        components(&after)
+            .values()
+            .filter(|(s, _)| *s == CacheStatus::Reused)
+            .count(),
+        6
+    );
+    let third = run(&s, &[]);
+    assert!(executed(&third).is_empty(), "the edit is cached in turn");
+}
+
+#[test]
+fn unknown_class_edit_reexecutes_all_and_policy_edit_none() {
+    let s = scratch();
+    run(&s, &[]);
+    fs::write(s.copy.join(".blindhunk.toml"), "[policy]\n").unwrap();
+    assert!(
+        executed(&run(&s, &[])).is_empty(),
+        "no cell declares the policy class"
+    );
+    fs::write(s.copy.join(".blindhunk.toml"), "[policy]\nx = 1\n").unwrap();
+    assert!(executed(&run(&s, &[])).is_empty());
+    append_blank_line(&s.copy.join("requirements.toml"));
+    assert_eq!(
+        executed(&run(&s, &[])).len(),
+        9,
+        "unknown-class files key every cell"
+    );
+}
+
+#[test]
+fn reused_report_has_identical_judgments_and_new_run_id() {
+    let s = scratch();
+    let (first, first_raw) = report_of(&demo_in(&s.copy, &s.home, &[]));
+    let (second, second_raw) = report_of(&demo_in(&s.copy, &s.home, &[]));
+    assert_ne!(first.run.run_id, second.run.run_id);
+    assert_eq!(first.stages, second.stages);
+    assert_eq!(first.matrix, second.matrix);
+    assert_eq!(first.coverage, second.coverage);
+    assert_eq!(first.expectation, second.expectation);
+    assert_eq!(first.demo_verdict, second.demo_verdict);
+    assert_eq!(first.process_exit_code, second.process_exit_code);
+    let findings =
+        |r: &Report| -> Vec<_> { r.stages.iter().flat_map(|s| s.findings.clone()).collect() };
+    assert_eq!(findings(&first), findings(&second));
+    assert!(!findings(&first).is_empty());
+    assert_eq!(judgments(first_raw), judgments(second_raw));
+}
+
+#[test]
+fn run_manifest_records_dependency_proofs() {
+    let s = scratch();
+    let first = run(&s, &[]);
+    let second = run(&s, &[]);
+    let db = history_db(&s.home, &s.copy);
+    let manifest = |run_id: &str| -> Value {
+        let text: String = db
+            .query_row(
+                "SELECT manifest FROM runs WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let m = manifest(&second.run.run_id);
+    let parts = m["components"].as_array().unwrap();
+    assert_eq!(parts.len(), 9);
+    for c in parts {
+        assert_eq!(c["status"], "reused", "{c}");
+        assert_eq!(c["proof"]["source_run_id"], first.run.run_id.as_str());
+        assert_eq!(c["proof"]["key"], c["key"]);
+        assert_eq!(c["proof"]["matched"].as_array().unwrap().len(), 3);
+    }
+    let m1 = manifest(&first.run.run_id);
+    assert!(
+        m1["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["status"] == "executed" && c["proof"].is_null())
+    );
+    let runs: i64 = db
+        .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(runs, 2);
+}
+
+#[test]
+fn demo_inputs_use_snapshot_identity() {
+    let s = scratch();
+    let r = run(&s, &[]);
+    let i = &r.run.inputs;
+    assert_eq!(i.identity, IdentityKind::SnapshotV1);
+    let want = |rel: &str| identity::file_digest(&fs::read(s.copy.join(rel)).unwrap());
+    let rows = [
+        (&i.base_production, "production/base/retries.bhx"),
+        (&i.candidate_production, "production/candidate/retries.bhx"),
+        (&i.corrected_production, "production/corrected/retries.bhx"),
+        (&i.old_suite, "suites/old/retries.bhxt"),
+        (&i.candidate_suite, "suites/candidate/retries.bhxt"),
+        (&i.restored_suite, "suites/restored/retries.bhxt"),
+        (&i.requirements, "requirements.toml"),
+    ];
+    for (digest, rel) in rows {
+        assert_eq!(digest.blake3, want(rel), "{rel}");
+        assert_eq!(digest.path, format!("fixture-dir/{rel}"));
+    }
+    assert_eq!(
+        i.contracts[0].blake3,
+        want("contracts/retry-preserve-zero.toml")
+    );
+}
+
+#[test]
+fn demo_runs_when_store_unavailable() {
+    let s = scratch();
+    let healthy_home = tempfile::tempdir().unwrap();
+    let healthy = report_of(&demo_in(&s.copy, healthy_home.path(), &[]));
+    fs::write(&s.home, "a regular file").unwrap();
+    let out = demo_in(&s.copy, &s.home, &[]);
+    let (broken, raw) = report_of(&out);
+    let cache = broken.run.cache.as_ref().unwrap();
+    assert_eq!(cache.store, CacheStore::Unavailable);
+    assert!(
+        cache
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("store_error")),
+        "{cache:?}"
+    );
+    assert_eq!(executed(&broken).len(), 9);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("component cache unavailable"));
+    assert_eq!(broken.demo_verdict, healthy.0.demo_verdict);
+    assert_eq!(broken.matrix, healthy.0.matrix);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(healthy.0.process_exit_code))
+    );
+    assert_eq!(judgments(raw), judgments(healthy.1));
+    assert_eq!(fs::read(&s.home).unwrap(), b"a regular file");
+}
+
+#[test]
+fn embedded_demo_writes_no_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let out = Command::new(BIN)
+        .args(["demo", "--runtime", "native", "--format", "json"])
+        .env("BLINDHUNK_HOME", &home)
+        .output()
+        .unwrap();
+    let (r, raw) = report_of(&out);
+    assert!(!home.exists(), "an embedded demo never opens the store");
+    assert!(r.run.cache.is_none());
+    assert!(raw["run"].get("cache").is_none());
+    assert_eq!(r.run.inputs.identity, IdentityKind::ProvisionalBlake3);
+    assert!(
+        r.observations
+            .iter()
+            .all(|o| o.freshness == Freshness::Fresh)
+    );
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|x| x == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// The attribute line above the item (doc comments skipped) that contains line `at`.
+fn gated_by_hooks_feature(lines: &[&str], at: usize) -> bool {
+    let is_item = |l: &str| {
+        let l = l.trim_start();
+        [
+            "fn ",
+            "pub fn ",
+            "pub(crate) fn ",
+            "const ",
+            "static ",
+            "pub const ",
+        ]
+        .iter()
+        .any(|p| l.starts_with(p))
+    };
+    let Some(item) = (0..=at).rev().find(|&i| is_item(lines[i])) else {
+        return false;
+    };
+    (0..item)
+        .rev()
+        .map(|i| lines[i].trim())
+        .take_while(|l| l.starts_with("#[") || l.starts_with("///"))
+        .any(|l| l == "#[cfg(feature = \"test-hooks\")]")
+}
+
+#[test]
+fn test_hooks_compiled_only_under_feature() {
+    let mut files = Vec::new();
+    for krate in ["blindhunk-cli", "blindhunk-repo"] {
+        rust_files(
+            &repo_root().join("crates").join(krate).join("src"),
+            &mut files,
+        );
+        let manifest =
+            fs::read_to_string(repo_root().join("crates").join(krate).join("Cargo.toml")).unwrap();
+        let features = manifest.split("[features]").nth(1).expect("features table");
+        let features = features.split("\n[").next().unwrap();
+        assert!(features.contains("test-hooks"), "{krate}");
+        assert!(
+            !features.contains("default"),
+            "{krate}: test-hooks must not be a default feature"
+        );
+    }
+    let mut hooks = 0;
+    for file in files {
+        let text = fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.contains("BLINDHUNK_TEST_") {
+                hooks += 1;
+                assert!(
+                    gated_by_hooks_feature(&lines, i),
+                    "{}:{} names a test hook outside a cfg(feature = \"test-hooks\") item",
+                    file.display(),
+                    i + 1
+                );
+            }
+        }
+    }
+    assert!(hooks > 0, "the pause hook exists");
+}
+
+#[test]
+fn cached_report_validates_against_report_schema() {
+    let schema: Value = serde_json::from_str(
+        &fs::read_to_string(repo_root().join("schemas/report.v1.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let validator = jsonschema::draft202012::options().build(&schema).unwrap();
+    let s = scratch();
+    let (_, first) = report_of(&demo_in(&s.copy, &s.home, &[]));
+    let (_, second) = report_of(&demo_in(&s.copy, &s.home, &[]));
+    for (label, raw) in [("executed", &first), ("reused", &second)] {
+        assert!(
+            validator.is_valid(raw),
+            "{label}: {:?}",
+            validator.validate(raw)
+        );
+    }
+    let mut m01 = second.clone();
+    m01["run"].as_object_mut().unwrap().remove("cache");
+    m01["run"]["inputs"]["identity"] = "provisional-blake3".into();
+    for o in m01["observations"].as_array_mut().unwrap() {
+        o["freshness"] = "fresh".into();
+    }
+    assert!(validator.is_valid(&m01), "{:?}", validator.validate(&m01));
+    let mut bad = second;
+    bad["run"]["cache"]["components"][0]["status"] = "cached".into();
+    assert!(!validator.is_valid(&bad));
+}
+
+#[test]
+fn variant_switch_reexecutes_overlaid_cells() {
+    let s = scratch();
+    run(&s, &["--variant", "standard"]);
+    let mixed = run(&s, &["--variant", "mixed-block"]);
+    assert_eq!(
+        executed(&mixed),
+        [
+            "demo-cell:candidate@candidate",
+            "demo-cell:old@candidate",
+            "demo-cell:restored@candidate"
+        ]
+    );
+    assert_eq!(components(&mixed).len(), 9);
+    for c in &mixed.run.cache.as_ref().unwrap().components {
+        let proof = c.proof.as_ref();
+        assert_eq!(proof.is_some(), c.status == CacheStatus::Reused);
+    }
+    let fresh = tempfile::tempdir().unwrap();
+    let uncached = report_of(&demo_in(
+        &s.copy,
+        fresh.path(),
+        &["--variant", "mixed-block"],
+    ))
+    .0;
+    assert_eq!(mixed.matrix, uncached.matrix);
+    assert_eq!(mixed.stages, uncached.stages);
+    assert_eq!(mixed.demo_verdict, uncached.demo_verdict);
+}
+
+#[test]
+fn fixture_dir_inside_git_repo_uses_directory_root() {
+    let repo = GitRepo::new();
+    let dir = repo.path("fx");
+    copy_tree(&repo_root().join("fixtures/retry/native"), &dir);
+    repo.commit_all("fixture");
+    let dir = dir.canonicalize().unwrap();
+    let home = repo.tmp.path().join("home");
+    let first = report_of(&demo_in(&dir, &home, &[])).0;
+    assert_eq!(executed(&first).len(), 9);
+    let roots: Vec<String> = fs::read_dir(home.join("data/roots"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        roots,
+        [identity::root_id(&dir)],
+        "root ID is the directory hash of D"
+    );
+    assert!(executed(&report_of(&demo_in(&dir, &home, &[])).0).is_empty());
+    append_blank_line(&dir.join("suites/restored/retries.bhxt"));
+    let after = report_of(&demo_in(&dir, &home, &[])).0;
+    assert_eq!(
+        executed(&after).len(),
+        3,
+        "an uncommitted edit counts: {:?}",
+        executed(&after)
+    );
+    assert!(
+        executed(&after)
+            .iter()
+            .all(|c| c.starts_with("demo-cell:restored@"))
+    );
+}
+
+#[test]
+fn fixture_dir_tests_never_touch_real_store() {
+    let s = scratch();
+    let sentinel = tempfile::tempdir().unwrap();
+    let out = Command::new(BIN)
+        .args([
+            "demo",
+            "--runtime",
+            "native",
+            "--format",
+            "json",
+            "--fixture-dir",
+        ])
+        .arg(&s.copy)
+        .env("HOME", sentinel.path())
+        .env("XDG_DATA_HOME", sentinel.path().join("data"))
+        .env("XDG_CACHE_HOME", sentinel.path().join("cache"))
+        .env("BLINDHUNK_HOME", &s.home)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        fs::read_dir(sentinel.path()).unwrap().count(),
+        0,
+        "the real store location stays empty"
+    );
+    assert!(
+        s.home.join("cache/roots").is_dir(),
+        "the store went to BLINDHUNK_HOME"
+    );
+}
+
+#[test]
+fn fixture_dir_spawns_set_blindhunk_home() {
+    let mut files = Vec::new();
+    rust_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"),
+        &mut files,
+    );
+    let (mut files_seen, mut spawns_seen) = (0, 0);
+    for file in files {
+        let text = fs::read_to_string(&file).unwrap();
+        let names_flag =
+            |l: &str| l.contains("\"--fixture-dir\"") && !l.trim_start().starts_with("//");
+        if !text.lines().any(names_flag) {
+            continue;
+        }
+        files_seen += 1;
+        // Every spawn statement of such a file, not just one per file, carries its own home.
+        for (at, _) in text.match_indices(concat!("Command::", "new(BIN)")) {
+            spawns_seen += 1;
+            let statement = text[at..].split(';').next().unwrap();
+            assert!(
+                statement.contains(".env(\"BLINDHUNK_HOME\""),
+                "{}: a spawn without BLINDHUNK_HOME: {}",
+                file.display(),
+                statement.lines().next().unwrap()
+            );
+        }
+    }
+    assert!(
+        files_seen >= 4 && spawns_seen >= 8,
+        "scanned {files_seen} files, {spawns_seen} spawns"
+    );
+}
+
+#[test]
+fn runner_build_change_reexecutes_all_cells() {
+    let s = scratch();
+    run(&s, &[]);
+    let dir = s.copy.parent().unwrap();
+    let same = dir.join("blindhunk-same");
+    fs::copy(BIN, &same).unwrap();
+    let rebuilt = dir.join("blindhunk-rebuilt");
+    fs::copy(BIN, &rebuilt).unwrap();
+    let mut bytes = fs::read(&rebuilt).unwrap();
+    bytes.push(0);
+    fs::write(&rebuilt, bytes).unwrap();
+    let with = |bin: &Path| {
+        let out = Command::new(bin)
+            .args([
+                "demo",
+                "--runtime",
+                "native",
+                "--format",
+                "json",
+                "--fixture-dir",
+            ])
+            .arg(&s.copy)
+            .env("BLINDHUNK_HOME", &s.home)
+            .output()
+            .unwrap();
+        report_of(&out).0
+    };
+    assert!(executed(&with(&same)).is_empty(), "identical bytes reuse");
+    let after = with(&rebuilt);
+    assert_eq!(
+        executed(&after).len(),
+        9,
+        "another evaluator build re-executes every cell"
+    );
+    assert!(
+        components(&after)
+            .values()
+            .all(|(_, why)| why.as_deref() == Some("not_found"))
+    );
+}
+
+#[cfg(unix)]
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_identity_tracks_interpreter_node_and_versions() {
+    use blindhunk_cli::runtime::{Runtime, python::Python, typescript::Typescript};
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let t = Duration::from_secs(10);
+    // A fake interpreter whose "installed distributions" are the `*.dist-info` names in `site`.
+    let site = tmp.path().join("site");
+    fs::create_dir(&site).unwrap();
+    let py = |name: &str, version: &str, comment: &str| {
+        let path = tmp.path().join(name);
+        script(
+            &path,
+            &format!(
+                "echo {version}; for d in {}/*.dist-info; do [ -e \"$d\" ] && basename \"$d\" .dist-info; done; true # {comment}",
+                site.display()
+            ),
+        );
+        Python::with_runner(path, t)
+            .identity()
+            .expect("fake interpreter is usable")
+    };
+    let base = py("python-a", "8.1", "");
+    assert_eq!(base, py("python-a", "8.1", ""));
+    assert_ne!(
+        base.env,
+        py("python-b", "8.1", "").env,
+        "another interpreter path"
+    );
+    assert_ne!(
+        base.version,
+        py("python-a", "8.2", "").version,
+        "another pytest"
+    );
+    assert_ne!(
+        base.env,
+        py("python-a", "8.1", "rebuilt").env,
+        "another interpreter binary"
+    );
+    assert!(base.version.contains("8.1"));
+    fs::create_dir(site.join("plugin-1.0.dist-info")).unwrap();
+    let installed = py("python-a", "8.1", "");
+    assert_eq!(installed.version, base.version);
+    assert_ne!(installed.env, base.env, "an installed distribution");
+    fs::rename(
+        site.join("plugin-1.0.dist-info"),
+        site.join("plugin-1.1.dist-info"),
+    )
+    .unwrap();
+    let changed = py("python-a", "8.1", "");
+    assert_ne!(changed.env, installed.env, "a changed distribution version");
+
+    let vitest = tmp.path().join("vitest");
+    fs::create_dir(&vitest).unwrap();
+    fs::write(vitest.join("vitest.mjs"), "").unwrap();
+    let package = |v: &str| {
+        fs::write(
+            vitest.join("package.json"),
+            format!("{{\"version\":\"{v}\"}}"),
+        )
+        .unwrap()
+    };
+    let lock = tmp.path().join(".package-lock.json");
+    let ts = |name: &str, node: &str, comment: &str| {
+        let path = tmp.path().join(name);
+        script(&path, &format!("echo {node} # {comment}"));
+        Typescript::with_runner(path, &vitest, t).identity()
+    };
+    package("3.0.0");
+    assert!(
+        ts("node-a", "v22.18.0", "").is_none(),
+        "no lock state: never cached"
+    );
+    fs::write(&lock, "{\"packages\":{}}").unwrap();
+    let ts = |name: &str, node: &str, comment: &str| {
+        ts(name, node, comment).expect("fake node is usable")
+    };
+    let base = ts("node-a", "v22.18.0", "");
+    assert_eq!(base, ts("node-a", "v22.18.0", ""));
+    assert_ne!(
+        base.env,
+        ts("node-b", "v22.18.0", "").env,
+        "another node path"
+    );
+    assert_ne!(
+        base.version,
+        ts("node-a", "v24.1.0", "").version,
+        "another node version"
+    );
+    let rebuilt = ts("node-a", "v22.18.0", "rebuilt");
+    assert_eq!(rebuilt.version, base.version);
+    assert_ne!(
+        rebuilt.env, base.env,
+        "same node path and version, other binary bytes"
+    );
+    fs::write(&lock, "{\"packages\":{\"x\":{}}}").unwrap();
+    let relocked = ts("node-a", "v22.18.0", "");
+    assert_eq!(relocked.version, base.version);
+    assert_ne!(relocked.env, base.env, "an edited lock file");
+    package("3.1.0");
+    assert_ne!(
+        base.version,
+        ts("node-a", "v22.18.0", "").version,
+        "another vitest version"
+    );
+    let unusable = Python::with_runner(tmp.path().join("missing"), t);
+    assert!(
+        unusable.identity().is_none(),
+        "an unavailable runner is never cached"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn python_runner_disables_plugin_autoload() {
+    use blindhunk_cli::fixture::{self, FixtureSource};
+    use blindhunk_cli::runtime::{Runtime, python::Python};
+    use blindhunk_core::report::RuntimeKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let seen = tmp.path().join("seen");
+    let fake = tmp.path().join("python");
+    script(
+        &fake,
+        &format!(
+            "for a in \"$@\"; do [ \"$a\" = -c ] && {{ echo 9.2.0; exit 0; }}; done\necho \"autoload=$PYTEST_DISABLE_PLUGIN_AUTOLOAD\" > {}\nexit 1",
+            seen.display()
+        ),
+    );
+    let fx = fixture::load(
+        RuntimeKind::PythonPytest,
+        "standard",
+        &FixtureSource::Embedded,
+    )
+    .unwrap();
+    let rt = Python::with_runner(fake, std::time::Duration::from_secs(10));
+    rt.run_suite(&fx, fx.production("base"), fx.suite("old"));
+    assert_eq!(fs::read_to_string(seen).unwrap(), "autoload=1\n");
+}

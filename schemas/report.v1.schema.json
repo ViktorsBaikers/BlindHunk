@@ -1,5 +1,78 @@
 {
   "$defs": {
+    "CacheComponent": {
+      "properties": {
+        "component": {
+          "type": "string"
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proof": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CacheProof"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/CacheStatus"
+        }
+      },
+      "required": [
+        "component",
+        "key",
+        "proof",
+        "reason",
+        "status"
+      ],
+      "type": "object"
+    },
+    "CacheProof": {
+      "description": "What a reuse rests on: the run that produced the result and the dependency files it matched.",
+      "properties": {
+        "matched": {
+          "items": {
+            "$ref": "#/$defs/MatchedFile"
+          },
+          "type": "array"
+        },
+        "source_run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "matched",
+        "source_run_id"
+      ],
+      "type": "object"
+    },
+    "CacheStatus": {
+      "enum": [
+        "reused",
+        "executed"
+      ],
+      "type": "string"
+    },
+    "CacheStore": {
+      "enum": [
+        "available",
+        "unavailable"
+      ],
+      "type": "string"
+    },
     "Category": {
       "enum": [
         "regression",
@@ -395,13 +468,16 @@
     },
     "Freshness": {
       "enum": [
-        "fresh"
+        "fresh",
+        "reused",
+        "stale"
       ],
       "type": "string"
     },
     "IdentityKind": {
       "enum": [
-        "provisional-blake3"
+        "provisional-blake3",
+        "snapshot-v1"
       ],
       "type": "string"
     },
@@ -474,6 +550,29 @@
         "byte_offset",
         "line",
         "path"
+      ],
+      "type": "object"
+    },
+    "MatchedFile": {
+      "properties": {
+        "blake3": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "side": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "blake3",
+        "mode",
+        "path",
+        "side"
       ],
       "type": "object"
     },
@@ -842,6 +941,17 @@
     },
     "Run": {
       "properties": {
+        "cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunCache"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Component-cache outcome of a directory-source run; absent for embedded fixtures."
+        },
         "containment_note": {
           "type": "string"
         },
@@ -889,6 +999,31 @@
         "tool_version",
         "trust_tier",
         "variant"
+      ],
+      "type": "object"
+    },
+    "RunCache": {
+      "properties": {
+        "components": {
+          "items": {
+            "$ref": "#/$defs/CacheComponent"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "store": {
+          "$ref": "#/$defs/CacheStore"
+        }
+      },
+      "required": [
+        "components",
+        "reason",
+        "store"
       ],
       "type": "object"
     },

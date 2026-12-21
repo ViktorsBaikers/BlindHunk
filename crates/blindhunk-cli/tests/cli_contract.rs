@@ -17,7 +17,9 @@ fn root() -> PathBuf {
 }
 
 fn bh(args: &[&str]) -> Output {
+    let home = tempfile::tempdir().unwrap();
     Command::new(BIN)
+        .env("BLINDHUNK_HOME", home.path())
         .args(args)
         .output()
         .expect("spawn blindhunk")
@@ -223,6 +225,7 @@ fn every_error_code_has_its_exact_remedy() {
         fs::write(stub.join("git"), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(stub.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
         let out = Command::new(BIN)
+            .env("BLINDHUNK_HOME", tempfile::tempdir().unwrap().path())
             .args(["snapshot", "--json"])
             .env("PATH", stub)
             .current_dir(dir.path())
@@ -392,7 +395,9 @@ fn sigint_with_output_creates_no_file() {
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     let output = scratch.path().join("report.json");
+    let home = tempfile::tempdir().unwrap();
     let child = Command::new(BIN)
+        .env("BLINDHUNK_HOME", home.path())
         .args([
             "demo",
             "--runtime",
@@ -453,7 +458,11 @@ fn readme_quickstart_command_exits_as_documented() {
         exe.ends_with("target/release/blindhunk"),
         "quickstart uses the release binary: {exe}"
     );
-    let out = Command::new(BIN).args(words).output().unwrap();
+    let out = Command::new(BIN)
+        .env("BLINDHUNK_HOME", tempfile::tempdir().unwrap().path())
+        .args(words)
+        .output()
+        .unwrap();
     assert_eq!(
         out.status.code(),
         Some(exit.trim().parse().unwrap()),

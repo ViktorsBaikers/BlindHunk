@@ -132,6 +132,7 @@ pub enum TrustTier {
 #[serde(rename_all = "kebab-case")]
 pub enum IdentityKind {
     ProvisionalBlake3,
+    SnapshotV1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -155,6 +156,8 @@ pub enum ExitKind {
 #[serde(rename_all = "snake_case")]
 pub enum Freshness {
     Fresh,
+    Reused,
+    Stale,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -229,6 +232,58 @@ pub struct Run {
     pub selected_checks: Vec<String>,
     pub seed: u64,
     pub inputs: Inputs,
+    /// Component-cache outcome of a directory-source run; absent for embedded fixtures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<RunCache>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheStore {
+    Available,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheStatus {
+    Reused,
+    Executed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunCache {
+    pub store: CacheStore,
+    #[serde(deserialize_with = "required")]
+    pub reason: Option<String>,
+    pub components: Vec<CacheComponent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CacheComponent {
+    pub component: String,
+    #[serde(deserialize_with = "required")]
+    pub key: Option<String>,
+    pub status: CacheStatus,
+    #[serde(deserialize_with = "required")]
+    pub reason: Option<String>,
+    #[serde(deserialize_with = "required")]
+    pub proof: Option<CacheProof>,
+}
+
+/// What a reuse rests on: the run that produced the result and the dependency files it matched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CacheProof {
+    pub source_run_id: String,
+    pub matched: Vec<MatchedFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MatchedFile {
+    pub side: String,
+    pub path: String,
+    pub mode: String,
+    pub blake3: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -519,7 +574,7 @@ pub fn finding_id(rule: &str, path: &str, symbol: &str, case_id: &str) -> String
 }
 
 // Every field is required (nullable fields are `T | null`) except additive optional ones.
-const ADDITIVE_OPTIONAL: [&str; 1] = ["replay"];
+const ADDITIVE_OPTIONAL: [&str; 2] = ["replay", "cache"];
 
 fn require_all_fields(schema: &mut Schema) {
     if let Some(props) = schema.get("properties").and_then(Value::as_object) {

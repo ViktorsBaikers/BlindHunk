@@ -46,7 +46,9 @@ fn edit(path: &Path, from: &str, to: &str) {
 }
 
 fn demo_dir(dir: &Path, extra: &[&str]) -> Output {
+    let home = tempfile::tempdir().unwrap();
     Command::new(BIN)
+        .env("BLINDHUNK_HOME", home.path())
         .args([
             "demo",
             "--runtime",
@@ -72,6 +74,7 @@ fn report(out: &Output) -> Report {
 
 fn embedded_report() -> Report {
     let out = Command::new(BIN)
+        .env("BLINDHUNK_HOME", tempfile::tempdir().unwrap().path())
         .args(["demo", "--runtime", "native", "--format", "json"])
         .output()
         .unwrap();
@@ -123,8 +126,10 @@ fn mutated_candidate_changes_evidence_and_exits_one() {
 
 #[test]
 fn fixture_dir_refused_for_external_runtimes() {
+    let home = tempfile::tempdir().unwrap();
     for runtime in ["python", "typescript"] {
         let out = Command::new(BIN)
+            .env("BLINDHUNK_HOME", home.path())
             .args(["demo", "--runtime", runtime, "--fixture-dir"])
             .arg(native_root())
             .output()
@@ -459,7 +464,9 @@ fn text_mode_error_escapes_terminal_sequences() {
         copy.join("evil\x1b[31m\u{202e}link"),
     )
     .unwrap();
+    let home = tempfile::tempdir().unwrap();
     let out = Command::new(BIN)
+        .env("BLINDHUNK_HOME", home.path())
         .args(["demo", "--fixture-dir"])
         .arg(&copy)
         .output()
@@ -1033,7 +1040,12 @@ fn reproduce_argv_replays_same_finding_on_directory() {
     for (stage, f) in findings {
         let argv = &f.reproduce.argv;
         assert_eq!(argv[0], "blindhunk");
-        let out = Command::new(BIN).args(&argv[1..]).output().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let out = Command::new(BIN)
+            .env("BLINDHUNK_HOME", home.path())
+            .args(&argv[1..])
+            .output()
+            .unwrap();
         let replayed = report(&out);
         let again = replayed
             .stages

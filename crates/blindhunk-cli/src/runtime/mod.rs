@@ -20,8 +20,20 @@ pub struct ProbeResult {
     pub coverage: Coverage,
 }
 
+/// What a cached cell result also depends on: the runner's version and the resolved runner
+/// (paths and content digests), named so the caller can fingerprint them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RunnerIdentity {
+    pub version: String,
+    pub env: Vec<(String, String)>,
+}
+
 pub trait Runtime {
     fn kind(&self) -> RuntimeKind;
+    /// `None` when the runner cannot be identified (unavailable): its cells are never cached.
+    fn identity(&self) -> Option<RunnerIdentity> {
+        None
+    }
     fn run_suite(&self, fixture: &Fixture, production: &Source, suite: &Source) -> Observation;
     fn probe(&self, fixture: &Fixture, production: &Source, inputs: &[Vec<Value>]) -> ProbeResult;
 }

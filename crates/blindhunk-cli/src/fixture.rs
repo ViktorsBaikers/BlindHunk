@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use blindhunk_core::report::{ContractDigest, Digest, IdentityKind, Inputs, RuntimeKind};
+use blindhunk_repo::identity;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -17,6 +18,8 @@ pub const PRODUCTIONS: [&str; 3] = ["base", "candidate", "corrected"];
 pub const SUITES: [&str; 3] = ["old", "candidate", "restored"];
 const STANDARD: &str = "standard";
 const ROOT: &str = "fixtures/retry";
+/// Prefix of `Source.path` for files read from a directory source.
+const DIR_PREFIX: &str = "fixture-dir/";
 const MAX_FILE_BYTES: u64 = 1 << 20;
 /// Cap on every manifest- or file-supplied list that drives evaluation work (and on tree entries).
 pub const MAX_ENTRIES: usize = 256;
@@ -136,6 +139,14 @@ impl FixtureSource {
         }))
     }
 
+    /// The canonical root of a directory source.
+    pub fn root_path(&self) -> Option<&Path> {
+        match self {
+            Self::Embedded => None,
+            Self::Directory(root) => Some(&root.path),
+        }
+    }
+
     /// Arguments that make a reproduction command select this same source.
     pub fn reproduce_args(&self) -> Vec<String> {
         match self {
@@ -241,7 +252,7 @@ fn read_guarded(root: &DirectoryRoot, rel: &str) -> Result<Source, FixtureError>
     match String::from_utf8(bytes) {
         Ok(text) => Ok(Source {
             name: String::new(),
-            path: format!("fixture-dir/{rel}"),
+            path: format!("{DIR_PREFIX}{rel}"),
             text,
         }),
         Err(_) => err(format!("fixture file `{rel}` is not UTF-8")),
@@ -259,8 +270,13 @@ impl Source {
     pub fn digest(&self) -> Digest {
         Digest {
             path: self.path.clone(),
-            blake3: blake3::hash(self.text.as_bytes()).to_hex().to_string(),
+            blake3: identity::file_digest(self.text.as_bytes()),
         }
+    }
+
+    /// The path below a directory source's root that was read; `None` for an embedded file.
+    pub fn rel(&self) -> Option<&str> {
+        self.path.strip_prefix(DIR_PREFIX)
     }
 
     fn named(mut self, name: &str) -> Self {
@@ -310,6 +326,8 @@ pub struct Fixture {
     pub suites: Vec<Source>,
     pub contracts: Vec<Contract>,
     pub requirements: Requirements,
+    /// The manifest this fixture was read from.
+    pub manifest: Source,
 }
 
 impl Fixture {
@@ -327,9 +345,9 @@ impl Fixture {
             .expect("known suite")
     }
 
-    pub fn inputs(&self) -> Inputs {
+    pub fn inputs(&self, identity: IdentityKind) -> Inputs {
         Inputs {
-            identity: IdentityKind::ProvisionalBlake3,
+            identity,
             base_production: self.production("base").digest(),
             candidate_production: self.production("candidate").digest(),
             corrected_production: self.production("corrected").digest(),
@@ -568,6 +586,7 @@ pub fn load(
         suites,
         contracts,
         requirements,
+        manifest: manifest_file,
     })
 }
 

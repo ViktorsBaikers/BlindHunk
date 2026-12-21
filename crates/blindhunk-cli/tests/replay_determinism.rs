@@ -9,6 +9,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 
 fn bh(args: &[&str]) -> Output {
     Command::new(BIN)
+        .env("BLINDHUNK_HOME", tempfile::tempdir().unwrap().path())
         .args(args)
         .output()
         .expect("spawn blindhunk")
@@ -79,7 +80,9 @@ impl Sentinel {
     }
 
     fn replay(&self, file: &Path, extra: &[&str]) -> Output {
+        let home = tempfile::tempdir().unwrap();
         let out = Command::new(BIN)
+            .env("BLINDHUNK_HOME", home.path())
             .args(["demo", "--replay"])
             .arg(file)
             .args(extra)
@@ -200,7 +203,9 @@ fn replay_rejects_malformed_and_wrong_version() {
         let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let home = tempfile::tempdir().unwrap();
         let mut child = Command::new(BIN)
+            .env("BLINDHUNK_HOME", home.path())
             .args(["demo", "--json", "--replay"])
             .arg(&fifo)
             .stdout(std::process::Stdio::piped())

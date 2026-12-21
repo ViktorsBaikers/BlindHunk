@@ -35,6 +35,17 @@ impl Runtime for Python {
         KIND
     }
 
+    fn identity(&self) -> Option<super::RunnerIdentity> {
+        #[cfg(unix)]
+        {
+            imp::identity(self)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     fn run_suite(&self, fixture: &Fixture, production: &Source, suite: &Source) -> Observation {
         #[cfg(unix)]
         {
@@ -87,8 +98,13 @@ mod imp {
     pub struct Interpreter {
         python: PathBuf,
         version: String,
+        /// BLAKE3 of the sorted `name==version` list of every installed distribution.
+        packages: String,
         timeout: Duration,
     }
+
+    /// Prints the pytest version, then every installed distribution as `name==version`, sorted.
+    const PROBE: &str = "import importlib.metadata as m, pytest; print(pytest.__version__); print(*sorted(f\"{(d.metadata['Name'] or '').lower()}=={d.version}\" for d in m.distributions()), sep=\"\\n\")";
 
     fn remedy(reason: &str) -> String {
         runner::remedy(
@@ -125,21 +141,26 @@ mod imp {
                 python.display().to_string(),
                 "-I".into(),
                 "-c".into(),
-                "import pytest; print(pytest.__version__)".into(),
+                PROBE.into(),
             ],
             env: runner::sanitized_env(dir, work.path()),
             cwd: work.path().to_path_buf(),
             timeout,
         })
         .map_err(|e| remedy(&format!("cannot start {}: {e}", python.display())))?;
-        let version = outcome.stdout.trim();
+        let (version, packages) = outcome
+            .stdout
+            .trim()
+            .split_once('\n')
+            .unwrap_or((outcome.stdout.trim(), ""));
         if outcome.exit.kind == ExitKind::Exited
             && outcome.exit.code == Some(0)
             && !version.is_empty()
         {
             return Ok(Interpreter {
                 python,
-                version: version.to_owned(),
+                version: version.trim().to_owned(),
+                packages: blindhunk_repo::identity::file_digest(packages.as_bytes()),
                 timeout,
             });
         }
@@ -165,6 +186,23 @@ mod imp {
         }
     }
 
+    /// The pytest version plus the resolved interpreter path and binary digest.
+    pub fn identity(rt: &Python) -> Option<crate::runtime::RunnerIdentity> {
+        let interp = rt.interpreter().ok()?;
+        let binary = std::fs::read(&interp.python).ok()?;
+        Some(crate::runtime::RunnerIdentity {
+            version: format!("pytest {}", interp.version),
+            env: vec![
+                ("python".into(), interp.python.display().to_string()),
+                ("python_packages".into(), interp.packages.clone()),
+                (
+                    "python_digest".into(),
+                    blindhunk_repo::identity::file_digest(&binary),
+                ),
+            ],
+        })
+    }
+
     fn asset(name: &str) -> Option<&'static str> {
         crate::runtime::asset("python", name)
     }
@@ -182,9 +220,12 @@ mod imp {
             "-B".into(),
         ];
         argv.extend_from_slice(args);
+        // Only pytest itself runs: a plugin on the interpreter's path must not change results.
+        let mut env = runner::sanitized_env(dir, work);
+        env.push(("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()));
         let mut outcome = runner::run(&Invocation {
             argv,
-            env: runner::sanitized_env(dir, work),
+            env,
             cwd: work.to_path_buf(),
             timeout: interp.timeout,
         })

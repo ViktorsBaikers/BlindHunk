@@ -443,3 +443,80 @@ fn missing_nullable_field_is_rejected() {
     v.as_object_mut().unwrap().remove("remedy");
     assert!(serde_json::from_value::<CheckResult>(v).is_err());
 }
+
+#[test]
+fn additive_fields_stay_optional() {
+    let root = schema();
+    let report = required_of(&root, "Report");
+    assert!(!report.contains(&"replay"));
+    let run = required_of(&root, "Run");
+    assert!(!run.contains(&"cache"), "{run:?}");
+    assert!(root["$defs"]["Run"]["properties"]["cache"].is_object());
+    for entity in ["RunCache", "CacheComponent", "CacheProof", "MatchedFile"] {
+        let fields = root["$defs"][entity]["properties"].as_object().unwrap();
+        let required = required_of(&root, entity);
+        assert!(
+            fields.keys().all(|k| required.contains(&k.as_str())),
+            "{entity} has an optional field"
+        );
+    }
+    assert_eq!(
+        root["$defs"]["IdentityKind"]["enum"],
+        json!(["provisional-blake3", "snapshot-v1"])
+    );
+    assert_eq!(
+        root["$defs"]["Freshness"]["enum"],
+        json!(["fresh", "reused", "stale"])
+    );
+    assert_eq!(
+        root["$defs"]["CacheStatus"]["enum"],
+        json!(["reused", "executed"])
+    );
+    assert_eq!(
+        root["$defs"]["CacheStore"]["enum"],
+        json!(["available", "unavailable"])
+    );
+}
+
+#[test]
+fn m01_report_shape_still_validates() {
+    use blindhunk_core::report::{CacheStatus, Freshness, IdentityKind, Run, RunCache};
+    let digest = |p: &str| json!({"path": p, "blake3": "0".repeat(64)});
+    let m01 = json!({
+        "run_id": "run-1", "tool_version": "0.1.0", "started_at": "2026-01-01T00:00:00Z",
+        "runtime": "native-builtin", "variant": "standard", "trust_tier": "trusted-local",
+        "containment_note": CONTAINMENT_NOTE, "selected_checks": [], "seed": 0,
+        "inputs": {
+            "identity": "provisional-blake3",
+            "base_production": digest("a"), "candidate_production": digest("b"),
+            "corrected_production": digest("c"), "old_suite": digest("d"),
+            "candidate_suite": digest("e"), "restored_suite": digest("f"),
+            "contracts": [], "requirements": digest("g"),
+        },
+    });
+    let run: Run = serde_json::from_value(m01.clone()).unwrap();
+    assert_eq!(run.inputs.identity, IdentityKind::ProvisionalBlake3);
+    assert!(run.cache.is_none());
+    assert_eq!(
+        serde_json::to_value(&run).unwrap(),
+        m01,
+        "no cache key emitted"
+    );
+    let cached = json!({"store": "available", "reason": null, "components": [{
+        "component": "demo-cell:old@base", "key": "k", "status": "reused", "reason": null,
+        "proof": {"source_run_id": "run-0", "matched": [
+            {"side": "head", "path": "p", "mode": "100644", "blake3": "0".repeat(64)}
+        ]},
+    }]});
+    let cache: RunCache = serde_json::from_value(cached).unwrap();
+    assert_eq!(cache.components[0].status, CacheStatus::Reused);
+    assert_eq!(
+        Freshness::Reused,
+        serde_json::from_value(json!("reused")).unwrap()
+    );
+    let mut nullable = json!({"store": "available", "components": []});
+    assert!(
+        serde_json::from_value::<RunCache>(nullable.take()).is_err(),
+        "reason is required"
+    );
+}
