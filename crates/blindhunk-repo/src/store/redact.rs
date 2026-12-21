@@ -1,0 +1,140 @@
+pub const REDACTED: &str = "[REDACTED]";
+const SECRET_FLAGS: [&str; 4] = ["--password", "--token", "--secret", "--api-key"];
+
+fn is_secret_flag(flag: &str) -> bool {
+    SECRET_FLAGS.contains(&flag.to_ascii_lowercase().as_str())
+}
+
+/// DEC-006: values of `--password|--token|--secret|--api-key` (separate and `=` forms) and URL userinfo.
+pub fn redact_argv(argv: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut value_next = false;
+    for arg in argv {
+        if value_next {
+            // A flag-looking value is still the secret's value; a secret flag here takes the next one too.
+            value_next = is_secret_flag(arg);
+            out.push(REDACTED.to_string());
+        } else if is_secret_flag(arg) {
+            value_next = true;
+            out.push(arg.clone());
+        } else {
+            match arg.split_once('=') {
+                Some((flag, _)) if is_secret_flag(flag) => out.push(format!("{flag}={REDACTED}")),
+                _ => out.push(redact_url(arg)),
+            }
+        }
+    }
+    out
+}
+
+/// Replaces `user[:password]` before the last `@` of every `scheme://` authority.
+pub fn redact_url(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let (authority, after) = tail.split_at(end);
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str(REDACTED);
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Applies `redact_url` to every string leaf and object key.
+pub fn redact_json(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => *s = redact_url(s),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(redact_json),
+        serde_json::Value::Object(o) => {
+            for (k, mut v) in std::mem::take(o) {
+                redact_json(&mut v);
+                o.insert(redact_url(&k), v);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn dec006_rules_table() {
+        let cases: [(&[&str], &[&str]); 13] = [
+            (
+                &["--token", "--password", "x"],
+                &["--token", "[REDACTED]", "[REDACTED]"],
+            ),
+            (
+                &["--url=https://u:p@ss@h/x"],
+                &["--url=https://[REDACTED]@h/x"],
+            ),
+            (&["https://u:p@ss@h"], &["https://[REDACTED]@h"]),
+            (&["https://u:p@h tail"], &["https://[REDACTED]@h tail"]),
+            (&["--token", "s3"], &["--token", "[REDACTED]"]),
+            (&["--api-key=s4"], &["--api-key=[REDACTED]"]),
+            (
+                &["--password", "p", "x"],
+                &["--password", "[REDACTED]", "x"],
+            ),
+            (
+                &["--SECRET=s", "--Token", "t"],
+                &["--SECRET=[REDACTED]", "--Token", "[REDACTED]"],
+            ),
+            (&["--tokens", "keep"], &["--tokens", "keep"]),
+            (&["--verbose", "a=b"], &["--verbose", "a=b"]),
+            (
+                &["--url=https://u:p@h/x"],
+                &["--url=https://[REDACTED]@h/x"],
+            ),
+            (&["https://u:p@h"], &["https://[REDACTED]@h"]),
+            (&["--token"], &["--token"]),
+        ];
+        for (input, want) in cases {
+            assert_eq!(redact_argv(&argv(input)), argv(want), "{input:?}");
+        }
+        let urls = [
+            ("https://h/p?q=a@b", "https://h/p?q=a@b"),
+            ("https://u@h", "https://[REDACTED]@h"),
+            (
+                "a https://x:y@h1/p b ssh://z@h2",
+                "a https://[REDACTED]@h1/p b ssh://[REDACTED]@h2",
+            ),
+            ("no url here", "no url here"),
+            ("https://h see a@b", "https://h see a@b"),
+        ];
+        for (input, want) in urls {
+            assert_eq!(redact_url(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn redact_json_covers_keys_and_leaves() {
+        let mut v = serde_json::json!({
+            "https://k:key-pw@h": ["https://u:p@h", 3, {"https://n:nested-pw@h2/x": true}],
+        });
+        redact_json(&mut v);
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "https://[REDACTED]@h": ["https://[REDACTED]@h", 3, {"https://[REDACTED]@h2/x": true}],
+            })
+        );
+    }
+}
