@@ -556,3 +556,62 @@ fn copy_sources_are_unchanged_base_files_only() {
     );
     assert_eq!(got["dup-keep.txt"], "copied");
 }
+
+fn dirty(v: &Value, list: &str) -> Vec<String> {
+    v["dirty"][list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A rename is dirty on both sides of the move; a copy only at its destination.
+#[test]
+fn dirty_lists_both_paths_of_a_rename() {
+    let r = GitRepo::new();
+    r.write("a.txt", "content a\n");
+    r.write("c.txt", "content c\n");
+    r.write("keep.txt", "content keep\n");
+    r.commit_all("base");
+    r.git(&["mv", "a.txt", "b.txt"]);
+    r.write("keep-copy.txt", "content keep\n");
+    r.git(&["add", "keep-copy.txt"]);
+    std::fs::rename(r.path("c.txt"), r.path("d.txt")).unwrap();
+
+    let v = snapshot_json(&r.dir, &[]);
+    assert_eq!(entry(&v, "b.txt")["status"], "renamed");
+    assert_eq!(dirty(&v, "staged"), ["a.txt", "b.txt", "keep-copy.txt"]);
+    // Untracked files are not part of the worktree side: c.txt is just gone.
+    assert_eq!(dirty(&v, "unstaged"), ["c.txt"]);
+
+    let v = snapshot_json(&r.dir, &["--include-untracked"]);
+    assert_eq!(dirty(&v, "staged"), ["a.txt", "b.txt", "keep-copy.txt"]);
+    assert_eq!(dirty(&v, "unstaged"), ["c.txt", "d.txt"]);
+}
+
+#[test]
+fn directory_snapshot_marks_lfs_pointers_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("big.dat"), LFS_POINTER).unwrap();
+    std::fs::write(dir.path().join("plain.txt"), "plain\n").unwrap();
+    let v = snapshot_json(dir.path(), &[]);
+    assert_eq!(v["root"]["kind"], "directory");
+    let lfs = entry(&v, "big.dat");
+    assert_eq!(lfs["incomplete"], "lfs_pointer");
+    assert_eq!(lfs["new_digest"], digest(LFS_POINTER.as_bytes()));
+    assert_eq!(entry(&v, "plain.txt")["incomplete"], Value::Null);
+    let listed: Vec<_> = v["incomplete"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["side"].as_str().unwrap(),
+                i["path"].as_str().unwrap(),
+                i["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(listed, [("head", "big.dat", "lfs_pointer")]);
+}

@@ -52,10 +52,9 @@ impl fmt::Display for Refusal {
             Self::MissingMergeBase { base, head } => {
                 write!(f, "`{base}` and `{head}` have no merge base")
             }
-            Self::ShallowHistory(r) => write!(
-                f,
-                "`{r}` is not in this shallow clone; its history may have been cut off"
-            ),
+            Self::ShallowHistory(r) => {
+                write!(f, "the history of `{r}` is cut off in this shallow clone")
+            }
             Self::UnknownTaskStart { id, .. } => {
                 write!(f, "no task start `{id}` was captured in this worktree")
             }

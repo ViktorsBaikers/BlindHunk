@@ -217,13 +217,14 @@ fn every_error_code_has_its_exact_remedy() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let stub = dir.path().join("bin");
-        fs::create_dir(&stub).unwrap();
+        // Outside `dir`: a git inside the directory being snapshotted is never run.
+        let stub_dir = tempfile::tempdir().unwrap();
+        let stub = stub_dir.path();
         fs::write(stub.join("git"), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(stub.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
         let out = Command::new(BIN)
             .args(["snapshot", "--json"])
-            .env("PATH", &stub)
+            .env("PATH", stub)
             .current_dir(dir.path())
             .output()
             .unwrap();

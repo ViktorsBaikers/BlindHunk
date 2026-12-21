@@ -488,3 +488,262 @@ fn dirty_staged_and_unstaged_sets_differ() {
         assert_eq!(v["dirty"]["untracked"], serde_json::json!([]));
     }
 }
+
+/// The directory of the first executable `git` on the real `PATH`.
+fn real_git_dir() -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .find(|d| {
+            d.is_absolute()
+                && fs::metadata(d.join("git"))
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .expect("git on PATH")
+}
+
+/// Executable `git` shims at `dir/<rel>` that touch `marker`, then run the real git.
+fn plant(dir: &std::path::Path, rels: &[&str], marker: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let shim = format!(
+        "#!/bin/sh\ntouch {}\nexec {}/git \"$@\"\n",
+        marker.display(),
+        real_git_dir().display()
+    );
+    for rel in rels {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &shim).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn init(dir: &std::path::Path) {
+    fs::create_dir_all(dir).unwrap();
+    let out = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// Runs `blindhunk snapshot --format json <extra>` from `cwd` with `PATH` = `entries` followed by
+/// the real git directory; the snapshot must succeed and the planted git must not run.
+fn run_with_path(
+    label: &str,
+    cwd: &std::path::Path,
+    extra: &[&str],
+    entries: &[&std::path::Path],
+    marker: &std::path::Path,
+) -> serde_json::Value {
+    let real = real_git_dir();
+    let path = std::env::join_paths(entries.iter().copied().chain([real.as_path()])).unwrap();
+    let mut args = vec!["snapshot", "--format", "json"];
+    args.extend_from_slice(extra);
+    let out = run_blindhunk_env(&args, cwd, &[("PATH", std::path::Path::new(&path))]);
+    assert_eq!(out.status.code(), Some(0), "{label}: {out:?}");
+    assert!(!marker.exists(), "{label}: the planted git ran");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["comparison"]["status"], "available", "{label}");
+    v
+}
+
+/// A `git` shipped inside the repository must never run, however `PATH` names it: not through a
+/// relative entry, an absolute entry inside the repository (or a symlink to one), a symlinked
+/// `git`, nor from a subdirectory, nested repository, linked worktree or a process that merely
+/// runs from inside the hostile tree.
+#[test]
+fn planted_git_in_the_repository_never_runs() {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    let r = armed_dirty_repo();
+    let marker = r.tmp.path().join("planted-ran");
+    plant(
+        &r.dir,
+        &["git", "bin/git", "node_modules/.bin/git", "src/git"],
+        &marker,
+    );
+    let bin = r.path("bin");
+    let src = r.path("src");
+    let cases: [(&str, &Path, &Path); 5] = [
+        (".", &r.dir, Path::new(".")),
+        ("node_modules/.bin", &r.dir, Path::new("node_modules/.bin")),
+        ("<repo>/bin", &r.dir, &bin),
+        ("<repo>/bin from src/", &src, &bin),
+        ("<repo>/src from src/", &src, &src),
+    ];
+    for (label, cwd, entry) in cases {
+        let v = run_with_path(label, cwd, &[], &[entry], &marker);
+        assert_eq!(entry_status(&v, "src/lib.rs"), "modified", "{label}");
+    }
+
+    // An outside directory whose `git` is a symlink into the repository.
+    let outside = tempfile::tempdir().unwrap();
+    symlink(r.path("bin/git"), outside.path().join("git")).unwrap();
+    run_with_path("symlinked git", &r.dir, &[], &[outside.path()], &marker);
+    // A directory that is itself a symlink into the repository.
+    let linked = outside.path().join("dirlink");
+    symlink(&bin, &linked).unwrap();
+    run_with_path("symlinked dir", &r.dir, &[], &[&linked], &marker);
+
+    // A symlink inside the repository must not choose which git runs, even when its target is
+    // outside: the repository controls where `tools` leads.
+    let elsewhere = tempfile::tempdir().unwrap();
+    plant(elsewhere.path(), &["git"], &marker);
+    symlink(elsewhere.path(), r.path("tools")).unwrap();
+    run_with_path(
+        "in-repo symlink to an outside git",
+        &r.dir,
+        &[],
+        &[&r.path("tools")],
+        &marker,
+    );
+    let dotted = r.path("src/../tools");
+    run_with_path("in-repo symlink via ..", &r.dir, &[], &[&dotted], &marker);
+
+    // Only a git inside the repository on PATH: none is found, the plain snapshot is inconclusive.
+    let out = run_blindhunk_env(
+        &["snapshot", "--format", "json"],
+        &r.dir,
+        &[("PATH", bin.as_path())],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!marker.exists(), "the planted git ran as the only git");
+    let out = run_blindhunk_env(
+        &["snapshot", "--json", "--base", "HEAD"],
+        &r.dir,
+        &[("PATH", bin.as_path())],
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(!marker.exists());
+
+    // Nested repository and bogus `.git`: every ancestor holding `.git` is untrusted, not the nearest.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let nested_marker = root.join("nested-ran");
+    let outer = root.join("super");
+    init(&outer);
+    plant(&outer, &["bin/git"], &nested_marker);
+    init(&outer.join("sub"));
+    run_with_path(
+        "nested repo",
+        &outer.join("sub"),
+        &[],
+        &[&outer.join("bin")],
+        &nested_marker,
+    );
+    let bogus = root.join("bogus");
+    fs::create_dir_all(bogus.join(".git")).unwrap();
+    plant(&bogus, &["bin/git"], &nested_marker);
+    init(&bogus.join("sub"));
+    run_with_path(
+        "bogus .git",
+        &bogus.join("sub"),
+        &[],
+        &[&bogus.join("bin")],
+        &nested_marker,
+    );
+
+    // A linked worktree: the main work tree it was added from is untrusted too.
+    let main = root.join("main");
+    init(&main);
+    fs::write(main.join("f.txt"), "f\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "m",
+        ][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&main)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let wt = root.join("wt");
+    let out = std::process::Command::new("git")
+        .args(["worktree", "add", "-q", "-b", "wt-branch"])
+        .arg(&wt)
+        .current_dir(&main)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    plant(&main, &["bin/git"], &nested_marker);
+    run_with_path(
+        "linked worktree",
+        &wt,
+        &[],
+        &[&main.join("bin")],
+        &nested_marker,
+    );
+
+    // The process runs from inside the hostile repository but targets a clean directory.
+    let clean = GitRepo::new();
+    let clean_dir = clean.dir.to_str().unwrap().to_owned();
+    let real = real_git_dir();
+    let path = std::env::join_paths([bin.as_path(), real.as_path()]).unwrap();
+    let out = run_blindhunk_env(
+        &["snapshot", "--format", "json", &clean_dir],
+        &r.dir,
+        &[("PATH", Path::new(&path))],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        !marker.exists(),
+        "cwd inside the hostile repository: the planted git ran"
+    );
+}
+
+fn entry_status(v: &serde_json::Value, path: &str) -> String {
+    entry(v, path)["status"].as_str().unwrap().to_owned()
+}
+
+/// A `.git` file naming `/` (directly, or through a crafted `commondir`) must neither make git
+/// unavailable by distrusting every PATH entry, nor change the reason: it is just not a repository.
+#[test]
+fn hostile_gitdir_files_do_not_distrust_the_system() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let real = real_git_dir();
+    let marker = root.join("planted-ran");
+
+    let direct = root.join("direct");
+    fs::create_dir(&direct).unwrap();
+    fs::write(direct.join(".git"), "gitdir: /\n").unwrap();
+
+    let crafted = root.join("crafted");
+    fs::create_dir_all(crafted.join("gd")).unwrap();
+    fs::write(crafted.join("gd/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(crafted.join("gd/commondir"), "/\n").unwrap();
+    fs::write(
+        crafted.join(".git"),
+        format!("gitdir: {}\n", crafted.join("gd").display()),
+    )
+    .unwrap();
+
+    for dir in [&direct, &crafted] {
+        let out = run_blindhunk_env(
+            &["snapshot", "--format", "json"],
+            dir,
+            &[("PATH", real.as_path())],
+        );
+        assert_eq!(out.status.code(), Some(0), "{dir:?}: {out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            v["comparison"]["reason"], "not a git repository",
+            "{dir:?}: {v}"
+        );
+        assert!(!marker.exists());
+    }
+}

@@ -6,14 +6,14 @@
 //! `core.hooksPath` points at a private empty directory. Revisions always follow `--end-of-options`.
 
 use crate::record::Mode;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -272,16 +272,119 @@ pub struct Git {
     hooks: OnceLock<Option<EmptyDir>>,
     timeout: Duration,
     program: OsString,
+    /// The `PATH` handed to git: the trusted entries only.
+    path: OsString,
+}
+
+/// Where `.git` (a file) points: its `gitdir:` target, the common directory that holds, and that
+/// directory's parent, the main work tree a linked worktree or submodule belongs to.
+fn linked_roots(dot_git: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(text) = fs::read_to_string(dot_git) else {
+        return;
+    };
+    let Some(target) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else {
+        return;
+    };
+    let base = dot_git.parent().unwrap_or(Path::new("/"));
+    let Ok(gitdir) = base.join(target.trim()).canonicalize() else {
+        return;
+    };
+    // Only a real git directory counts: `gitdir: /` must not distrust the whole system.
+    let is_git_dir = |dir: &Path| dir.join("HEAD").is_file();
+    let common = fs::read_to_string(gitdir.join("commondir"))
+        .ok()
+        .and_then(|c| gitdir.join(c.trim()).canonicalize().ok())
+        .unwrap_or_else(|| gitdir.clone());
+    if !is_git_dir(&gitdir) || !is_git_dir(&common) {
+        return;
+    }
+    // Never `/`: a root with no parent is not a work tree.
+    out.extend(
+        common
+            .parent()
+            .filter(|p| p.parent().is_some())
+            .map(Path::to_owned),
+    );
+    out.extend([gitdir, common]);
+}
+
+/// Directories whose contents are not trusted to supply a program for work on `dir`: the
+/// outermost ancestor holding `.git` (a nested repository, a submodule or a bogus `.git` below it
+/// all count as the outer tree) or `dir` itself, plus the main work tree of any linked worktree
+/// or submodule along the way.
+fn untrusted_roots(dir: &Path) -> Vec<PathBuf> {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    let mut roots = Vec::new();
+    let mut outermost = None;
+    for ancestor in dir.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.exists() {
+            outermost = Some(ancestor);
+            if dot_git.is_file() {
+                linked_roots(&dot_git, &mut roots);
+            }
+        }
+    }
+    roots.push(outermost.unwrap_or(&dir).to_owned());
+    roots
+}
+
+/// `path` with `.` and `..` resolved by name alone, symlinks untouched.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// Canonical `PATH` directories that are absolute and outside every untrusted root, and the
+/// canonical path of the first executable regular file named `git` in them that is also outside.
+/// A repository can ship its own `git` (`.`, `node_modules/.bin`, an absolute entry or a symlink
+/// into it); that one is never run, and the canonical path leaves no symlink to retarget.
+fn trusted_git(path: &OsStr, untrusted: &[PathBuf]) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let outside = |real: &Path| !untrusted.iter().any(|root| real.starts_with(root));
+    // Both spellings must be outside: a symlink inside the repository (`<repo>/tools`) leads
+    // elsewhere, but the repository still chose where.
+    let dirs: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute() && outside(&lexical(dir)))
+        .filter_map(|dir| dir.canonicalize().ok())
+        .filter(|real| outside(real))
+        .collect();
+    let found = dirs.iter().find_map(|dir| {
+        let real = dir.join("git").canonicalize().ok()?;
+        let runnable =
+            fs::metadata(&real).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        (runnable && outside(&real)).then_some(real)
+    });
+    (dirs, found)
 }
 
 impl Git {
-    /// Runs every command with `cwd` as its working directory.
+    /// Runs every command with `cwd` as its working directory, through the `git` found on a
+    /// `PATH` stripped of relative entries and of anything inside the work tree. `Unavailable`
+    /// when there is none.
     pub fn new(cwd: &Path) -> Result<Self, GitError> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        // The target's trees, and the process's own: `blindhunk snapshot /clean` run from inside
+        // a hostile repository must not use that repository's `bin` either.
+        let mut untrusted = untrusted_roots(cwd);
+        if let Ok(process_cwd) = std::env::current_dir() {
+            untrusted.extend(untrusted_roots(&process_cwd));
+        }
+        let (dirs, program) = trusted_git(&path, &untrusted);
         Ok(Self {
             cwd: cwd.to_owned(),
             hooks: OnceLock::new(),
             timeout: GIT_TIMEOUT,
-            program: "git".into(),
+            program: program.ok_or(GitError::Unavailable)?.into(),
+            path: std::env::join_paths(dirs).unwrap_or_default(),
         })
     }
 
@@ -305,9 +408,7 @@ impl Git {
     fn command(&self, args: &[String]) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.env_clear();
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
+        cmd.env("PATH", &self.path);
         cmd.envs([
             ("LC_ALL", "C"),
             ("GIT_CONFIG_NOSYSTEM", "1"),

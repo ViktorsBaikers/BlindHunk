@@ -109,7 +109,13 @@ fn entry(path: &str, outcome: &ReadOutcome) -> Entry {
         old_digest: None,
         new_digest: digested.map(|d| d.digest.clone()),
         generated: false,
-        incomplete: outcome.content.as_ref().err().copied(),
+        // An LFS pointer keeps its digest but stands for bytes that were never read.
+        incomplete: outcome
+            .content
+            .as_ref()
+            .err()
+            .copied()
+            .or(outcome.lfs.then_some(IncompleteReason::LfsPointer)),
     }
 }
 
@@ -453,7 +459,10 @@ fn git_snapshot(
     q: &Query,
     store: Option<&Store>,
 ) -> Result<Result<Snapshot, ComparisonReason>, SnapshotError> {
-    let git = Git::new(dir)?;
+    let git = match Git::new(dir) {
+        Err(GitError::Unavailable) => return Ok(Err(ComparisonReason::GitUnavailable)),
+        git => git?,
+    };
     let top = match git.toplevel() {
         Ok(Some(top)) => canonical(&top)?,
         Ok(None) => return Ok(Err(ComparisonReason::NotAGitRepository)),
@@ -529,7 +538,21 @@ fn git_snapshot(
             }
         }
     }
-    let paths = |set: ChangeSet| set.entries.into_iter().map(|e| e.path).collect();
+    // A rename touched both paths; a copy only its destination.
+    let paths = |set: ChangeSet| {
+        let mut paths: Vec<String> = set
+            .entries
+            .into_iter()
+            .flat_map(|e| {
+                let source = (e.status == EntryStatus::Renamed).then_some(e.old_path);
+                [Some(e.path), source.flatten()]
+            })
+            .flatten()
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    };
     record.dirty = Dirty {
         staged: paths(changes::detect(&head_tree, &index)),
         unstaged: paths(changes::detect(&index, &worktree)),
