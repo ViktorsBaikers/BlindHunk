@@ -21,18 +21,26 @@ pub fn use_color(is_terminal: bool, no_color_flag: bool, no_color_env: Option<&O
     is_terminal && !no_color_flag && no_color_env.is_none_or(OsStr::is_empty)
 }
 
-/// Escapes control characters except `\n` so report data cannot inject terminal sequences.
+/// Escapes control characters except `\n`, and bidi format characters, so untrusted data cannot
+/// inject terminal sequences or reorder displayed text.
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        if (c.is_control() && c != '\n') || bidi {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 struct Out(String);
 
 impl fmt::Write for Out {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for c in s.chars() {
-            if c.is_control() && c != '\n' {
-                self.0.extend(c.escape_unicode());
-            } else {
-                self.0.push(c);
-            }
-        }
+        self.0.push_str(&escape(s));
         Ok(())
     }
 }
@@ -189,7 +197,18 @@ pub fn text_with(report: &Report, color: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_word;
+    use super::{escape, shell_word};
+
+    #[test]
+    fn escape_covers_controls_and_bidi_but_keeps_newlines() {
+        assert_eq!(escape("a\nb"), "a\nb");
+        assert_eq!(escape("\x1b[0m\r"), "\\u{1b}[0m\\u{d}");
+        let bidi = "\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
+        let escaped = escape(bidi);
+        assert!(escaped.is_ascii(), "{escaped}");
+        assert_eq!(escaped.matches("\\u{").count(), 9);
+        assert_eq!(escape("ünï ✓"), "ünï ✓");
+    }
 
     #[test]
     fn shell_word_round_trips_through_sh() {

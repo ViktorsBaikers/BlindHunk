@@ -81,7 +81,7 @@ mod imp {
     pub type Pinned = (PathBuf, PathBuf, Duration);
 
     const TIMEOUT: Duration = Duration::from_secs(60);
-    const NPM: &str = "npm ci --prefix fixtures/retry/typescript";
+    const NPM: &str = "npm ci --prefix fixtures/retry/typescript --ignore-scripts";
     const REASON: &str = "coverage is not measured for the typescript runtime in M01";
     const CELL: &str = "{node} {vitest}/vitest.mjs run --root {work} --globals --reporter=json --outputFile={work}/vitest.json";
     const PROBE_ARGS: &str = "probe.mjs {source_path} {function} inputs.json";

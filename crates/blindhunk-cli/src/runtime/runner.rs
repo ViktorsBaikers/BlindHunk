@@ -355,6 +355,38 @@ mod tests {
         assert!(parse_junit("<html/>").is_err());
     }
 
+    fn probe_outcome(code: i32, stdout: &str) -> RunOutcome {
+        RunOutcome {
+            argv: vec![],
+            exit: ExitState {
+                kind: ExitKind::Exited,
+                code: Some(code),
+            },
+            stdout: stdout.into(),
+            stderr: String::new(),
+            oversized: false,
+            duration_ms: 0,
+        }
+    }
+
+    #[test]
+    fn probe_report_classifies_load_errors_and_protocol_breaks() {
+        let work = tempfile::tempdir().unwrap();
+        let load = format!(
+            r#"{{"load_error":"X: {}/retries.py"}}"#,
+            work.path().display()
+        );
+        let (class, remedy) = probe_report(&probe_outcome(0, &load), work.path()).unwrap_err();
+        assert_eq!(class, ErrorClass::Collection);
+        assert_eq!(remedy, "fix the fixture source: X: {work}/retries.py");
+        let ok = probe_report(&probe_outcome(0, r#"{"outputs":[]}"#), work.path()).unwrap();
+        assert_eq!(ok["outputs"], serde_json::json!([]));
+        for outcome in [probe_outcome(1, "{}"), probe_outcome(0, "not json")] {
+            let (class, _) = probe_report(&outcome, work.path()).unwrap_err();
+            assert_eq!(class, ErrorClass::Protocol);
+        }
+    }
+
     #[test]
     fn rewrite_handles_symlinked_root() {
         let dir = tempfile::tempdir().unwrap();

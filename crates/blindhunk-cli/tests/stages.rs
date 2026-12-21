@@ -297,12 +297,19 @@ fn report_validates_against_checked_in_schema() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/report.v1.schema.json");
     let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let validator = jsonschema::draft202012::options().build(&schema).unwrap();
-    let instance = serde_json::to_value(report()).unwrap();
-    let errors: Vec<String> = validator
-        .iter_errors(&instance)
-        .map(|e| e.to_string())
-        .collect();
-    assert!(errors.is_empty(), "{errors:#?}");
+    let raw = Command::new(BIN)
+        .args(["demo", "--runtime", "native", "--json"])
+        .output()
+        .expect("spawn blindhunk");
+    assert_eq!(raw.status.code(), Some(0), "{raw:?}");
+    let raw: Value = serde_json::from_slice(&raw.stdout).expect("stdout is JSON");
+    for instance in [raw, serde_json::to_value(report()).unwrap()] {
+        let errors: Vec<String> = validator
+            .iter_errors(&instance)
+            .map(|e| e.to_string())
+            .collect();
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
 }
 
 #[test]

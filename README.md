@@ -56,7 +56,7 @@ Every invalid invocation exits 3. With `--format json` or `--json`, stderr is on
 plain `error:` line followed by a `remedy:` line.
 
 ```json
-{"error":{"code":"invalid_argument","message":"invalid value 'ruby' for '--runtime <RUNTIME>'","exit_code":3,"remedy":"the message names the accepted values; `blindhunk demo --help` lists the flags","details":{"argument":"--runtime <RUNTIME>","value":"ruby"}}}
+{"error":{"code":"invalid_argument","details":{"argument":"--runtime <RUNTIME>","value":"ruby"},"exit_code":3,"message":"invalid value 'ruby' for '--runtime <RUNTIME>'; accepted: native, python, typescript","remedy":"`blindhunk demo --help` lists the accepted values and flags"}}
 ```
 
 `remedy` is a string and `details` an object or `null`. `code` is one of this closed set:
@@ -75,22 +75,22 @@ plain `error:` line followed by a `remedy:` line.
 
 The native runtime needs nothing. Run these from the repository root once; the demo never installs anything.
 
-Python (needs `uv` and Python 3; pytest is pinned in `requirements-dev.txt`):
+Python (needs `uv` and Python 3; pytest and its dependencies are pinned with hashes in `requirements-dev.txt`):
 
 ```sh
-uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv -r fixtures/retry/python/requirements-dev.txt
+uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv --require-hashes -r fixtures/retry/python/requirements-dev.txt
 ```
 
-Without `uv`, the same environment from plain Python 3:
+Without `uv`, the same environment from plain Python 3 (needs the `venv` module with `ensurepip`; on Debian/Ubuntu install `python3-venv`):
 
 ```sh
-python3 -m venv fixtures/retry/python/.venv && fixtures/retry/python/.venv/bin/pip install -r fixtures/retry/python/requirements-dev.txt
+python3 -m venv fixtures/retry/python/.venv && fixtures/retry/python/.venv/bin/pip install --require-hashes -r fixtures/retry/python/requirements-dev.txt
 ```
 
 TypeScript (needs `node` and `npm`; Vitest is pinned in `package-lock.json`):
 
 ```sh
-npm ci --prefix fixtures/retry/typescript
+npm ci --prefix fixtures/retry/typescript --ignore-scripts
 ```
 
 Without them `--runtime python` or `--runtime typescript` exits 2 with the exact command above in its

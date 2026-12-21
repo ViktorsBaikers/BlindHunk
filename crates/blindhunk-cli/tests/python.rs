@@ -13,7 +13,7 @@ use blindhunk_core::report::{
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
-const UV: &str = "uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv -r fixtures/retry/python/requirements-dev.txt";
+const UV: &str = "uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv --require-hashes -r fixtures/retry/python/requirements-dev.txt";
 
 const MATRIX: [(&str, u32, u32, &[&str]); 9] = [
     ("old@base", 6, 6, &[]),
@@ -49,8 +49,18 @@ fn require_pytest() {
 }
 
 fn demo(runtime: &str, tmp: &Path, extra: &[(&str, &Path)]) -> (Output, Report) {
+    demo_args(runtime, tmp, &[], extra)
+}
+
+fn demo_args(
+    runtime: &str,
+    tmp: &Path,
+    args: &[&str],
+    extra: &[(&str, &Path)],
+) -> (Output, Report) {
     let mut cmd = Command::new(BIN);
     cmd.args(["demo", "--runtime", runtime, "--format", "json"])
+        .args(args)
         .env("TMPDIR", tmp);
     for (k, v) in extra {
         cmd.env(k, v);
@@ -176,36 +186,48 @@ fn python_matrix_from_junit_matches_prd() {
     assert_eq!(bh_work_entries(tmp.path()), 0);
 }
 
+fn shape(r: &Report) -> Vec<String> {
+    r.stages
+        .iter()
+        .map(|s| {
+            let findings: Vec<_> = s
+                .findings
+                .iter()
+                .map(|f| {
+                    let case = f.witness.as_ref().map(|w| w.case_id.as_str());
+                    (f.rule.as_str(), f.certainty, case)
+                })
+                .collect();
+            format!("{} {:?} {findings:?}", s.stage, s.verdict.state)
+        })
+        .collect()
+}
+
 #[test]
 fn python_stage_verdicts_match_native() {
     let (out, python) = python_demo();
     assert_eq!(out.status.code(), Some(0));
     let tmp = tempfile::tempdir().unwrap();
     let (_, native) = demo("native", tmp.path(), &[]);
-    let shape = |r: &Report| -> Vec<_> {
-        r.stages
-            .iter()
-            .map(|s| {
-                (
-                    s.stage.clone(),
-                    s.verdict.state,
-                    s.findings
-                        .iter()
-                        .map(|f| {
-                            (
-                                f.rule.clone(),
-                                f.certainty,
-                                f.witness.as_ref().map(|w| w.case_id.clone()),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect()
-    };
     assert_eq!(shape(&python), shape(&native));
     let states: Vec<State> = python.stages.iter().map(|s| s.verdict.state).collect();
     assert_eq!(states, [State::Fail, State::Fail, State::Pass]);
+}
+
+#[test]
+fn python_variants_match_native() {
+    require_pytest();
+    let tmp = tempfile::tempdir().unwrap();
+    for variant in ["mixed-block", "removed-contract"] {
+        let args = ["--variant", variant];
+        let (p_out, python) = demo_args("python", tmp.path(), &args, &[]);
+        let (n_out, native) = demo_args("native", tmp.path(), &args, &[]);
+        assert_eq!(p_out.status.code(), n_out.status.code(), "{variant}");
+        assert_eq!(p_out.status.code(), Some(0), "{variant}");
+        assert!(python.expectation.matched, "{variant}");
+        assert_eq!(shape(&python), shape(&native), "{variant}");
+    }
+    assert_eq!(bh_work_entries(tmp.path()), 0);
 }
 
 #[test]

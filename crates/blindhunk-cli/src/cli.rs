@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::demo::{Options, StageKind};
 use crate::fixture::{FixtureError, FixtureErrorKind};
+use crate::render::escape;
 
 /// Every invocation error exits with this code.
 pub const EXIT_INVALID: u8 = 3;
@@ -50,9 +51,7 @@ impl ErrorCode {
 
     fn remedy(self) -> &'static str {
         match self {
-            Self::InvalidArgument => {
-                "the message names the accepted values; `blindhunk demo --help` lists the flags"
-            }
+            Self::InvalidArgument => "`blindhunk demo --help` lists the accepted values and flags",
             Self::UnknownArgument => "run `blindhunk --help` for the available flags and commands",
             Self::ConflictingArguments => {
                 "drop one of the conflicting options; see `blindhunk demo --help`"
@@ -100,6 +99,11 @@ impl CliError {
             }
             _ => rendered.lines().next().unwrap_or_default(),
         };
+        let message = message.strip_prefix("error: ").unwrap_or(message);
+        let message = match (e.kind(), e.get(ContextKind::ValidValue)) {
+            (ErrorKind::InvalidValue, Some(accepted)) => format!("{message}; accepted: {accepted}"),
+            _ => message.to_owned(),
+        };
         let details: Map<String, Value> = [
             ("argument", ContextKind::InvalidArg),
             ("value", ContextKind::InvalidValue),
@@ -111,10 +115,7 @@ impl CliError {
         .collect();
         Self {
             code,
-            message: message
-                .strip_prefix("error: ")
-                .unwrap_or(message)
-                .to_owned(),
+            message,
             details: (!details.is_empty()).then_some(Value::Object(details)),
         }
     }
@@ -132,7 +133,7 @@ impl CliError {
             }});
             writeln!(err, "{body}")
         } else {
-            writeln!(err, "error: {}\nremedy: {remedy}", self.message)
+            writeln!(err, "error: {}\nremedy: {remedy}", escape(&self.message))
         };
     }
 }

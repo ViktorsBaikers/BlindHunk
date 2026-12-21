@@ -21,7 +21,7 @@ fn schema_matches_generated() {
     let path = schema_path();
     if std::env::var_os("BLINDHUNK_BLESS_SCHEMA").is_some() {
         std::fs::write(&path, &generated).unwrap();
-        return;
+        panic!("schema blessed; rerun without BLINDHUNK_BLESS_SCHEMA");
     }
     let checked_in = std::fs::read_to_string(&path).expect("schemas/report.v1.schema.json missing");
     assert!(

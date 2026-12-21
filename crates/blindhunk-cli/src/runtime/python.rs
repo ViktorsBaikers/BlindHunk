@@ -78,8 +78,8 @@ mod imp {
     };
 
     const TIMEOUT: Duration = Duration::from_secs(60);
-    const UV: &str = "uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv -r fixtures/retry/python/requirements-dev.txt";
-    const PIP: &str = "python3 -m venv fixtures/retry/python/.venv && fixtures/retry/python/.venv/bin/pip install -r fixtures/retry/python/requirements-dev.txt";
+    const UV: &str = "uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv --require-hashes -r fixtures/retry/python/requirements-dev.txt";
+    const PIP: &str = "python3 -m venv fixtures/retry/python/.venv && fixtures/retry/python/.venv/bin/pip install --require-hashes -r fixtures/retry/python/requirements-dev.txt";
     const CELL: &str =
         "{python} -I -B -m pytest -q -p no:cacheprovider --junitxml={work}/junit.xml {tests}";
     const PROBE_ARGS: &str = "probe.py {source_path} {function} inputs.json";

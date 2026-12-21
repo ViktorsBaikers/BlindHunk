@@ -107,6 +107,99 @@ fn invalid_values_exit_three_with_json_error() {
 }
 
 #[test]
+fn invalid_runtime_message_lists_accepted_values() {
+    let e = json_error(&bh(&["demo", "--runtime", "ruby", "--json"]));
+    assert_eq!(
+        e["message"],
+        "invalid value 'ruby' for '--runtime <RUNTIME>'; accepted: native, python, typescript"
+    );
+}
+
+#[test]
+fn every_error_code_has_its_exact_remedy() {
+    let dir = tempfile::tempdir().unwrap();
+    let junk = dir.path().join("junk.json");
+    fs::write(&junk, "not json").unwrap();
+    let taken = dir.path().join("taken");
+    fs::write(&taken, "x").unwrap();
+    let missing = dir.path().join("no-such-dir/out.json");
+    let (junk, taken, missing) = (
+        junk.to_str().unwrap(),
+        taken.to_str().unwrap(),
+        missing.to_str().unwrap(),
+    );
+    let invalid = "`blindhunk demo --help` lists the accepted values and flags";
+    let cases: [(&[&str], &str, &str); 9] = [
+        (
+            &["demo", "--runtime", "ruby", "--json"],
+            "invalid_argument",
+            invalid,
+        ),
+        (
+            &["demo", "--runtime", "--json"],
+            "invalid_argument",
+            invalid,
+        ),
+        (
+            &["demo", "--variant", "bogus", "--json"],
+            "invalid_argument",
+            invalid,
+        ),
+        (
+            &["demo", "--frobnicate", "--json"],
+            "unknown_argument",
+            "run `blindhunk --help` for the available flags and commands",
+        ),
+        (
+            &["demo", "--json", "--format", "text"],
+            "conflicting_arguments",
+            "drop one of the conflicting options; see `blindhunk demo --help`",
+        ),
+        (
+            &["demo", "--fixture-dir", "/no/such/dir", "--json"],
+            "invalid_fixture",
+            "use a directory in the layout docs/fixture-format.md describes",
+        ),
+        (
+            &["demo", "--replay", junk, "--json"],
+            "invalid_replay",
+            "pass a report written by `blindhunk demo --format json` (schema_version 1)",
+        ),
+        (
+            &["demo", "--output", taken, "--json"],
+            "output_exists",
+            "choose a path that does not exist; blindhunk never overwrites files",
+        ),
+        (
+            &["demo", "--output", missing, "--json"],
+            "io_error",
+            "check that the path exists and is writable",
+        ),
+    ];
+    for (args, code, remedy) in cases {
+        let e = json_error(&bh(args));
+        assert_eq!(
+            (e["code"].as_str(), e["remedy"].as_str()),
+            (Some(code), Some(remedy)),
+            "{args:?}: {e}"
+        );
+    }
+    let out = bh(&[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("error: a subcommand is required\nremedy: {invalid}\n")
+    );
+    let e = json_error(&bh(&["demo", "--variant", "bogus", "--json"]));
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("accepted: standard"),
+        "{e}"
+    );
+}
+
+#[test]
 fn help_and_version_exit_zero() {
     let out = bh(&["--version"]);
     assert_eq!(out.status.code(), Some(0));

@@ -450,6 +450,27 @@ fn fixture_dir_rejects_unsafe_entries() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn text_mode_error_escapes_terminal_sequences() {
+    let (_tmp, copy) = temp_copy();
+    std::os::unix::fs::symlink(
+        "production/base/retries.bhx",
+        copy.join("evil\x1b[31m\u{202e}link"),
+    )
+    .unwrap();
+    let out = Command::new(BIN)
+        .args(["demo", "--fixture-dir"])
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.starts_with("error: "), "{err}");
+    assert!(err.contains("evil\\u{1b}[31m\\u{202e}link"), "{err}");
+    assert!(!err.contains(['\x1b', '\u{202e}']), "{err:?}");
+}
+
 /// The `error` object of a JSON-mode invocation error (stderr is exactly that one object).
 fn error_json(out: &Output) -> serde_json::Value {
     let v: serde_json::Value = serde_json::from_slice(&out.stderr).expect("stderr is JSON");
