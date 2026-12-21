@@ -1,17 +1,1452 @@
-//! Docker CLI backend (stub until the isolated slice replaces it).
+//! Docker CLI backend. A plan runs in a container made from a digest-pinned image: no network
+//! (`Prepare` plans excepted), a read-only root, all capabilities dropped, a non-root user and a
+//! tmpfs scratch. The container idles under `--init`; the plan runs through `docker exec`. Every
+//! container carries the label `blindhunk.run=<run id>` and is removed by that label on every
+//! path: normal end, timeout, cancellation, refusal and panic.
+//!
+//! Contract for in-process spawners: the docker CLI is spawned without `setsid`, so it stays in
+//! this process's session and the trusted-local sweep never mistakes it for an orphan.
 
-use crate::outcome::{Refusal, RefusalCode, RunResult};
-use crate::plan::{Context, Plan};
+pub mod images;
+pub mod tar;
 
+use crate::audit;
+use crate::env::child_env;
+use crate::local::procfs;
+use crate::outcome::{
+    Artifact, Backend, Cap, CapRecord, CapStatus, CapabilityCheck, CapabilityRow, Execution,
+    ISOLATED_NOTE, ISOLATED_RISKS, Refusal, RefusalCode, RunResult, Skipped, Start, Termination,
+};
+use crate::plan::{Arg, Context, Plan, PlanKind};
+use crate::scratch::{self, Mode, Scratch};
+use images::Image;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::{self, Read};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Marks a dependency directory the preparation phase finished.
+pub const PREPARED_STAMP: &str = ".blindhunk-prepared";
+
+const CONTROL_LIMIT: Duration = Duration::from_secs(30);
+const PULL_LIMIT: Duration = Duration::from_secs(600);
+const CONTROL_CAP: u64 = 4 << 20;
+const ERR_CAP: u64 = 64 << 10;
+const POLL: Duration = Duration::from_millis(100);
+const SLICE: Duration = Duration::from_millis(5);
+const LABEL: &str = "blindhunk.run";
+const NOBODY: &str = "65534:65534";
+const MKDIR: &str = "/bin/mkdir";
+const CP: &str = "/bin/cp";
+const XDG: [&str; 5] = ["config", "cache", "data", "state", "runtime"];
+
+/// What a docker call printed. `code` is `None` when the CLI was killed by a signal.
+pub struct Output {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Standard output was longer than the call's cap and was cut.
+    pub truncated: bool,
+}
+
+/// Kills and reaps its child when dropped, so no path leaves a docker client behind.
+struct Proc(Child);
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Bounded reader: keeps at most `cap` bytes and flags the first byte beyond it.
+struct Drain {
+    buf: Arc<Mutex<Vec<u8>>>,
+    exceeded: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+impl Drain {
+    fn start(mut pipe: impl Read + Send + 'static, cap: u64) -> io::Result<Self> {
+        let buf: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let exceeded: Arc<AtomicBool> = Arc::default();
+        let (b, e) = (buf.clone(), exceeded.clone());
+        let handle = std::thread::Builder::new().spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let mut buf = b.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = usize::try_from(cap)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..n.min(room)]);
+                if n > room {
+                    e.store(true, Ordering::SeqCst);
+                }
+            }
+        })?;
+        Ok(Self {
+            buf,
+            exceeded,
+            handle,
+        })
+    }
+
+    fn exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::SeqCst)
+    }
+
+    /// Waits a bounded time for EOF (the process is gone, so it comes at once), then takes what
+    /// was read.
+    fn finish(self) -> (Vec<u8>, bool) {
+        for _ in 0..400 {
+            if self.handle.is_finished() {
+                break;
+            }
+            std::thread::sleep(SLICE);
+        }
+        let bytes = std::mem::take(&mut *self.buf.lock().unwrap_or_else(PoisonError::into_inner));
+        (bytes, self.exceeded.load(Ordering::SeqCst))
+    }
+}
+
+/// The one place a docker process starts: argv only, the control env and nothing else, no
+/// `setsid`, and one `tool:docker` spawn-log line per process that started.
+fn spawn(ctx: &Context, args: &[String]) -> io::Result<Child> {
+    let child = Command::new(&ctx.docker.program)
+        .args(args)
+        .env_clear()
+        .envs(ctx.docker.env.iter().cloned())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut argv = vec![ctx.docker.program.to_string_lossy().into_owned()];
+    argv.extend_from_slice(args);
+    audit::record("tool:docker", &argv);
+    Ok(child)
+}
+
+fn pipes(child: &mut Child, out_cap: u64, err_cap: u64) -> io::Result<(Drain, Drain)> {
+    let missing = || io::Error::other("docker pipe missing");
+    let stdout = child.stdout.take().ok_or_else(missing)?;
+    let stderr = child.stderr.take().ok_or_else(missing)?;
+    Ok((
+        Drain::start(stdout, out_cap)?,
+        Drain::start(stderr, err_cap)?,
+    ))
+}
+
+/// `watch` ends the call early, with `Interrupted`, once cancellation is requested. Cleanup calls
+/// never watch: they must finish after a cancel.
+fn call(
+    ctx: &Context,
+    args: &[String],
+    limit: Duration,
+    cap: u64,
+    watch: bool,
+) -> io::Result<Output> {
+    let mut child = Proc(spawn(ctx, args)?);
+    let (out, err) = pipes(&mut child.0, cap, ERR_CAP)?;
+    let end = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.0.try_wait()? {
+            break status;
+        }
+        if watch && (ctx.cancel)() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if Instant::now() >= end {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "docker {} ran past {} s",
+                    args.first().map_or("", String::as_str),
+                    limit.as_secs()
+                ),
+            ));
+        }
+        std::thread::sleep(SLICE);
+    };
+    let ((stdout, truncated), (stderr, _)) = (out.finish(), err.finish());
+    Ok(Output {
+        code: status.code(),
+        stdout,
+        stderr,
+        truncated,
+    })
+}
+
+/// Runs one docker control call: argv only, the injected control env, a 30 s limit (the child is
+/// killed and reaped past it) and one `tool:docker` spawn-log line.
+pub fn docker<S: AsRef<str>>(ctx: &Context, args: &[S]) -> io::Result<Output> {
+    let args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
+    call(ctx, &args, CONTROL_LIMIT, CONTROL_CAP, false)
+}
+
+/// First line of `bytes`, at most 200 characters.
+fn first_line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    line.trim().chars().take(200).collect()
+}
+
+fn describe(out: &Output) -> String {
+    let status = out
+        .code
+        .map_or("killed by a signal".into(), |c| format!("exit {c}"));
+    match first_line(&out.stderr) {
+        line if line.is_empty() => status,
+        line => format!("{status}: {line}"),
+    }
+}
+
+/// A setup call: it must succeed, and cancellation interrupts it.
+fn control(ctx: &Context, args: &[String]) -> Result<Output, String> {
+    setup(ctx, args, true)
+}
+
+fn setup(ctx: &Context, args: &[String], watch: bool) -> Result<Output, String> {
+    match call(ctx, args, CONTROL_LIMIT, CONTROL_CAP, watch) {
+        Ok(out) if out.code == Some(0) => Ok(out),
+        Ok(out) => Err(describe(&out)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn args(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|p| (*p).to_string()).collect()
+}
+
+fn row(name: &str, result: Result<String, String>) -> CapabilityRow {
+    let (ok, detail) = match result {
+        Ok(detail) => (true, detail),
+        Err(detail) => (false, detail),
+    };
+    CapabilityRow {
+        name: name.into(),
+        ok,
+        detail,
+    }
+}
+
+fn mount_src(path: &Path) -> Result<&str, String> {
+    let text = path.to_str().ok_or("path is not UTF-8")?;
+    // A comma or newline would add mount options to the `--mount` value.
+    if !path.is_absolute() || text.contains([',', '\n']) {
+        return Err(format!("{text} is not an absolute path without commas"));
+    }
+    Ok(text)
+}
+
+fn image_ref(plan: &Plan) -> Result<&str, String> {
+    let image = plan
+        .mapping
+        .image
+        .as_ref()
+        .ok_or("the runner mapping names no image")?;
+    if !images::is_pinned(&image.0) {
+        return Err(format!("{} is not digest-pinned", image.0));
+    }
+    Ok(&image.0)
+}
+
+fn deps_ready(plan: &Plan) -> Result<String, String> {
+    match (plan.kind, &plan.mapping.deps) {
+        (PlanKind::Run, None) => Ok("no prepared dependencies required".into()),
+        (PlanKind::Prepare, None) => {
+            Err("a preparation plan needs an output directory in mapping.deps".into())
+        }
+        (kind, Some(deps)) => {
+            let shown = mount_src(deps)?;
+            let ready = match kind {
+                PlanKind::Run => deps.join(PREPARED_STAMP).is_file(),
+                PlanKind::Prepare => deps.is_dir(),
+            };
+            match (ready, kind) {
+                (true, PlanKind::Run) => Ok(format!("{shown} holds {PREPARED_STAMP}")),
+                (true, PlanKind::Prepare) => Ok(format!("{shown} is the output directory")),
+                (false, PlanKind::Run) => Err(format!("{shown} lacks {PREPARED_STAMP}")),
+                (false, PlanKind::Prepare) => Err(format!("{shown} is not a directory")),
+            }
+        }
+    }
+}
+
+/// The recorded pre-create checks: the daemon answers, the pinned image is present locally and
+/// the dependencies are prepared. Stops at the first failing row. Never pulls or installs.
+pub fn capability_check(plan: &Plan, ctx: &Context) -> CapabilityCheck {
+    let mut checks = Vec::new();
+    let daemon = match docker(ctx, &["version", "--format", "{{.Server.Version}}"]) {
+        Ok(out) if out.code == Some(0) => Ok(format!("server {}", first_line(&out.stdout))),
+        Ok(out) => Err(describe(&out)),
+        Err(e) => Err(e.to_string()),
+    };
+    checks.push(row("docker", daemon));
+    if checks[0].ok {
+        let image = image_ref(plan).and_then(|reference| {
+            match docker(ctx, &["image", "inspect", "--format", "{{.Id}}", reference]) {
+                Ok(out) if out.code == Some(0) => Ok(format!("{reference} is present locally")),
+                Ok(out) => Err(format!(
+                    "{reference} is absent locally ({})",
+                    describe(&out)
+                )),
+                Err(e) => Err(e.to_string()),
+            }
+        });
+        checks.push(row("image", image));
+    }
+    if checks.iter().all(|c| c.ok) {
+        checks.push(row("deps", deps_ready(plan)));
+    }
+    CapabilityCheck {
+        passed: checks.iter().all(|c| c.ok),
+        checks,
+    }
+}
+
+/// `isolation_unavailable` for the first failing row. A missing image or dependency is fixed by
+/// the mapping's own command; a backend failure needs Docker first.
+fn refusal(plan: &Plan, check: &CapabilityCheck) -> Refusal {
+    let failed = check.checks.iter().find(|c| !c.ok);
+    let name = failed.map_or("", |c| c.name.as_str());
+    let remedy = if matches!(name, "image" | "deps") {
+        plan.mapping.remedy.clone()
+    } else {
+        format!(
+            "install or start Docker so that docker version succeeds, then run {}",
+            plan.mapping.remedy
+        )
+    };
+    Refusal {
+        code: RefusalCode::IsolationUnavailable,
+        remedy,
+        diagnostics: failed
+            .map(|c| format!("{}: {}", c.name, c.detail))
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn container_name(run_id: &str) -> String {
+    format!("bh-{run_id}")
+}
+
+/// A docker-safe name part: it ends up in a container name and a label value.
+fn valid_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// Removes every container labelled with `run_id` and verifies none is left. Label equality only:
+/// a container that does not carry the run's label is never touched.
+pub fn remove_by_label(ctx: &Context, run_id: &str) -> io::Result<()> {
+    sweep(ctx, run_id).map(drop)
+}
+
+/// How long the label must stay empty after a failed create.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// Removes whatever carries the run label until it has stayed empty for `QUIET`, at most for
+/// `CONTROL_LIMIT`.
+fn quiesce(ctx: &Context) -> io::Result<()> {
+    let end = Instant::now() + CONTROL_LIMIT;
+    let mut since = Instant::now();
+    while since.elapsed() < QUIET && Instant::now() < end {
+        if sweep(ctx, &ctx.run_id)? {
+            since = Instant::now();
+        }
+        std::thread::sleep(SLICE);
+    }
+    Ok(())
+}
+
+/// `remove_by_label`, reporting whether anything was removed.
+fn sweep(ctx: &Context, run_id: &str) -> io::Result<bool> {
+    if !valid_id(run_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("run id {run_id:?} is not a docker-safe name"),
+        ));
+    }
+    let filter = format!("label={LABEL}={run_id}");
+    let list = |ctx: &Context| -> io::Result<Vec<String>> {
+        let out = docker(ctx, &["ps", "-a", "-q", "--no-trunc", "--filter", &filter])?;
+        if out.code != Some(0) {
+            return Err(io::Error::other(describe(&out)));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(String::from)
+            .collect())
+    };
+    let ids = list(ctx)?;
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let mut rm = args(&["rm", "-f"]);
+    rm.extend(ids);
+    let out = call(ctx, &rm, CONTROL_LIMIT, CONTROL_CAP, false)?;
+    if !list(ctx)?.is_empty() {
+        return Err(io::Error::other(format!(
+            "a container with label {LABEL}={run_id} is still present ({})",
+            describe(&out)
+        )));
+    }
+    Ok(true)
+}
+
+/// Pulls a pinned image. The only pull site, called by the preparation phase and never by a run.
+pub fn pull(ctx: &Context, image: &Image) -> io::Result<()> {
+    if !images::is_pinned(image.reference) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "images are pulled by digest only",
+        ));
+    }
+    let out = call(
+        ctx,
+        &args(&["pull", "--quiet", image.reference]),
+        PULL_LIMIT,
+        CONTROL_CAP,
+        false,
+    )?;
+    match out.code {
+        Some(0) => Ok(()),
+        _ => Err(io::Error::other(describe(&out))),
+    }
+}
+
+/// Removes the run's containers when dropped unless `remove` already did, so a panic or an early
+/// return cannot leave one behind.
+struct Container<'a> {
+    ctx: &'a Context,
+    clean: bool,
+}
+
+impl Container<'_> {
+    fn remove(&mut self) -> io::Result<()> {
+        if self.clean {
+            return Ok(());
+        }
+        remove_by_label(self.ctx, &self.ctx.run_id)?;
+        self.clean = true;
+        Ok(())
+    }
+}
+
+impl Drop for Container<'_> {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+fn owner(ctx: &Context) -> String {
+    let pid = std::process::id();
+    let start = procfs::read_stat(&ctx.proc_root, pid).map_or(0, |s| s.starttime);
+    format!("{pid}-{start}")
+}
+
+fn mount(src: &str, dst: &str, read_only: bool) -> Vec<String> {
+    let ro = if read_only { ",readonly" } else { "" };
+    vec![
+        "--mount".into(),
+        format!("type=bind,src={src},dst={dst}{ro}"),
+    ]
+}
+
+/// The `docker create` argv. `Run` plans get no network, read-only `/inputs` and `/deps` and a
+/// `/scratch` tmpfs; `Prepare` plans get the bridge network, read-write `/deps`, read-only `/lock`
+/// and a `/tmp` tmpfs. Everything else is the same.
+fn create_args(
+    plan: &Plan,
+    ctx: &Context,
+    reference: &str,
+    staged: &Path,
+    user: &str,
+) -> Result<Vec<String>, String> {
+    let prepare = plan.kind == PlanKind::Prepare;
+    let caps = &plan.caps;
+    let memory = caps.memory.to_string();
+    let pids = i64::try_from(caps.processes)
+        .unwrap_or(i64::MAX)
+        .to_string();
+    let mut out = args(&["create", "--name"]);
+    out.extend([
+        container_name(&ctx.run_id),
+        "--label".into(),
+        format!("{LABEL}={}", ctx.run_id),
+        "--label".into(),
+        format!("blindhunk.owner={}", owner(ctx)),
+    ]);
+    out.extend(args(&[
+        "--init",
+        "--pull",
+        "never",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--network",
+        if prepare { "bridge" } else { "none" },
+        "--user",
+        user,
+        "--pids-limit",
+        &pids,
+        "--memory",
+        &memory,
+        "--memory-swap",
+        &memory,
+        "--cpus",
+        &caps.cpu_rate.to_string(),
+    ]));
+    let tmpfs = if prepare {
+        format!(
+            "/tmp:rw,nosuid,nodev,size={},nr_inodes={},mode=1777",
+            caps.scratch_bytes, caps.scratch_files
+        )
+    } else {
+        format!(
+            "/scratch:rw,nosuid,nodev,size={},nr_inodes={},uid=65534,gid=65534,mode=0700",
+            caps.scratch_bytes, caps.scratch_files
+        )
+    };
+    out.extend(["--tmpfs".into(), tmpfs]);
+    let staged = mount_src(staged)?;
+    out.extend(mount(
+        staged,
+        if prepare { "/lock" } else { "/inputs" },
+        true,
+    ));
+    if let Some(deps) = &plan.mapping.deps {
+        out.extend(mount(mount_src(deps)?, "/deps", !prepare));
+    }
+    out.extend(args(&[
+        "--entrypoint",
+        images::tools(reference).sleep,
+        reference,
+        "infinity",
+    ]));
+    Ok(out)
+}
+
+/// Compares what docker recorded with what the run asked for: any difference means the container
+/// is not the sandbox the plan relies on.
+fn verify(plan: &Plan, inspect: &Value, run_id: &str, user: &str) -> Result<(), String> {
+    let prepare = plan.kind == PlanKind::Prepare;
+    let host = &inspect["HostConfig"];
+    let empty = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
+    let checks = [
+        (host["Privileged"] == false, "the container is privileged"),
+        (empty(&host["CapAdd"]), "capabilities were added"),
+        (
+            host["CapDrop"] == serde_json::json!(["ALL"]),
+            "capabilities were not all dropped",
+        ),
+        (
+            host["ReadonlyRootfs"] == true,
+            "the root filesystem is writable",
+        ),
+        (
+            host["NetworkMode"] == if prepare { "bridge" } else { "none" },
+            "the network mode differs",
+        ),
+        (
+            host["SecurityOpt"] == serde_json::json!(["no-new-privileges"]),
+            "the security options are not exactly no-new-privileges",
+        ),
+        (
+            ["IpcMode", "CgroupnsMode"]
+                .iter()
+                .all(|k| matches!(host[*k].as_str(), None | Some("" | "private"))),
+            "the ipc or cgroup namespace is shared",
+        ),
+        (
+            host["UsernsMode"].as_str().is_none_or(str::is_empty),
+            "the user namespace is shared",
+        ),
+        (
+            inspect["Config"]["User"] == user,
+            "the container user differs",
+        ),
+        (
+            inspect["Config"]["Labels"][LABEL] == run_id,
+            "the run label is missing",
+        ),
+        (
+            empty(&host["Binds"]) && empty(&host["Devices"]),
+            "binds or devices were added",
+        ),
+        (
+            host["PidMode"].as_str().is_none_or(str::is_empty),
+            "the pid namespace is shared",
+        ),
+    ];
+    if let Some((_, what)) = checks.iter().find(|(ok, _)| !ok) {
+        return Err((*what).into());
+    }
+    let mut want = vec![(if prepare { "/lock" } else { "/inputs" }, false)];
+    if plan.mapping.deps.is_some() {
+        want.push(("/deps", prepare));
+    }
+    want.sort_unstable();
+    let mut got: Vec<(&str, bool)> = Vec::new();
+    for m in inspect["Mounts"].as_array().map_or(&[][..], Vec::as_slice) {
+        let dst = m["Destination"].as_str().unwrap_or("");
+        got.push((dst, m["RW"] == true));
+        let socket = m["Source"]
+            .as_str()
+            .is_some_and(|s| std::fs::metadata(s).is_ok_and(|meta| meta.file_type().is_socket()));
+        if socket || m["Type"] != "bind" {
+            return Err(format!("{dst} is not a plain bind mount"));
+        }
+    }
+    got.sort_unstable();
+    if got != want {
+        return Err(format!("mounts are {got:?}, not {want:?}"));
+    }
+    let tmpfs = if prepare { "/tmp" } else { "/scratch" };
+    let tmpfs_ok = host["Tmpfs"]
+        .as_object()
+        .is_some_and(|t| t.len() == 1 && t.contains_key(tmpfs));
+    if !tmpfs_ok {
+        return Err("the tmpfs mounts differ".into());
+    }
+    Ok(())
+}
+
+/// Limits are in milliseconds for time caps. Every cap listed is enforced by the container
+/// options or the bounded reads; CPU time is not (the rate is throttled, wall time ends the run).
+fn cap_records(plan: &Plan) -> Vec<CapRecord> {
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let caps = &plan.caps;
+    let record = |cap, limit, status| CapRecord { cap, limit, status };
+    let enforced = |cap, limit| record(cap, limit, CapStatus::Enforced);
+    vec![
+        enforced(Cap::WallTime, ms(caps.wall_time)),
+        enforced(Cap::Stdout, caps.stdout),
+        enforced(Cap::Stderr, caps.stderr),
+        enforced(Cap::ScratchBytes, caps.scratch_bytes),
+        enforced(Cap::ScratchFiles, caps.scratch_files),
+        enforced(Cap::Memory, caps.memory),
+        enforced(Cap::Processes, caps.processes),
+        record(Cap::CpuTime, ms(caps.cpu_time), CapStatus::NotEnforced),
+        enforced(Cap::CpuRate, caps.cpu_rate),
+        enforced(Cap::ArtifactCount, caps.artifact_count),
+        enforced(Cap::ArtifactBytes, caps.artifact_bytes),
+    ]
+}
+
+struct Done {
+    termination: Termination,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    artifacts: Vec<Artifact>,
+    refused_artifacts: Vec<Skipped>,
+    skipped_inputs: Vec<Skipped>,
+    work_path: PathBuf,
+    check: Option<CapabilityCheck>,
+    /// `on_start` was called, so `on_end` must follow.
+    started: bool,
+}
+
+impl Done {
+    fn new(termination: Termination) -> Self {
+        Self {
+            termination,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            artifacts: Vec::new(),
+            refused_artifacts: Vec::new(),
+            skipped_inputs: Vec::new(),
+            work_path: PathBuf::new(),
+            check: None,
+            started: false,
+        }
+    }
+
+    fn error(msg: impl Into<String>) -> Self {
+        Self::new(Termination::Error(msg.into()))
+    }
+
+    fn refused(plan: &Plan, check: CapabilityCheck) -> Self {
+        let mut done = Self::new(Termination::Refused(refusal(plan, &check)));
+        done.check = Some(check);
+        done
+    }
+}
+
+/// Runs `plan` to the end and cleans up on every path. See the module docs: the docker CLI is
+/// spawned without `setsid`.
 pub fn run(plan: &Plan, ctx: &Context) -> RunResult {
-    RunResult::refused(
-        ctx.run_id.clone(),
-        plan,
-        Refusal {
-            code: RefusalCode::UnsupportedPlatform,
-            remedy: "run blindhunk demo --runtime native until the isolated backend is built"
-                .into(),
-            diagnostics: vec!["backend not built".into()],
+    let started = Instant::now();
+    let done = go(plan, ctx);
+    // Scratch, container and docker clients are gone by now; only then is the run over.
+    if done.started
+        && let Some(observer) = &ctx.observer
+    {
+        observer.on_end();
+    }
+    let mut result = match done.termination {
+        Termination::Refused(refusal) => RunResult::refused(ctx.run_id.clone(), plan, refusal),
+        termination => RunResult {
+            run_id: ctx.run_id.clone(),
+            termination,
+            stdout: done.stdout,
+            stderr: done.stderr,
+            artifacts: done.artifacts,
+            refused_artifacts: done.refused_artifacts,
+            skipped_inputs: done.skipped_inputs,
+            work_path: done.work_path,
+            duration: Duration::ZERO,
+            execution: Execution {
+                tier: plan.tier,
+                backend: Backend::Docker,
+                image: plan.mapping.image.as_ref().map(|i| i.0.clone()),
+                caps: cap_records(plan),
+                capability_check: None,
+                containment_note: ISOLATED_NOTE.into(),
+                refusals: Vec::new(),
+                residual_risks: ISOLATED_RISKS.map(String::from).to_vec(),
+                recovered_runs: 0,
+            },
         },
-    )
+    };
+    result.execution.capability_check = done.check;
+    result.duration = started.elapsed();
+    result
+}
+
+/// Why the plan's `docker exec` ended.
+enum Stop {
+    Exit(ExitStatus),
+    Wall,
+    Cancel,
+    Cap(Cap),
+    Lost(String),
+}
+
+fn go(plan: &Plan, ctx: &Context) -> Done {
+    if !valid_id(&ctx.run_id) {
+        return Done::error(format!("run id {:?} is not a docker-safe name", ctx.run_id));
+    }
+    let prepare = plan.kind == PlanKind::Prepare;
+    // The plan sees `/scratch/work` (`Run`) or its output directory `/deps` (`Prepare`).
+    let (work, home) = if prepare {
+        ("/deps", "/tmp")
+    } else {
+        ("/scratch/work", "/scratch")
+    };
+    if !scratch::clean_rel(&plan.cwd) {
+        return Done::error("cwd leaves the work directory");
+    }
+    if let Some((name, _)) = plan
+        .env
+        .iter()
+        .find(|(n, _)| n.is_empty() || n.contains('='))
+    {
+        return Done::error(format!("env name {name:?} is not a variable name"));
+    }
+    let mut argv = Vec::new();
+    for arg in &plan.argv {
+        match arg {
+            Arg::Lit(text) => argv.push(text.clone()),
+            Arg::Work { prefix, rel } if scratch::clean_rel(Path::new(rel)) => {
+                argv.push(format!("{prefix}{work}/{rel}"));
+            }
+            Arg::Work { .. } | Arg::FromTool(_) => {
+                return Done::error("argv holds a path outside the work directory or tool output");
+            }
+        }
+    }
+    if argv.is_empty() {
+        return Done::error("argv is empty");
+    }
+    let mut check = capability_check(plan, ctx);
+    if !check.passed {
+        return Done::refused(plan, check);
+    }
+    let Ok(reference) = image_ref(plan) else {
+        return Done::error("the image vanished from the plan");
+    };
+    if !ctx.temp_root.is_absolute() {
+        return Done::error("temp root must be an absolute path");
+    }
+    let scratch = match Scratch::create(&ctx.temp_root, Mode::ContainerReadable) {
+        Ok(scratch) => scratch,
+        Err(e) => {
+            return Done::error(format!(
+                "cannot create scratch under {}: {e}",
+                ctx.temp_root.display()
+            ));
+        }
+    };
+    let mut done = Done::new(Termination::Error(String::new()));
+    done.work_path = PathBuf::from(work);
+    done.skipped_inputs = scratch.import(&plan.inputs);
+    let (user, chown) = match run_user(plan, &scratch) {
+        Ok(user) => user,
+        Err(e) => return Done::error(e),
+    };
+    if chown && let Some(deps) = &plan.mapping.deps {
+        // The container user is 65534 where this process is root: it must own the output dir.
+        if let Err(e) = std::os::unix::fs::chown(deps, Some(65534), Some(65534)) {
+            return Done::error(format!(
+                "cannot hand {} to the container user: {e}",
+                deps.display()
+            ));
+        }
+    }
+    let name = container_name(&ctx.run_id);
+    let start = Start {
+        run_id: ctx.run_id.clone(),
+        tier: plan.tier,
+        temp_root: ctx.temp_root.clone(),
+        scratch: scratch.path().to_path_buf(),
+        container: Some(name.clone()),
+        label: Some(format!("{LABEL}={}", ctx.run_id)),
+    };
+    done.started = true;
+    if let Some(Err(e)) = ctx.observer.as_ref().map(|o| o.on_start(&start)) {
+        return Done {
+            started: true,
+            ..Done::error(format!("cannot journal the run: {e}"))
+        };
+    }
+    let mut container = Container { ctx, clean: false };
+    let create = match create_args(plan, ctx, reference, &scratch.work(), &user) {
+        Ok(create) => create,
+        Err(e) => {
+            return Done {
+                started: true,
+                ..Done::error(e)
+            };
+        }
+    };
+    // From here a container may exist, so every exit goes through `settle` and its removal check.
+    let refuse = |mut done: Done, mut check: CapabilityCheck, row_name: &str, detail: String| {
+        check.checks.push(row(row_name, Err(detail)));
+        check.passed = false;
+        done.check = Some(check);
+        done
+    };
+    // Not watched: a killed `create` can still land in the daemon, so it runs to its end.
+    let created = setup(ctx, &create, false).and_then(|out| {
+        let id = first_line(&out.stdout);
+        let hex = !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
+        hex.then_some(id)
+            .ok_or_else(|| "docker create printed no container id".to_string())
+    });
+    let id = match created {
+        Ok(id) => id,
+        Err(e) => {
+            let done = refuse(done, check, "create", e);
+            // A failed or killed create may still land in the daemon: watch the label until quiet.
+            let quiet = quiesce(ctx);
+            let mut done = settle(ctx, done, &mut container, |c| {
+                Termination::Refused(refusal(plan, c))
+            });
+            if let (Err(e), false) = (quiet, matches!(done.termination, Termination::Error(_))) {
+                done.termination = Termination::Error(format!(
+                    "cannot remove a container the failed create left: {e}"
+                ));
+            }
+            return done;
+        }
+    };
+    if let Some(observer) = &ctx.observer {
+        observer.on_container(&id);
+    }
+    let facts = control(ctx, &args(&["inspect", &id]))
+        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).map_err(|e| e.to_string()))
+        .and_then(|json| verify(plan, &json[0], &ctx.run_id, &user));
+    match facts {
+        Ok(()) => check
+            .checks
+            .push(row("container", Ok("isolation options verified".into()))),
+        Err(e) => {
+            let done = refuse(done, check, "container", e);
+            return settle(ctx, done, &mut container, |c| {
+                Termination::Refused(refusal(plan, c))
+            });
+        }
+    }
+    if let Err(e) = control(ctx, &args(&["start", &id])) {
+        let done = refuse(done, check, "start", e);
+        return settle(ctx, done, &mut container, |c| {
+            Termination::Refused(refusal(plan, c))
+        });
+    }
+    done.check = Some(check);
+    let exec_prefix = |workdir: &str| args(&["exec", "--user", &user, "--workdir", workdir, &name]);
+    let tools = images::tools(reference);
+
+    let mut dirs: Vec<String> = XDG.iter().map(|d| format!("{home}/xdg/{d}")).collect();
+    dirs.extend(["home", "tmp"].map(|d| format!("{home}/{d}")));
+    let cwd = plan.cwd.to_string_lossy();
+    let workdir = if cwd.is_empty() {
+        work.to_string()
+    } else {
+        format!("{work}/{cwd}")
+    };
+    dirs.push(workdir.clone());
+    let mut mkdir = exec_prefix("/");
+    mkdir.push(MKDIR.into());
+    mkdir.push("-p".into());
+    mkdir.extend(dirs);
+    if let Err(e) = control(ctx, &mkdir) {
+        let message = format!("cannot prepare the container: {e}");
+        return settle(ctx, done, &mut container, |_| Termination::Error(message));
+    }
+    if !prepare {
+        let mut copy = exec_prefix("/");
+        copy.extend(args(&[CP, "-R", "/inputs/.", work]));
+        if let Err(e) = control(ctx, &copy) {
+            let message = format!("cannot copy the inputs: {e}");
+            return settle(ctx, done, &mut container, |_| Termination::Error(message));
+        }
+    }
+
+    let mut exec_args = exec_prefix(&workdir);
+    exec_args.extend([tools.env.into(), "-i".into()]);
+    exec_args.extend(
+        child_env(&plan.env, Path::new(home))
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}")),
+    );
+    exec_args.extend(argv);
+    let mut exec = match spawn(ctx, &exec_args) {
+        Ok(child) => Proc(child),
+        Err(e) => {
+            done.termination = Termination::Error(format!("cannot start docker exec: {e}"));
+            return finish(done, &mut container);
+        }
+    };
+    let (out, err) = match pipes(&mut exec.0, plan.caps.stdout, plan.caps.stderr) {
+        Ok(pair) => pair,
+        Err(e) => {
+            done.termination = Termination::Error(format!("cannot read docker exec: {e}"));
+            return finish(done, &mut container);
+        }
+    };
+    let begun = Instant::now();
+    let (mut last_poll, mut tick) = (begun, 0u64);
+    let stop = loop {
+        match exec.0.try_wait() {
+            Ok(Some(status)) => break Stop::Exit(status),
+            Ok(None) => {}
+            Err(e) => break Stop::Lost(e.to_string()),
+        }
+        if (ctx.cancel)() {
+            break Stop::Cancel;
+        }
+        if begun.elapsed() >= plan.caps.wall_time {
+            break Stop::Wall;
+        }
+        if out.exceeded() {
+            break Stop::Cap(Cap::Stdout);
+        }
+        if err.exceeded() {
+            break Stop::Cap(Cap::Stderr);
+        }
+        if last_poll.elapsed() >= POLL {
+            tick += 1;
+            last_poll = Instant::now();
+            if let Some(observer) = &ctx.observer {
+                observer.on_poll(tick);
+            }
+        }
+        std::thread::sleep(SLICE);
+    };
+    if !matches!(stop, Stop::Exit(_)) {
+        // Removing the container kills everything in it at once, whatever it ignores.
+        let _ = container.remove();
+    }
+    drop(exec);
+    (done.stdout, _) = out.finish();
+    (done.stderr, _) = err.finish();
+    done.termination = match stop {
+        Stop::Exit(_) if (ctx.cancel)() => Termination::Cancelled,
+        Stop::Exit(status) => match (status.code(), status.signal()) {
+            (Some(code), _) => Termination::Exited(code),
+            (None, Some(signal)) => Termination::Signaled(signal),
+            (None, None) => Termination::Error("docker exec ended without a status".into()),
+        },
+        Stop::Wall => Termination::Timeout,
+        Stop::Cancel => Termination::Cancelled,
+        Stop::Cap(cap) => Termination::CapExceeded(cap),
+        Stop::Lost(e) => Termination::Error(format!("cannot wait for docker exec: {e}")),
+    };
+    if matches!(done.termination, Termination::Exited(_)) {
+        (done.artifacts, done.refused_artifacts) = collect(plan, ctx, &name, &user, work);
+        if (ctx.cancel)() {
+            done.termination = Termination::Cancelled;
+        }
+    }
+    finish(done, &mut container)
+}
+
+/// Ends a run that stopped during setup: a requested cancellation wins over whatever the
+/// interrupted call reported, and the container is removed.
+fn settle(
+    ctx: &Context,
+    mut done: Done,
+    container: &mut Container,
+    termination: impl FnOnce(&CapabilityCheck) -> Termination,
+) -> Done {
+    done.termination = if (ctx.cancel)() {
+        Termination::Cancelled
+    } else {
+        termination(done.check.as_ref().unwrap_or(&CapabilityCheck {
+            passed: true,
+            checks: Vec::new(),
+        }))
+    };
+    finish(done, container)
+}
+
+/// Removes the container and turns a failed removal into the run's error: a container left
+/// behind is never a clean run, and a refusal that left one is not just a refusal.
+fn finish(mut done: Done, container: &mut Container) -> Done {
+    if let Err(e) = container.remove() {
+        let refused = match &done.termination {
+            Termination::Refused(r) => {
+                format!("; the run was refused: {}", r.diagnostics.join("; "))
+            }
+            _ => String::new(),
+        };
+        done.termination = Termination::Error(format!("cannot remove the container: {e}{refused}"));
+    }
+    done
+}
+
+/// The container user: nobody, except a `Prepare` plan, which runs as the invoking user so the
+/// files it writes to the output directory belong to that user (root maps to nobody).
+fn run_user(plan: &Plan, scratch: &Scratch) -> Result<(String, bool), String> {
+    if plan.kind == PlanKind::Run {
+        return Ok((NOBODY.into(), false));
+    }
+    // A directory this process just created belongs to its effective user and group.
+    let meta =
+        std::fs::metadata(scratch.path()).map_err(|e| format!("cannot stat scratch: {e}"))?;
+    Ok(match meta.uid() {
+        0 => (NOBODY.into(), true),
+        uid => (format!("{uid}:{}", meta.gid()), false),
+    })
+}
+
+/// The verdict on one requested path.
+enum Judged {
+    Absent,
+    Refused(String),
+    File(Vec<u8>),
+}
+
+fn item_name(item: &tar::Item) -> &str {
+    let (tar::Item::File { name, .. } | tar::Item::Dir { name } | tar::Item::Rejected { name, .. }) =
+        item;
+    name
+}
+
+/// Judges the archive of one path (`chain`: the path and each of its parents). Every parent must
+/// be a directory entry: a symlink anywhere on the path shows up as a refused entry and refuses the
+/// file, and nothing is read through one. An entry that is not on the chain is returned as a
+/// recorded refusal, never dropped.
+fn judge(chain: &[String], items: Vec<tar::Item>) -> (Judged, Vec<Skipped>) {
+    let mut unmatched = Vec::new();
+    let mut by_name: HashMap<String, tar::Item> = HashMap::new();
+    for item in items {
+        let name = item_name(&item).to_string();
+        if chain.contains(&name) {
+            by_name.entry(name).or_insert(item);
+        } else {
+            let why = match &item {
+                tar::Item::Rejected { reason, .. } => reason.as_str(),
+                _ => "not requested",
+            };
+            unmatched.push(Skipped {
+                rel: PathBuf::from(&name),
+                reason: format!("unexpected archive entry: {why}"),
+            });
+        }
+    }
+    let Some((last, parents)) = chain.split_last() else {
+        return (Judged::Absent, unmatched);
+    };
+    for parent in parents {
+        match by_name.get(parent) {
+            Some(tar::Item::Dir { .. }) => {}
+            Some(tar::Item::Rejected { reason, .. }) => {
+                return (Judged::Refused(reason.clone()), unmatched);
+            }
+            Some(tar::Item::File { .. }) => {
+                let why = "path crosses a non-directory or symlink";
+                return (Judged::Refused(why.into()), unmatched);
+            }
+            None => return (Judged::Absent, unmatched),
+        }
+    }
+    let judged = match by_name.remove(last) {
+        None => Judged::Absent,
+        Some(tar::Item::Rejected { reason, .. }) => Judged::Refused(reason),
+        Some(tar::Item::Dir { .. }) => Judged::Refused("not a regular file".into()),
+        Some(tar::Item::File { data, .. }) => Judged::File(data),
+    };
+    (judged, unmatched)
+}
+
+/// `tar --no-recursion` over one path and all of its parents, read back as entries. A failure is
+/// the reason to refuse that one path; other artifacts are archived on their own.
+fn archive(
+    plan: &Plan,
+    ctx: &Context,
+    container: &str,
+    user: &str,
+    work: &str,
+    chain: &[String],
+) -> Result<Vec<tar::Item>, String> {
+    let tools = images::tools(plan.mapping.image.as_ref().map_or("", |i| i.0.as_str()));
+    let mut tar = args(&["exec", "--user", user, container, tools.tar]);
+    tar.extend(args(&["-C", work, "--no-recursion", "-cf", "-"]));
+    tar.extend(chain.iter().map(|n| format!("./{n}")));
+    let cap = plan
+        .caps
+        .artifact_bytes
+        .saturating_add(chain.len() as u64 * 1024 + 4096);
+    // tar exits 1 or 2 for a path that is not there; the other entries are still archived.
+    let out = match call(ctx, &tar, CONTROL_LIMIT, cap, true) {
+        Ok(out) if out.code.is_some_and(|c| c <= 2) => out,
+        Ok(out) => return Err(format!("collection failed: {}", describe(&out))),
+        Err(e) => return Err(format!("collection failed: {e}")),
+    };
+    if out.truncated {
+        return Err("artifact bytes cap exceeded".into());
+    }
+    tar::read_entries(&out.stdout[..], plan.caps.artifact_bytes)
+        .map_err(|e| format!("collection failed: {e}"))
+}
+
+/// Collects the named files from the container, each from its own archive, so one oversize or
+/// broken artifact refuses only itself.
+fn collect(
+    plan: &Plan,
+    ctx: &Context,
+    container: &str,
+    user: &str,
+    work: &str,
+) -> (Vec<Artifact>, Vec<Skipped>) {
+    let (mut artifacts, mut refused) = (Vec::new(), Vec::new());
+    let mut total = 0u64;
+    for rel in &plan.artifacts {
+        let mut refuse = |reason: &str| {
+            refused.push(Skipped {
+                rel: rel.clone(),
+                reason: reason.into(),
+            });
+        };
+        if !scratch::clean_rel(rel) || rel.as_os_str().is_empty() {
+            refuse("path leaves the work directory");
+            continue;
+        }
+        let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+        let Some(parts) = parts else {
+            refuse("path is not UTF-8");
+            continue;
+        };
+        let chain: Vec<String> = (1..=parts.len()).map(|n| parts[..n].join("/")).collect();
+        let items = match archive(plan, ctx, container, user, work, &chain) {
+            Ok(items) => items,
+            Err(reason) => {
+                refuse(&reason);
+                continue;
+            }
+        };
+        let (judged, unmatched) = judge(&chain, items);
+        match judged {
+            Judged::Absent => {}
+            Judged::Refused(reason) => refuse(&reason),
+            Judged::File(_) if artifacts.len() as u64 >= plan.caps.artifact_count => {
+                refuse("artifact count cap exceeded");
+            }
+            Judged::File(ref data) if total + data.len() as u64 > plan.caps.artifact_bytes => {
+                refuse("artifact bytes cap exceeded");
+            }
+            Judged::File(bytes) => {
+                total += bytes.len() as u64;
+                artifacts.push(Artifact {
+                    rel: rel.clone(),
+                    bytes,
+                });
+            }
+        }
+        refused.extend(unmatched);
+    }
+    (artifacts, refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::DockerCli;
+    use std::process::Command;
+
+    const CASE: &str = "BH_OCI_CASE";
+
+    /// Runs `name` again in a child test process: the spawn log path is set only there.
+    fn reexec(name: &str, log: &Path, fake: &Path) {
+        let home = tempfile::tempdir().unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture"])
+            .env(CASE, fake)
+            .env("BLINDHUNK_TEST_SPAWN_LOG", log)
+            .env("HOME", home.path())
+            .env("BLINDHUNK_HOME", home.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    fn fake_docker(dir: &Path, body: &str) -> PathBuf {
+        let fake = dir.join("docker");
+        std::fs::write(&fake, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        fake
+    }
+
+    /// Every docker call goes through `docker` and appends one `tool:docker <argv>` line.
+    #[test]
+    fn spawn_log_records_tool_docker_argv() {
+        if let Some(fake) = std::env::var_os(CASE) {
+            let ctx = Context {
+                docker: DockerCli {
+                    program: fake.into(),
+                    env: Vec::new(),
+                },
+                ..Context::default()
+            };
+            let out = docker(&ctx, &["version", "--format", "{{.Server.Version}}"]).unwrap();
+            assert_eq!((out.code, out.stdout), (Some(0), b"29.0.0\n".to_vec()));
+            docker(&ctx, &["ps", "-aq"]).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_docker(dir.path(), "echo 29.0.0\n");
+        let log = dir.path().join("spawn.log");
+        reexec(
+            "oci::tests::spawn_log_records_tool_docker_argv",
+            &log,
+            &fake,
+        );
+        let program = fake.display();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap_or_default(),
+            format!(
+                "tool:docker {program} version --format {{{{.Server.Version}}}}\ntool:docker {program} ps -aq\n"
+            )
+        );
+    }
+
+    /// A call past its limit is killed and reaped, and the control env is exactly the injected one.
+    #[test]
+    fn docker_calls_are_limited_and_run_with_only_the_injected_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_docker(dir.path(), "env\n");
+        let mut ctx = Context {
+            docker: DockerCli {
+                program: fake,
+                env: vec![("DOCKER_CONTEXT".into(), "mine".into())],
+            },
+            ..Context::default()
+        };
+        ctx.parent_env.push(("GITHUB_TOKEN".into(), "t".into()));
+        let out = docker(&ctx, &["x"]).unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("DOCKER_CONTEXT=mine") && !text.contains("GITHUB_TOKEN"),
+            "{text}"
+        );
+        // The call past its limit is an error and its process is killed and reaped.
+        let pid = dir.path().join("pid");
+        let slow = fake_docker(
+            dir.path(),
+            &format!("echo $$ > {}\nexec sleep 30\n", pid.display()),
+        );
+        ctx.docker.program = slow;
+        let err = call(
+            &ctx,
+            &args(&["x"]),
+            Duration::from_millis(300),
+            CONTROL_CAP,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let pid = std::fs::read_to_string(&pid).unwrap();
+        assert!(
+            !Path::new("/proc").join(pid.trim()).exists(),
+            "the timed-out docker call was left running"
+        );
+        let loud = fake_docker(dir.path(), "head -c 100000 /dev/zero\n");
+        ctx.docker.program = loud;
+        let out = call(&ctx, &args(&["x"]), CONTROL_LIMIT, 1000, false).unwrap();
+        assert_eq!((out.stdout.len(), out.truncated), (1000, true));
+    }
+
+    #[test]
+    fn pulls_take_digests_only_and_ids_are_docker_safe() {
+        let unpinned = Image {
+            reference: "docker.io/library/busybox:latest",
+            ..images::BUSYBOX
+        };
+        let err = pull(&Context::default(), &unpinned).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for bad in ["", "-x", "a b", "a/b", "a=b", &"x".repeat(65)] {
+            assert!(!valid_id(bad), "{bad:?}");
+        }
+        assert!(valid_id("run-0123abcd.x_y"));
+    }
+
+    #[test]
+    fn remove_by_label_rejects_unsafe_run_ids_before_any_call() {
+        let ctx = Context {
+            docker: DockerCli {
+                program: "/nonexistent/docker".into(),
+                env: Vec::new(),
+            },
+            ..Context::default()
+        };
+        for bad in ["", "a b", "x,y=z", "-r", "a=b", "run\nx"] {
+            let err = remove_by_label(&ctx, bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    fn sample_plan(deps: bool) -> Plan {
+        use crate::plan::{Caps, ImageRef, RunnerMapping, Tier};
+        Plan {
+            kind: PlanKind::Run,
+            tier: Tier::Isolated,
+            mapping: RunnerMapping {
+                id: "x".into(),
+                program: "/bin/sh".into(),
+                image: Some(ImageRef(images::BUSYBOX.reference.into())),
+                deps: deps.then(|| "/deps".into()),
+                remedy: "r".into(),
+            },
+            argv: vec![Arg::Lit("/bin/sh".into())],
+            cwd: PathBuf::new(),
+            inputs: Vec::new(),
+            env: Vec::new(),
+            caps: Caps::default(),
+            artifacts: Vec::new(),
+            untrusted_candidate: false,
+        }
+    }
+
+    fn good_inspect() -> Value {
+        serde_json::json!({
+            "Config": {"User": NOBODY, "Labels": {"blindhunk.run": "r1"}},
+            "HostConfig": {
+                "Privileged": false, "CapAdd": null, "CapDrop": ["ALL"], "ReadonlyRootfs": true,
+                "NetworkMode": "none", "SecurityOpt": ["no-new-privileges"], "Binds": null,
+                "Devices": null, "PidMode": "", "IpcMode": "private", "UsernsMode": "",
+                "CgroupnsMode": "private", "Tmpfs": {"/scratch": "rw"}
+            },
+            "Mounts": [{"Type": "bind", "Source": "/nonexistent/x", "Destination": "/inputs", "RW": false}]
+        })
+    }
+
+    /// The verified container is exactly the sandbox asked for: one security option, no host
+    /// namespaces of any kind.
+    #[test]
+    fn verify_accepts_the_sandbox_and_refuses_each_weakening() {
+        let plan = sample_plan(false);
+        verify(&plan, &good_inspect(), "r1", NOBODY).unwrap();
+        let weaker = [
+            (
+                "/HostConfig/SecurityOpt",
+                serde_json::json!(["no-new-privileges", "seccomp=unconfined"]),
+            ),
+            (
+                "/HostConfig/SecurityOpt",
+                serde_json::json!(["seccomp=unconfined", "no-new-privileges"]),
+            ),
+            ("/HostConfig/IpcMode", serde_json::json!("host")),
+            ("/HostConfig/IpcMode", serde_json::json!("container:abc")),
+            ("/HostConfig/UsernsMode", serde_json::json!("host")),
+            ("/HostConfig/CgroupnsMode", serde_json::json!("host")),
+            ("/HostConfig/PidMode", serde_json::json!("host")),
+        ];
+        for (pointer, value) in weaker {
+            let mut inspect = good_inspect();
+            *inspect.pointer_mut(pointer).unwrap() = value.clone();
+            assert!(
+                verify(&plan, &inspect, "r1", NOBODY).is_err(),
+                "{pointer} {value}"
+            );
+        }
+    }
+
+    /// An entry the request did not name is a recorded refusal, never dropped: a header the reader
+    /// could not attribute to a path leaves a truncated name behind.
+    #[test]
+    fn unmatched_archive_entries_are_recorded_refusals() {
+        let chain = ["a".to_string(), "a/b".to_string()];
+        let items = vec![
+            tar::Item::Dir { name: "a".into() },
+            tar::Item::File {
+                name: "a/b".into(),
+                data: b"x".to_vec(),
+            },
+            tar::Item::Rejected {
+                name: "a/zz".into(),
+                reason: "unsupported entry type".into(),
+            },
+            tar::Item::File {
+                name: "stray".into(),
+                data: Vec::new(),
+            },
+        ];
+        let (judged, extra) = judge(&chain, items);
+        assert!(matches!(judged, Judged::File(ref d) if d == b"x"));
+        let extra: Vec<(String, String)> = extra
+            .iter()
+            .map(|s| (s.rel.display().to_string(), s.reason.clone()))
+            .collect();
+        assert_eq!(
+            extra,
+            [
+                (
+                    "a/zz".to_string(),
+                    "unexpected archive entry: unsupported entry type".to_string()
+                ),
+                (
+                    "stray".to_string(),
+                    "unexpected archive entry: not requested".to_string()
+                ),
+            ]
+        );
+    }
 }

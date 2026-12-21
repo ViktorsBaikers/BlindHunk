@@ -174,10 +174,10 @@ fn untrusted_candidate_requires_isolated_with_ci_token_diagnostic() {
             assert_eq!(r.code, RefusalCode::IsolationRequired);
             assert_eq!(r.diagnostics, ["ci_token_present"]);
 
-            // The tier check is not what stops an isolated candidate: it reaches the backend stub.
+            // The tier check is not what stops an isolated candidate: it reaches the real capability check, which refuses a missing docker.
             p.tier = Tier::Isolated;
             let result = execute(&p, &ctx(temp.path(), "linux", &[("GITHUB_TOKEN", "x")]));
-            assert_eq!(refusal(&result).code, RefusalCode::UnsupportedPlatform);
+            assert_eq!(refusal(&result).code, RefusalCode::IsolationUnavailable);
             assert_eq!(result.execution.backend, Backend::Docker);
             assert!(result.execution.image.is_some());
 
@@ -224,7 +224,7 @@ fn prepare_plans_run_only_at_isolated() {
 
         p.tier = Tier::Isolated;
         let result = execute(&p, &ctx(temp.path(), "linux", &[]));
-        assert_eq!(refusal(&result).code, RefusalCode::UnsupportedPlatform);
+        assert_eq!(refusal(&result).code, RefusalCode::IsolationUnavailable);
         empty(temp.path());
     });
 }
