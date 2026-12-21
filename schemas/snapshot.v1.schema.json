@@ -1,0 +1,531 @@
+{
+  "$defs": {
+    "Class": {
+      "enum": [
+        "policy",
+        "requirements",
+        "ci",
+        "environment",
+        "test_fixtures",
+        "tests",
+        "docs",
+        "source",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "ClassIdentities": {
+      "additionalProperties": false,
+      "properties": {
+        "ci": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "docs": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "environment": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "policy": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "requirements": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "source": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "test_fixtures": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "tests": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "unknown": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ci",
+        "docs",
+        "environment",
+        "policy",
+        "requirements",
+        "source",
+        "test_fixtures",
+        "tests",
+        "unknown"
+      ],
+      "type": "object"
+    },
+    "Comparison": {
+      "properties": {
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComparisonReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ComparisonStatus"
+        }
+      },
+      "required": [
+        "reason",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ComparisonReason": {
+      "enum": [
+        "not a git repository",
+        "git unavailable"
+      ],
+      "type": "string"
+    },
+    "ComparisonStatus": {
+      "enum": [
+        "available",
+        "unavailable"
+      ],
+      "type": "string"
+    },
+    "Dirty": {
+      "properties": {
+        "staged": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "unstaged": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "untracked": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "staged",
+        "unstaged",
+        "untracked"
+      ],
+      "type": "object"
+    },
+    "Entry": {
+      "properties": {
+        "binary": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "class": {
+          "$ref": "#/$defs/Class"
+        },
+        "generated": {
+          "type": "boolean"
+        },
+        "incomplete": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IncompleteReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "new_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "old_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "old_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "old_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/EntryStatus"
+        }
+      },
+      "required": [
+        "binary",
+        "class",
+        "generated",
+        "incomplete",
+        "new_digest",
+        "new_mode",
+        "old_digest",
+        "old_mode",
+        "old_path",
+        "path",
+        "status"
+      ],
+      "type": "object"
+    },
+    "EntryStatus": {
+      "enum": [
+        "added",
+        "modified",
+        "deleted",
+        "renamed",
+        "copied",
+        "type_changed",
+        "present"
+      ],
+      "type": "string"
+    },
+    "Identities": {
+      "properties": {
+        "base": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClassIdentities"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "head": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClassIdentities"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "staged": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClassIdentities"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unstaged": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClassIdentities"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "base",
+        "head",
+        "staged",
+        "unstaged"
+      ],
+      "type": "object"
+    },
+    "Inclusion": {
+      "properties": {
+        "ignored": {
+          "const": "listed_not_hashed",
+          "type": "string"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "untracked": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ignored",
+        "paths",
+        "untracked"
+      ],
+      "type": "object"
+    },
+    "IncompleteEntry": {
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/IncompleteReason"
+        },
+        "side": {
+          "$ref": "#/$defs/Side"
+        }
+      },
+      "required": [
+        "path",
+        "reason",
+        "side"
+      ],
+      "type": "object"
+    },
+    "IncompleteReason": {
+      "enum": [
+        "lfs_pointer",
+        "submodule",
+        "nested_repository",
+        "unreadable",
+        "too_large",
+        "missing_object",
+        "non_utf8_path",
+        "unmerged"
+      ],
+      "type": "string"
+    },
+    "Mode": {
+      "enum": [
+        "100644",
+        "100755",
+        "120000",
+        "160000"
+      ],
+      "type": "string"
+    },
+    "RevisionRef": {
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "spec": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "spec"
+      ],
+      "type": "object"
+    },
+    "Root": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RootKind"
+        },
+        "root_alias": {
+          "type": "string"
+        },
+        "root_id": {
+          "pattern": "^BH-ROOT-[0-9a-f]{16}$",
+          "type": "string"
+        },
+        "worktree_id": {
+          "pattern": "^BH-WT-[0-9a-f]{16}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "root_alias",
+        "root_id",
+        "worktree_id"
+      ],
+      "type": "object"
+    },
+    "RootKind": {
+      "enum": [
+        "git",
+        "directory"
+      ],
+      "type": "string"
+    },
+    "Selection": {
+      "properties": {
+        "base": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "head": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/SelectionMode"
+        },
+        "task_start_id": {
+          "pattern": "^BH-TASK-[0-9a-f]{16}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "base",
+        "head",
+        "mode",
+        "task_start_id"
+      ],
+      "type": "object"
+    },
+    "SelectionMode": {
+      "enum": [
+        "worktree",
+        "staged",
+        "revisions",
+        "merge_base",
+        "commit",
+        "task_start",
+        "directory"
+      ],
+      "type": "string"
+    },
+    "Side": {
+      "enum": [
+        "base",
+        "head"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "classification_version": {
+      "const": "v1",
+      "type": "string"
+    },
+    "comparison": {
+      "$ref": "#/$defs/Comparison"
+    },
+    "created_at": {
+      "format": "date-time",
+      "type": "string"
+    },
+    "dirty": {
+      "$ref": "#/$defs/Dirty"
+    },
+    "entries": {
+      "items": {
+        "$ref": "#/$defs/Entry"
+      },
+      "type": "array"
+    },
+    "identities": {
+      "$ref": "#/$defs/Identities"
+    },
+    "ignored_paths": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "inclusion": {
+      "$ref": "#/$defs/Inclusion"
+    },
+    "incomplete": {
+      "items": {
+        "$ref": "#/$defs/IncompleteEntry"
+      },
+      "type": "array"
+    },
+    "rename_detection": {
+      "const": "exact_content_v1",
+      "type": "string"
+    },
+    "root": {
+      "$ref": "#/$defs/Root"
+    },
+    "schema_version": {
+      "const": "snapshot.v1",
+      "type": "string"
+    },
+    "selection": {
+      "$ref": "#/$defs/Selection"
+    },
+    "tool_version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "classification_version",
+    "comparison",
+    "created_at",
+    "dirty",
+    "entries",
+    "identities",
+    "ignored_paths",
+    "inclusion",
+    "incomplete",
+    "rename_detection",
+    "root",
+    "schema_version",
+    "selection",
+    "tool_version"
+  ],
+  "title": "SnapshotRecord",
+  "type": "object"
+}
