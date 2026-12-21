@@ -1,0 +1,215 @@
+#![allow(dead_code)]
+//! Shared test helpers: injected contexts, plan and probe builders, a recording observer.
+
+use blindhunk_runner::outcome::{RunObserver, Start};
+use blindhunk_runner::plan::{
+    Arg, Caps, Context, DockerCli, ImageRef, Plan, PlanKind, RunnerMapping, Tier,
+};
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+
+pub const GITHUB_SENTINEL: &str = "ghp_sentinel_9f2c71";
+pub const AWS_SENTINEL: &str = "aws_sentinel_4d7e02";
+pub const SOCK_SENTINEL: &str = "/tmp/ssh-sentinel-agent.sock";
+
+/// A parent environment that holds credential sentinels next to `HOME`.
+pub fn sentinel_env(home: &Path) -> Vec<(String, String)> {
+    [
+        ("HOME", home.to_str().unwrap()),
+        ("GITHUB_TOKEN", GITHUB_SENTINEL),
+        ("AWS_SECRET_ACCESS_KEY", AWS_SENTINEL),
+        ("SSH_AUTH_SOCK", SOCK_SENTINEL),
+    ]
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .to_vec()
+}
+
+/// Every field injected; nothing is read from the test process.
+pub fn context(temp_root: &Path, parent_env: Vec<(String, String)>) -> Context {
+    Context {
+        parent_env,
+        temp_root: temp_root.to_path_buf(),
+        os: std::env::consts::OS.into(),
+        docker: DockerCli {
+            program: "/nonexistent/docker".into(),
+            env: Vec::new(),
+        },
+        cgroup_root: "/nonexistent/cgroup".into(),
+        proc_root: "/proc".into(),
+        cancel: Arc::new(|| false),
+        observer: None,
+        run_id: "run-test".into(),
+    }
+}
+
+pub fn path_env() -> Vec<(String, String)> {
+    [("PATH", "/usr/bin:/bin"), ("LANG", "C")]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec()
+}
+
+/// A trusted-local plan for the absolute `program`.
+pub fn plan(program: &str, args: &[&str]) -> Plan {
+    let mut argv = vec![Arg::Lit(program.into())];
+    argv.extend(args.iter().map(|a| Arg::Lit((*a).into())));
+    Plan {
+        kind: PlanKind::Run,
+        tier: Tier::TrustedLocal,
+        mapping: RunnerMapping {
+            id: "probe".into(),
+            program: program.into(),
+            image: Some(ImageRef("docker.io/library/busybox:1.37@sha256:00".into())),
+            deps: None,
+            remedy: "none".into(),
+        },
+        argv,
+        cwd: Default::default(),
+        inputs: Vec::new(),
+        env: path_env(),
+        caps: Caps::default(),
+        artifacts: Vec::new(),
+        untrusted_candidate: false,
+    }
+}
+
+/// The probe builder: `/bin/sh -c <script>` with the allowlist `PATH` and `LANG`.
+pub fn sh(script: &str) -> Plan {
+    plan("/bin/sh", &["-c", script])
+}
+
+type Hook = Box<dyn Fn() + Send + Sync>;
+type PollHook = Box<dyn Fn(u64) + Send + Sync>;
+
+/// Records every observer call in order and runs optional hooks.
+#[derive(Default)]
+pub struct Recorder {
+    pub events: Mutex<Vec<String>>,
+    pub starts: Mutex<Vec<Start>>,
+    pub roots: Mutex<Vec<(u32, u64, u32)>>,
+    pub procs: Mutex<Vec<(u32, u64, u32)>>,
+    pub on_root: Option<Hook>,
+    pub on_poll: Option<PollHook>,
+    /// Make `on_start` or `on_root` fail, as a journal that cannot be written would.
+    pub fail_start: bool,
+    pub fail_root: bool,
+}
+
+impl Recorder {
+    pub fn event_names(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+
+    /// Every identity the run reported: the root, then each descendant.
+    pub fn identities(&self) -> Vec<(u32, u64, u32)> {
+        let mut all = self.roots.lock().unwrap().clone();
+        all.extend(self.procs.lock().unwrap().iter().copied());
+        all
+    }
+}
+
+impl RunObserver for Recorder {
+    fn on_start(&self, start: &Start) -> io::Result<()> {
+        self.events.lock().unwrap().push("start".into());
+        self.starts.lock().unwrap().push(start.clone());
+        if self.fail_start {
+            return Err(io::Error::other("journal unwritable"));
+        }
+        Ok(())
+    }
+    fn on_root(&self, pid: u32, starttime: u64, pgid: u32) -> io::Result<()> {
+        self.events.lock().unwrap().push("root".into());
+        self.roots.lock().unwrap().push((pid, starttime, pgid));
+        if let Some(hook) = &self.on_root {
+            hook();
+        }
+        if self.fail_root {
+            return Err(io::Error::other("journal unwritable"));
+        }
+        Ok(())
+    }
+    fn on_proc(&self, pid: u32, starttime: u64, pgid: u32) {
+        self.procs.lock().unwrap().push((pid, starttime, pgid));
+    }
+    fn on_poll(&self, tick: u64) {
+        self.events.lock().unwrap().push("poll".into());
+        if let Some(hook) = &self.on_poll {
+            hook(tick);
+        }
+    }
+    fn on_end(&self) {
+        self.events.lock().unwrap().push("end".into());
+    }
+}
+
+/// True when the identity (pid and start time) is still a live, non-zombie process.
+#[cfg(target_os = "linux")]
+pub fn alive(&(pid, starttime, _): &(u32, u64, u32)) -> bool {
+    use blindhunk_runner::local::procfs::read_stat;
+    read_stat(Path::new("/proc"), pid).is_some_and(|s| s.starttime == starttime && s.state != 'Z')
+}
+
+/// The docker gate (DEC-014): false only when docker is absent and `BLINDHUNK_REQUIRE_DOCKER` is
+/// unset; with it set, absence fails the test.
+pub fn docker_gate() -> bool {
+    let up = std::process::Command::new("docker")
+        .args(["version", "--format", "{{.Server.Version}}"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !up {
+        assert!(
+            std::env::var_os("BLINDHUNK_REQUIRE_DOCKER").is_none(),
+            "docker is required but unavailable"
+        );
+        println!("NOT-RUN: docker unavailable: `docker version` failed");
+    }
+    up
+}
+
+pub fn flag() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+/// Aborts the whole test process when dropped late: a hang then fails the run instead of
+/// stalling it. The limit is far above any honest test, so it never races a slow machine.
+pub struct Watchdog(std::sync::mpsc::Sender<()>);
+
+pub fn watchdog() -> Watchdog {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(std::time::Duration::from_secs(90))
+        {
+            eprintln!("watchdog: a test ran past 90 s; aborting the test process");
+            std::process::abort();
+        }
+    });
+    Watchdog(tx)
+}
+
+/// Pids of live, non-zombie processes whose command line contains `needle`.
+#[cfg(target_os = "linux")]
+pub fn survivors(needle: &str) -> Vec<u32> {
+    use blindhunk_runner::local::procfs::read_stat;
+    let proc = Path::new("/proc");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(proc).unwrap().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let line = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if line.contains(needle) && read_stat(proc, pid).is_some_and(|s| s.state != 'Z') {
+            found.push(pid);
+        }
+    }
+    found
+}

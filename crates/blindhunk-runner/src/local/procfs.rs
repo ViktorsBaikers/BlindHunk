@@ -1,0 +1,246 @@
+//! `/proc` process identities. On a host without `/proc` every read fails, so the callers that
+//! need it are gated on Linux.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::Path;
+
+/// A process is told apart from a later reuse of its pid by its start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Identity {
+    pub pid: u32,
+    pub starttime: u64,
+    pub pgid: u32,
+    pub session: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stat {
+    pub state: char,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub session: u32,
+    /// `utime` plus `stime`, in clock ticks.
+    pub cpu_ticks: u64,
+    pub starttime: u64,
+}
+
+/// Which orphans a scan may take: those reparented to `me` that sit in a session of a tracked
+/// process and not in `my_session`. A child of this process that no run started never matches.
+#[derive(Clone, Copy, Debug)]
+pub struct Adopt {
+    pub me: u32,
+    pub my_session: u32,
+}
+
+impl Stat {
+    pub fn identity(&self, pid: u32) -> Identity {
+        Identity {
+            pid,
+            starttime: self.starttime,
+            pgid: self.pgid,
+            session: self.session,
+        }
+    }
+}
+
+/// Parses `/proc/<pid>/stat`. `comm` can hold spaces and `)`, so fields are read after the last `)`.
+pub fn parse_stat(text: &str) -> Option<Stat> {
+    let mut fields = text[text.rfind(')')? + 1..].split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    let pgid = fields.next()?.parse().ok()?;
+    let session = fields.next()?.parse().ok()?;
+    // Skip tty_nr .. cmajflt (fields 7..=13); utime and stime are fields 14 and 15.
+    let utime: u64 = fields.nth(7)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    // Skip cutime .. itrealvalue (fields 16..=21); the next is starttime (field 22).
+    let starttime = fields.nth(6)?.parse().ok()?;
+    Some(Stat {
+        state,
+        ppid,
+        pgid,
+        session,
+        cpu_ticks: utime.saturating_add(stime),
+        starttime,
+    })
+}
+
+pub fn read_stat(proc_root: &Path, pid: u32) -> Option<Stat> {
+    let text = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    parse_stat(&text)
+}
+
+/// Every process under `proc_root`; fails when the directory cannot be read.
+pub fn list(proc_root: &Path) -> io::Result<Vec<(u32, Stat)>> {
+    let mut table = Vec::new();
+    for entry in std::fs::read_dir(proc_root)? {
+        let name = entry?.file_name();
+        if let Some(pid) = name.to_str().and_then(|n| n.parse().ok())
+            && let Some(stat) = read_stat(proc_root, pid)
+        {
+            table.push((pid, stat));
+        }
+    }
+    Ok(table)
+}
+
+/// Processes in `table` outside `tracked` whose parent chain reaches a tracked process. With
+/// `adopt`, a process reparented to this one also counts when it is an orphan of a tracked tree
+/// (see [`Adopt`]); its own descendants follow.
+pub fn descendants(
+    table: &[(u32, Stat)],
+    tracked: &[Identity],
+    adopt: Option<Adopt>,
+) -> Vec<Identity> {
+    let known: HashSet<(u32, u64)> = tracked.iter().map(|t| (t.pid, t.starttime)).collect();
+    let sessions: HashSet<u32> = tracked.iter().map(|t| t.session).collect();
+    let is_known = |pid: u32, stat: &Stat| known.contains(&(pid, stat.starttime));
+    let mut parents: HashSet<u32> = table
+        .iter()
+        .filter(|(pid, stat)| is_known(*pid, stat))
+        .map(|(pid, _)| *pid)
+        .collect();
+    let reaches = |parents: &HashSet<u32>, stat: &Stat| match adopt {
+        Some(a) if stat.ppid == a.me => {
+            stat.session != a.my_session && sessions.contains(&stat.session)
+        }
+        _ => parents.contains(&stat.ppid),
+    };
+    let mut found = Vec::new();
+    loop {
+        let before = found.len();
+        for (pid, stat) in table {
+            if !is_known(*pid, stat) && !parents.contains(pid) && reaches(&parents, stat) {
+                parents.insert(*pid);
+                found.push(stat.identity(*pid));
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+/// Children of `me` outside `my_session` that started at or after `since`: the processes of a
+/// finished batch of runs that escaped every session the runs tracked.
+pub fn strays(table: &[(u32, Stat)], me: u32, my_session: u32, since: u64) -> Vec<Identity> {
+    table
+        .iter()
+        .filter(|(_, s)| s.ppid == me && s.session != my_session && s.starttime >= since)
+        .map(|(pid, s)| s.identity(*pid))
+        .collect()
+}
+
+/// Resident set size in bytes from `statm`.
+pub fn rss_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(proc_root.join(pid.to_string()).join("statm")).ok()?;
+    let pages: u64 = text.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: `sysconf` reads a constant.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    Some(pages * page)
+}
+
+/// True while the identity is a live (not zombie) process with the same start time.
+pub fn is_alive(proc_root: &Path, id: &Identity) -> bool {
+    read_stat(proc_root, id.pid).is_some_and(|s| s.starttime == id.starttime && s.state != 'Z')
+}
+
+/// Signals the process only when its start time still matches; true when a signal was sent.
+pub fn kill_identity(proc_root: &Path, id: &Identity, signal: i32) -> bool {
+    // SAFETY: plain `kill` on a pid whose identity was just re-checked.
+    is_alive(proc_root, id) && unsafe { libc::kill(id.pid as libc::pid_t, signal) } == 0
+}
+
+/// Clock ticks per second, the unit of the `/proc` CPU times.
+pub fn clock_ticks_per_second() -> u64 {
+    // SAFETY: `sysconf` reads a constant.
+    u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).map_or(100, |t| t.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_parses_comm_with_parens() {
+        let line = "4242 (we ) (ird) S 7 99 98 0 -1 0 0 0 0 0 30 12 0 0 20 0 1 0 123456 4096 100 18446744073709551615\n";
+        let want = Stat {
+            state: 'S',
+            ppid: 7,
+            pgid: 99,
+            session: 98,
+            cpu_ticks: 42,
+            starttime: 123_456,
+        };
+        assert_eq!(parse_stat(line), Some(want));
+        assert_eq!(parse_stat("4242 (x"), None);
+        assert_eq!(parse_stat("4242 (x) S 7"), None);
+    }
+
+    #[test]
+    fn descendants_follow_parents_and_adopt_only_orphans_of_tracked_sessions() {
+        let stat = |ppid, session, starttime| Stat {
+            state: 'S',
+            ppid,
+            pgid: session,
+            session,
+            cpu_ticks: 0,
+            starttime,
+        };
+        let root = Identity {
+            pid: 10,
+            starttime: 5,
+            pgid: 10,
+            session: 10,
+        };
+        // 11 child of root, 12 grandchild, 13 a stranger's child, 14 an orphan in the root's
+        // session, 15 a child of pid 1 (this process) in a session no run tracks, 16 a child of
+        // pid 1 in this process's own session, 17 a setsid grandchild's orphan (session 12).
+        let table = [
+            (10, stat(1, 10, 5)),
+            (11, stat(10, 10, 6)),
+            (12, stat(11, 12, 7)),
+            (13, stat(99, 13, 8)),
+            (14, stat(1, 10, 9)),
+            (15, stat(1, 15, 10)),
+            (16, stat(1, 1, 11)),
+            (17, stat(1, 12, 12)),
+        ];
+        let pids = |found: Vec<Identity>| found.iter().map(|i| i.pid).collect::<Vec<_>>();
+        assert_eq!(pids(descendants(&table, &[root], None)), [11, 12]);
+        let adopt = Some(Adopt {
+            me: 1,
+            my_session: 1,
+        });
+        let tracked = [root, table[2].1.identity(12)];
+        assert_eq!(pids(descendants(&table, &tracked, adopt)), [11, 14, 17]);
+        let stale = Identity {
+            starttime: 4,
+            ..root
+        };
+        assert!(descendants(&table, &[stale], None).is_empty());
+        assert_eq!(pids(strays(&table, 1, 1, 10)), [15, 17]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_live_process_state() {
+        let proc_root = Path::new("/proc");
+        let me = std::process::id();
+        let stat = read_stat(proc_root, me).unwrap();
+        // SAFETY: `getppid` has no preconditions.
+        assert_eq!(stat.ppid, unsafe { libc::getppid() } as u32);
+        let id = stat.identity(me);
+        assert!(is_alive(proc_root, &id));
+        assert!(!kill_identity(
+            proc_root,
+            &Identity { starttime: 1, ..id },
+            0
+        ));
+        assert!(kill_identity(proc_root, &id, 0));
+        assert!(rss_bytes(proc_root, me).unwrap() > 0);
+        assert!(list(proc_root).unwrap().iter().any(|(pid, _)| *pid == me));
+        assert!(list(Path::new("/nonexistent/proc")).is_err());
+    }
+}
