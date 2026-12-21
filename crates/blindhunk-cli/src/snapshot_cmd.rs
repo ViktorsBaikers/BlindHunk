@@ -5,18 +5,63 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use blindhunk_repo::classify::Class;
+use blindhunk_repo::git::Git;
 use blindhunk_repo::record::{ComparisonReason, SelectionMode, SnapshotRecord};
-use blindhunk_repo::snapshot::{self, Selection, SnapshotError};
+use blindhunk_repo::snapshot::{self, Query, Refusal, Selection, SnapshotError};
+use blindhunk_repo::store::{Location, Store, StoreError};
 use serde::Serialize;
+use serde_json::json;
 
 use crate::cli::{CliError, ErrorCode, Format, SnapshotArgs};
 use crate::render::escape;
+
+impl From<Refusal> for CliError {
+    fn from(r: Refusal) -> Self {
+        let (code, details) = match &r {
+            Refusal::Conflicting(a, b) => (
+                ErrorCode::ConflictingArguments,
+                Some(json!({"arguments": [a, b]})),
+            ),
+            Refusal::InvalidArgument(_) => (ErrorCode::InvalidArgument, None),
+            Refusal::InvalidRevision(rev) => {
+                (ErrorCode::InvalidRevision, Some(json!({"revision": rev})))
+            }
+            Refusal::MissingMergeBase { base, head } => (
+                ErrorCode::MissingMergeBase,
+                Some(json!({"base": base, "head": head})),
+            ),
+            Refusal::ShallowHistory(rev) => {
+                (ErrorCode::ShallowHistory, Some(json!({"revision": rev})))
+            }
+            Refusal::UnknownTaskStart { id, known } => (
+                ErrorCode::UnknownTaskStart,
+                Some(json!({"task_start_id": id, "task_start_ids": known})),
+            ),
+        };
+        Self {
+            details,
+            ..Self::new(code, r.to_string())
+        }
+    }
+}
+
+impl From<StoreError> for CliError {
+    fn from(e: StoreError) -> Self {
+        let code = match e {
+            StoreError::Busy(_) => ErrorCode::StoreBusy,
+            StoreError::Store(_) => ErrorCode::StoreError,
+        };
+        Self::new(code, e.to_string())
+    }
+}
 
 impl From<SnapshotError> for CliError {
     fn from(e: SnapshotError) -> Self {
         match e {
             SnapshotError::Io { .. } => Self::new(ErrorCode::IoError, e.to_string()),
             SnapshotError::Git(_) => Self::new(ErrorCode::GitFailed, e.to_string()),
+            SnapshotError::Refused(r) => r.into(),
+            SnapshotError::Store(e) => e.into(),
         }
     }
 }
@@ -48,10 +93,14 @@ fn revisions(record: &SnapshotRecord) -> String {
         }
         .into()
     });
-    format!(
+    let mut out = format!(
         "base {}\nhead {head}",
         side(&selection.base).unwrap_or_else(|| "-".into())
-    )
+    );
+    if let Some(id) = &selection.task_start_id {
+        let _ = write!(out, "\ntask-start {id}");
+    }
+    out
 }
 
 pub fn text(record: &SnapshotRecord) -> String {
@@ -97,6 +146,12 @@ pub fn text(record: &SnapshotRecord) -> String {
     out
 }
 
+fn in_work_tree(dir: &Path) -> bool {
+    Git::new(dir)
+        .and_then(|git| git.toplevel())
+        .is_ok_and(|top| top.is_some())
+}
+
 pub fn execute(args: &SnapshotArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     let cwd;
     let dir = match &args.path {
@@ -111,12 +166,28 @@ pub fn execute(args: &SnapshotArgs, out: &mut dyn Write) -> Result<u8, CliError>
             Path::new(&cwd)
         }
     };
-    let selection = if args.staged {
-        Selection::Staged
-    } else {
-        Selection::Worktree
-    };
-    let snapshot = snapshot::resolve(dir, &selection, None)?;
+    let query = Query {
+        staged: args.staged,
+        base: args.base.clone(),
+        head: args.head.clone(),
+        merge_base: args.merge_base,
+        commit: args.commit.clone(),
+        task_start: args.task_start.clone(),
+        capture_task_start: args.capture_task_start,
+        include_untracked: args.include_untracked,
+        paths: args.paths.clone(),
+    }
+    // Refuse before anything touches the store.
+    .validate()
+    .map_err(CliError::from)?;
+    // Only the task-start modes read or write the store, and only inside a Git work tree: a
+    // refusal for anything else creates nothing.
+    let store = (query.capture_task_start || query.task_start.is_some())
+        .then(|| in_work_tree(dir))
+        .filter(|inside| *inside)
+        .map(|_| Store::open(&Location::from_env()?))
+        .transpose()?;
+    let snapshot = snapshot::resolve(dir, &Selection::Query(query), store.as_ref())?;
     let body = match args.format() {
         Format::Json => {
             let mut json =

@@ -5,14 +5,15 @@ use crate::git::{Git, GitError};
 use crate::identity::{self, Content, FileEntry, root_id, worktree_id};
 use crate::record::{
     CLASSIFICATION_VERSION, Comparison, ComparisonReason, ComparisonStatus, Dirty, Entry,
-    EntryStatus, IGNORED_LISTED_NOT_HASHED, Identities, Inclusion, IncompleteEntry, Mode,
-    RENAME_DETECTION, RevisionRef, Root, RootKind, SCHEMA_VERSION, Selection as RecordSelection,
-    SelectionMode, Side, SnapshotRecord,
+    EntryStatus, IGNORED_LISTED_NOT_HASHED, Identities, Inclusion, IncompleteEntry,
+    IncompleteReason, Mode, RENAME_DETECTION, RevisionRef, Root, RootKind, SCHEMA_VERSION,
+    Selection as RecordSelection, SelectionMode, Side, SnapshotRecord,
 };
-use crate::store::Store;
-use crate::walk::{self, ReadOutcome};
+use crate::store::{History, Store, StoreError, TaskEntry, TaskStart};
+use crate::walk::{self, Digested, ReadOutcome};
 use changes::ChangeSet;
-use std::collections::BTreeMap;
+use side::Side as Files;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,12 +23,18 @@ pub mod changes;
 pub mod select;
 pub mod side;
 
-pub use select::Selection;
+pub use select::{Query, Refusal, Selection};
 
 #[derive(Debug)]
 pub enum SnapshotError {
-    Io { path: PathBuf, source: io::Error },
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
     Git(GitError),
+    /// The selection rules refuse the request; nothing was snapshotted.
+    Refused(Refusal),
+    Store(StoreError),
 }
 
 impl From<GitError> for SnapshotError {
@@ -36,11 +43,25 @@ impl From<GitError> for SnapshotError {
     }
 }
 
+impl From<Refusal> for SnapshotError {
+    fn from(r: Refusal) -> Self {
+        Self::Refused(r)
+    }
+}
+
+impl From<StoreError> for SnapshotError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
 impl fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(f, "cannot read `{}`: {source}", path.display()),
             Self::Git(e) => e.fmt(f),
+            Self::Refused(r) => r.fmt(f),
+            Self::Store(e) => e.fmt(f),
         }
     }
 }
@@ -135,11 +156,16 @@ fn alias(root: &Path) -> String {
 }
 
 /// Hashes the tree at the canonical `root` in place; `reason` says why no comparison exists.
-fn directory(root: PathBuf, reason: ComparisonReason) -> Result<Snapshot, SnapshotError> {
-    let observed = walk::read_tree(&root).map_err(|source| SnapshotError::Io {
+fn directory(
+    root: PathBuf,
+    reason: ComparisonReason,
+    query: &Query,
+) -> Result<Snapshot, SnapshotError> {
+    let mut observed = walk::read_tree(&root).map_err(|source| SnapshotError::Io {
         path: root.clone(),
         source,
     })?;
+    observed.retain(|path, _| select::in_scope(&query.paths, path));
     let files: Vec<FileEntry<'_>> = observed
         .iter()
         .map(|(path, o)| FileEntry {
@@ -169,6 +195,8 @@ fn directory(root: PathBuf, reason: ComparisonReason) -> Result<Snapshot, Snapsh
             task_start_id: None,
         },
     );
+    record.inclusion.paths = query.paths.clone();
+    record.inclusion.untracked = query.include_untracked;
     record.identities.head = Some(identity::class_identities(&files));
     record.entries = observed.iter().map(|(p, o)| entry(p, o)).collect();
     record.incomplete = record
@@ -196,11 +224,234 @@ fn canonical(path: &Path) -> Result<PathBuf, SnapshotError> {
     })
 }
 
-/// HEAD against the worktree or the index. `Ok(Err(reason))` means there is nothing to compare
+/// The commit `spec` names, or the refusal that says why it does not: a shallow clone may simply
+/// lack it.
+fn commit_of(git: &Git, spec: &str) -> Result<String, SnapshotError> {
+    match git.rev_parse_commit(spec)? {
+        Some(commit) => Ok(commit),
+        None if git.is_shallow()? => Err(Refusal::ShallowHistory(spec.to_owned()).into()),
+        None => Err(Refusal::InvalidRevision(spec.to_owned()).into()),
+    }
+}
+
+fn rev_ref(git: &Git, spec: &str) -> Result<RevisionRef, SnapshotError> {
+    Ok(RevisionRef {
+        spec: spec.to_owned(),
+        commit: commit_of(git, spec)?,
+    })
+}
+
+/// A shallow clone's tip lists its cut-off commits in `<common>/shallow`; such a commit has
+/// parents that are missing, not none. An unreadable file counts as a boundary: refuse, never
+/// pretend a root.
+fn is_shallow_boundary(git: &Git, common: &Path, commit: &str) -> Result<bool, SnapshotError> {
+    if !git.is_shallow()? {
+        return Ok(false);
+    }
+    Ok(std::fs::read(common.join("shallow")).map_or(true, |list| {
+        list.split(|b| *b == b'\n').any(|l| l == commit.as_bytes())
+    }))
+}
+
+/// The two sides to compare and how the record names them.
+struct Plan {
+    mode: SelectionMode,
+    base: Files,
+    base_ref: Option<RevisionRef>,
+    head_ref: Option<RevisionRef>,
+    /// The head side when it is a tree; `None` for the index or the worktree.
+    head_tree: Option<Files>,
+}
+
+fn corrupt(id: &str, why: &str) -> SnapshotError {
+    StoreError::Store(format!("corrupt task-start record {id}: {why}")).into()
+}
+
+/// The captured worktree as a side. Anything whose bytes were not captured compares as modified:
+/// there is no object id to vouch for it.
+fn recorded_side(id: &str, ts: &TaskStart) -> Result<Files, SnapshotError> {
+    let mut seen = HashSet::new();
+    if let Some(dup) = ts.entries.iter().find(|e| !seen.insert(e.path.as_str())) {
+        return Err(corrupt(id, &format!("duplicate path {}", dup.path)));
+    }
+    if ts.classification_version != CLASSIFICATION_VERSION {
+        return Err(corrupt(
+            id,
+            &format!("classification {}", ts.classification_version),
+        ));
+    }
+    let mut entries = Vec::with_capacity(ts.entries.len());
+    for e in &ts.entries {
+        let mode = Mode::ALL
+            .into_iter()
+            .find(|m| m.as_str() == e.mode)
+            .ok_or_else(|| corrupt(id, &format!("mode {}", e.mode)))?;
+        let content = match (&e.digest, &e.incomplete) {
+            (Some(digest), None) => Ok(Digested {
+                digest: digest.clone(),
+                binary: false,
+            }),
+            (None, Some(reason)) => Err(IncompleteReason::ALL
+                .into_iter()
+                .find(|r| r.as_str() == reason)
+                .ok_or_else(|| corrupt(id, &format!("reason {reason}")))?),
+            _ => Err(IncompleteReason::Unreadable),
+        };
+        entries.push(side::SideEntry {
+            path: e.path.clone(),
+            mode,
+            non_utf8: content == Err(IncompleteReason::NonUtf8Path),
+            content,
+            oid: None,
+        });
+    }
+    Ok(Files::from_entries(entries))
+}
+
+/// Digests, modes and reasons only (INV-006): never file bytes.
+fn task_entries(worktree: &Files) -> Vec<TaskEntry> {
+    worktree
+        .iter()
+        .map(|e| TaskEntry {
+            path: e.path.clone(),
+            mode: e.mode.as_str().into(),
+            digest: e.content.as_ref().ok().map(|d| d.digest.clone()),
+            incomplete: e.content.as_ref().err().map(|r| r.as_str().into()),
+            class: classify(&e.path),
+        })
+        .collect()
+}
+
+fn plan(
+    git: &Git,
+    common: &Path,
+    q: &Query,
+    head_commit: Option<&str>,
+    head_tree: &Files,
+    history: Option<&History>,
+    worktree_id: &str,
+) -> Result<Plan, SnapshotError> {
+    let tree = |commit: &str| side::read_tree(git, commit);
+    if let Some(spec) = &q.commit {
+        let head = rev_ref(git, spec)?;
+        let parent = git.first_parent(&head.commit)?;
+        if parent.is_none() && is_shallow_boundary(git, common, &head.commit)? {
+            return Err(Refusal::ShallowHistory(spec.clone()).into());
+        }
+        return Ok(Plan {
+            mode: SelectionMode::Commit,
+            base: parent
+                .as_deref()
+                .map_or_else(|| Ok(Files::default()), tree)?,
+            base_ref: parent.map(|commit| RevisionRef {
+                spec: format!("{spec}^"),
+                commit,
+            }),
+            head_tree: Some(tree(&head.commit)?),
+            head_ref: Some(head),
+        });
+    }
+    if let (Some(id), Some(history)) = (&q.task_start, history) {
+        let known = history
+            .load_task_start(id)?
+            .filter(|ts| ts.worktree_id == worktree_id);
+        let Some(ts) = known else {
+            return Err(Refusal::UnknownTaskStart {
+                id: id.clone(),
+                known: history.recent_task_start_ids(worktree_id, 10)?,
+            }
+            .into());
+        };
+        return Ok(Plan {
+            mode: SelectionMode::TaskStart,
+            base: recorded_side(id, &ts)?,
+            base_ref: None,
+            head_ref: None,
+            head_tree: None,
+        });
+    }
+    let Some(spec) = &q.base else {
+        return Ok(Plan {
+            mode: if q.staged {
+                SelectionMode::Staged
+            } else {
+                SelectionMode::Worktree
+            },
+            base: head_tree.clone(),
+            base_ref: head_commit.map(|commit| RevisionRef {
+                spec: "HEAD".into(),
+                commit: commit.to_owned(),
+            }),
+            head_ref: None,
+            head_tree: None,
+        });
+    };
+    let mut base_ref = rev_ref(git, spec)?;
+    let head_ref = q.head.as_deref().map(|h| rev_ref(git, h)).transpose()?;
+    let mut mode = if head_ref.is_some() {
+        SelectionMode::Revisions
+    } else {
+        SelectionMode::Worktree
+    };
+    if q.merge_base {
+        let other = match (&head_ref, head_commit) {
+            (Some(h), _) => h.commit.clone(),
+            (None, Some(commit)) => commit.to_owned(),
+            (None, None) => {
+                return Err(
+                    Refusal::InvalidArgument("HEAD has no commit yet; pass --head".into()).into(),
+                );
+            }
+        };
+        let other_spec = q.head.as_deref().unwrap_or("HEAD");
+        let Some(commit) = git.merge_base(&base_ref.commit, &other)? else {
+            return Err(if git.is_shallow()? {
+                Refusal::ShallowHistory(spec.clone())
+            } else {
+                Refusal::MissingMergeBase {
+                    base: spec.clone(),
+                    head: other_spec.to_owned(),
+                }
+            }
+            .into());
+        };
+        base_ref = RevisionRef {
+            spec: format!("merge-base({spec},{other_spec})"),
+            commit,
+        };
+        mode = SelectionMode::MergeBase;
+    }
+    if q.staged {
+        mode = SelectionMode::Staged;
+    }
+    Ok(Plan {
+        mode,
+        base: tree(&base_ref.commit)?,
+        head_tree: head_ref.as_ref().map(|h| tree(&h.commit)).transpose()?,
+        base_ref: Some(base_ref),
+        head_ref,
+    })
+}
+
+/// `side` limited to the `--paths` prefixes (all of it when there are none).
+fn restrict(side: &Files, paths: &[String]) -> Files {
+    if paths.is_empty() {
+        return side.clone();
+    }
+    Files::from_entries(
+        side.iter()
+            .filter(|e| select::in_scope(paths, &e.path))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// The query's sides inside a Git work tree. `Ok(Err(reason))` means there is nothing to compare
 /// (not a repository, no usable `git`) and the caller falls back to a directory snapshot.
 fn git_snapshot(
     dir: &Path,
-    selection: Selection,
+    q: &Query,
+    store: Option<&Store>,
 ) -> Result<Result<Snapshot, ComparisonReason>, SnapshotError> {
     let git = Git::new(dir)?;
     let top = match git.toplevel() {
@@ -211,47 +462,76 @@ fn git_snapshot(
     };
     let git = git.with_dir(top.clone());
     let common = canonical(&git.common_dir()?)?;
-    let head = git.rev_parse_commit("HEAD")?;
-    let base = match &head {
-        Some(commit) => side::read_tree(&git, commit)?,
-        None => side::Side::default(),
+    let root = Root {
+        root_id: root_id(&common),
+        root_alias: alias(&top),
+        worktree_id: worktree_id(&top),
+        kind: RootKind::Git,
     };
+    let history = if q.capture_task_start || q.task_start.is_some() {
+        let store = store.ok_or_else(|| {
+            Refusal::InvalidArgument(
+                "task starts need the blindhunk store, which is not open".into(),
+            )
+        })?;
+        Some(store.history(&root.root_id, &root.root_alias, &common)?)
+    } else {
+        None
+    };
+    let head_commit = git.rev_parse_commit("HEAD")?;
+    let head_tree = match &head_commit {
+        Some(commit) => side::read_tree(&git, commit)?,
+        None => Files::default(),
+    };
+    let plan = plan(
+        &git,
+        &common,
+        q,
+        head_commit.as_deref(),
+        &head_tree,
+        history.as_ref(),
+        &root.worktree_id,
+    )?;
     // One index listing feeds both sides, so they cannot disagree about which paths are tracked.
     let stages = git.ls_files_stage()?;
     let index = side::read_index_from(&git, stages.clone())?;
-    let worktree = side::read_worktree_from(&git, stages, false)?;
-    let staged = selection == Selection::Staged;
-    let compared = if staged { &index } else { &worktree };
+    let untracked = q.include_untracked || q.capture_task_start || q.task_start.is_some();
+    let worktree = side::read_worktree_from(&git, stages, untracked)?;
+    let compared = match plan.head_tree {
+        Some(tree) => tree,
+        None if q.staged => index.clone(),
+        None => worktree.clone(),
+    };
+    let head_relative = q.base.is_none() && q.commit.is_none() && q.task_start.is_none();
+    let scoped = |side: &Files| restrict(side, &q.paths);
 
     let mut record = skeleton(
-        Root {
-            root_id: root_id(&common),
-            root_alias: alias(&top),
-            worktree_id: worktree_id(&top),
-            kind: RootKind::Git,
-        },
+        root,
         Comparison {
             status: ComparisonStatus::Available,
             reason: None,
         },
         RecordSelection {
-            mode: if staged {
-                SelectionMode::Staged
-            } else {
-                SelectionMode::Worktree
-            },
-            base: head.map(|commit| RevisionRef {
-                spec: "HEAD".into(),
-                commit,
-            }),
-            head: None,
+            mode: plan.mode,
+            base: plan.base_ref,
+            head: plan.head_ref,
             task_start_id: None,
         },
     );
-    let changes = changes::detect(&base, compared);
+    record.inclusion.untracked = untracked;
+    record.inclusion.paths = q.paths.clone();
+    let mut changes = changes::detect(&scoped(&plan.base), &scoped(&compared));
+    if plan.mode == SelectionMode::TaskStart {
+        // The capture keeps no binary flag: a path gone since then is not claimed to be text.
+        for e in &mut changes.entries {
+            if e.status == EntryStatus::Deleted {
+                e.binary = None;
+            }
+        }
+    }
     let paths = |set: ChangeSet| set.entries.into_iter().map(|e| e.path).collect();
     record.dirty = Dirty {
-        staged: paths(changes::detect(&base, &index)),
+        staged: paths(changes::detect(&head_tree, &index)),
         unstaged: paths(changes::detect(&index, &worktree)),
         untracked: git
             .ls_files_untracked()?
@@ -260,10 +540,10 @@ fn git_snapshot(
             .collect(),
     };
     record.identities = Identities {
-        base: Some(base.identities()),
-        head: Some(compared.identities()),
-        staged: Some(index.identities()),
-        unstaged: Some(worktree.identities()),
+        base: Some(scoped(&plan.base).identities()),
+        head: Some(scoped(&compared).identities()),
+        staged: head_relative.then(|| scoped(&index).identities()),
+        unstaged: head_relative.then(|| scoped(&worktree).identities()),
     };
     record.entries = changes.entries;
     record.incomplete = changes.incomplete;
@@ -272,6 +552,23 @@ fn git_snapshot(
         .iter()
         .map(|p| side::display_path(p))
         .collect();
+    if let (true, Some(history)) = (q.capture_task_start, &history) {
+        // Last, so a failed read never leaves a record behind.
+        let id = history.record_task_start(TaskStart {
+            worktree_id: record.root.worktree_id.clone(),
+            captured_at: rfc3339(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            ),
+            classification_version: CLASSIFICATION_VERSION.into(),
+            entries: task_entries(&worktree),
+        })?;
+        record.selection.task_start_id = Some(id);
+    }
+    if let Some(id) = &q.task_start {
+        record.selection.task_start_id = Some(id.clone());
+    }
     Ok(Ok(Snapshot {
         record,
         root: top,
@@ -279,14 +576,16 @@ fn git_snapshot(
     }))
 }
 
-/// Snapshots `dir`. `Directory` hashes the tree in place and never discovers Git; `Worktree` and
-/// `Staged` compare against HEAD inside a Git work tree (the whole repository, from its top
-/// level) and otherwise fall back to a directory snapshot whose comparison says why.
+/// Snapshots `dir`. `Directory` hashes the tree in place and never discovers Git; every other
+/// selection compares sides inside a Git work tree (the whole repository, from its top level) and
+/// otherwise falls back to a directory snapshot whose comparison says why. A request that names
+/// revisions or task starts is never answered from a plain directory.
 pub fn resolve(
     dir: &Path,
     selection: &Selection,
-    _store: Option<&Store>,
+    store: Option<&Store>,
 ) -> Result<Snapshot, SnapshotError> {
+    let query = selection.query()?;
     let root = canonical(dir)?;
     if !root.is_dir() {
         return Err(SnapshotError::Io {
@@ -294,12 +593,21 @@ pub fn resolve(
             source: io::ErrorKind::NotADirectory.into(),
         });
     }
-    match selection {
-        Selection::Directory => directory(root, ComparisonReason::NotAGitRepository),
-        Selection::Worktree | Selection::Staged => match git_snapshot(&root, *selection)? {
-            Ok(snapshot) => Ok(snapshot),
-            Err(reason) => directory(root, reason),
-        },
+    let Some(query) = query else {
+        return directory(root, ComparisonReason::NotAGitRepository, &Query::default());
+    };
+    match git_snapshot(&root, &query, store)? {
+        Ok(snapshot) => Ok(snapshot),
+        // Never answer a revision or task-start request from a plain directory.
+        Err(reason) if query.needs_git() => Err(match reason {
+            ComparisonReason::GitUnavailable => SnapshotError::Git(GitError::Unavailable),
+            ComparisonReason::NotAGitRepository => Refusal::InvalidArgument(format!(
+                "`{}` is not a Git work tree; revisions and task starts need one",
+                root.display()
+            ))
+            .into(),
+        }),
+        Err(reason) => directory(root, reason, &query),
     }
 }
 

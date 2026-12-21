@@ -333,6 +333,30 @@ pub struct SnapshotArgs {
     /// Compare the index against HEAD instead of the worktree
     #[arg(long)]
     pub staged: bool,
+    /// Compare against this revision instead of HEAD
+    #[arg(long, value_name = "REV")]
+    pub base: Option<String>,
+    /// Compare with this revision instead of the worktree (needs --base)
+    #[arg(long, value_name = "REV")]
+    pub head: Option<String>,
+    /// Use the merge base of --base and the head (or HEAD) as the base
+    #[arg(long)]
+    pub merge_base: bool,
+    /// Compare this commit with its first parent
+    #[arg(long, value_name = "REV")]
+    pub commit: Option<String>,
+    /// Keep only entries at or below PATH (relative, repeatable)
+    #[arg(long, value_name = "PATH")]
+    pub paths: Vec<String>,
+    /// List untracked files that are not ignored as added
+    #[arg(long)]
+    pub include_untracked: bool,
+    /// Record the worktree as a task start and print its ID
+    #[arg(long)]
+    pub capture_task_start: bool,
+    /// Report only changes since the captured task start ID
+    #[arg(long, value_name = "ID")]
+    pub task_start: Option<String>,
     #[arg(long, value_enum, default_value = "text")]
     pub format: Format,
     /// Same as `--format json`

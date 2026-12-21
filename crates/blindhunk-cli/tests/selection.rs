@@ -1,0 +1,734 @@
+#![cfg(unix)]
+
+mod support;
+
+use std::fs;
+use std::path::Path;
+use std::process::Output;
+
+use serde_json::Value;
+use support::{GitRepo, armed_dirty_repo, run_blindhunk_env, tree_manifest};
+
+/// `BH-TASK-` followed by 16 lowercase hex digits.
+fn is_task_id(id: &str) -> bool {
+    id.strip_prefix("BH-TASK-")
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+fn run(args: &[&str], dir: &Path, home: &Path) -> Output {
+    run_blindhunk_env(args, dir, &[("BLINDHUNK_HOME", home)])
+}
+
+fn ok_json(args: &[&str], dir: &Path, home: &Path) -> Value {
+    let mut full = vec!["snapshot", "--format", "json"];
+    full.extend_from_slice(args);
+    let out = run(&full, dir, home);
+    assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+/// A refusal: exit 3, nothing on stdout, one JSON error object on stderr.
+fn refused(args: &[&str], dir: &Path, home: &Path) -> Value {
+    let mut full = vec!["snapshot", "--json"];
+    full.extend_from_slice(args);
+    let out = run(&full, dir, home);
+    assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
+    assert!(out.stdout.is_empty(), "{args:?} printed to stdout: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stderr)
+        .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
+    v["error"].clone()
+}
+
+fn paths(v: &Value) -> Vec<(String, String)> {
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["path"].as_str().unwrap().to_owned(),
+                e["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn expect(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(p, s)| ((*p).to_owned(), (*s).to_owned()))
+        .collect()
+}
+
+/// A root commit `a`, `b` after it on main, `c` after `a` on `feature`; HEAD is `b` with dirty edits
+/// and one untracked file. No renames or copies.
+struct Fixture {
+    repo: GitRepo,
+    home: tempfile::TempDir,
+    a: String,
+    b: String,
+    c: String,
+}
+
+fn fixture() -> Fixture {
+    let r = GitRepo::new();
+    r.write("src/lib.rs", "a\n");
+    r.write("srcx/y.txt", "y\n");
+    r.write("Src/case.txt", "c\n");
+    r.write("top.txt", "top\n");
+    r.write("docs/a.md", "a\n");
+    let a = r.commit_all("a");
+    r.git(&["branch", "feature"]);
+    r.write("src/lib.rs", "b\n");
+    r.write("docs/b.md", "b\n");
+    let b = r.commit_all("b");
+    r.git(&["checkout", "-q", "feature"]);
+    r.write("src/feature.rs", "f\n");
+    r.write("top.txt", "feature\n");
+    let c = r.commit_all("c");
+    r.git(&["checkout", "-q", "main"]);
+    r.write("src/lib.rs", "dirty\n");
+    r.write("top.txt", "dirty\n");
+    r.write("srcx/y.txt", "y2\n");
+    r.write("Src/case.txt", "c2\n");
+    r.write("scratch.txt", "u\n");
+    Fixture {
+        repo: r,
+        home: tempfile::tempdir().unwrap(),
+        a,
+        b,
+        c,
+    }
+}
+
+struct Row {
+    args: Vec<String>,
+    mode: &'static str,
+    base: Option<String>,
+    head: Option<String>,
+    head_relative: bool,
+    entries: Vec<(String, String)>,
+}
+
+#[test]
+fn selection_modes_table() {
+    let f = fixture();
+    let (a, b, c) = (f.a.as_str(), f.b.as_str(), f.c.as_str());
+    let dirty = [
+        ("Src/case.txt", "modified"),
+        ("src/lib.rs", "modified"),
+        ("srcx/y.txt", "modified"),
+        ("top.txt", "modified"),
+    ];
+    let a_files = [
+        ("Src/case.txt", "added"),
+        ("docs/a.md", "added"),
+        ("src/lib.rs", "added"),
+        ("srcx/y.txt", "added"),
+        ("top.txt", "added"),
+    ];
+    let row = |args: &[&str],
+               mode: &'static str,
+               base: Option<&str>,
+               head: Option<&str>,
+               head_relative: bool,
+               entries: &[(&str, &str)]| Row {
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        mode,
+        base: base.map(Into::into),
+        head: head.map(Into::into),
+        head_relative,
+        entries: expect(entries),
+    };
+    let mut untracked: Vec<(&str, &str)> = dirty.to_vec();
+    untracked.insert(0, ("scratch.txt", "added"));
+    untracked.sort();
+    let rows = [
+        row(&[], "worktree", Some(b), None, true, &dirty),
+        row(
+            &["--base", a],
+            "worktree",
+            Some(a),
+            None,
+            false,
+            &[
+                ("Src/case.txt", "modified"),
+                ("docs/b.md", "added"),
+                ("src/lib.rs", "modified"),
+                ("srcx/y.txt", "modified"),
+                ("top.txt", "modified"),
+            ],
+        ),
+        row(
+            &["--base", a, "--head", b],
+            "revisions",
+            Some(a),
+            Some(b),
+            false,
+            &[("docs/b.md", "added"), ("src/lib.rs", "modified")],
+        ),
+        row(
+            &["--base", "main", "--head", "feature"],
+            "revisions",
+            Some(b),
+            Some(c),
+            false,
+            &[
+                ("docs/b.md", "deleted"),
+                ("src/feature.rs", "added"),
+                ("src/lib.rs", "modified"),
+                ("top.txt", "modified"),
+            ],
+        ),
+        // The merge base of main (b) and feature (c) is a, not main's tip.
+        row(
+            &["--base", "main", "--head", "feature", "--merge-base"],
+            "merge_base",
+            Some(a),
+            Some(c),
+            false,
+            &[("src/feature.rs", "added"), ("top.txt", "modified")],
+        ),
+        row(
+            &["--base", "feature", "--merge-base"],
+            "merge_base",
+            Some(a),
+            None,
+            false,
+            &[
+                ("Src/case.txt", "modified"),
+                ("docs/b.md", "added"),
+                ("src/lib.rs", "modified"),
+                ("srcx/y.txt", "modified"),
+                ("top.txt", "modified"),
+            ],
+        ),
+        row(
+            &["--commit", "feature"],
+            "commit",
+            Some(a),
+            Some(c),
+            false,
+            &[("src/feature.rs", "added"), ("top.txt", "modified")],
+        ),
+        row(&["--commit", a], "commit", None, Some(a), false, &a_files),
+        row(
+            &["--paths", "src"],
+            "worktree",
+            Some(b),
+            None,
+            true,
+            &[("src/lib.rs", "modified")],
+        ),
+        row(
+            &["--paths", "Src"],
+            "worktree",
+            Some(b),
+            None,
+            true,
+            &[("Src/case.txt", "modified")],
+        ),
+        row(
+            &["--paths", "src/lib.rs", "--paths", "top.txt"],
+            "worktree",
+            Some(b),
+            None,
+            true,
+            &[("src/lib.rs", "modified"), ("top.txt", "modified")],
+        ),
+        row(
+            &["--include-untracked"],
+            "worktree",
+            Some(b),
+            None,
+            true,
+            &untracked,
+        ),
+        row(
+            &["--capture-task-start"],
+            "worktree",
+            Some(b),
+            None,
+            true,
+            &untracked,
+        ),
+    ];
+    for r in &rows {
+        let args: Vec<&str> = r.args.iter().map(String::as_str).collect();
+        let v = ok_json(&args, &f.repo.dir, f.home.path());
+        let ctx = format!("{args:?}");
+        assert_eq!(v["selection"]["mode"], r.mode, "{ctx}");
+        let commit = |side: &str| v["selection"][side]["commit"].as_str().map(String::from);
+        assert_eq!(commit("base"), r.base, "{ctx} base");
+        assert_eq!(commit("head"), r.head, "{ctx} head");
+        assert_eq!(paths(&v), r.entries, "{ctx} entries");
+        assert_eq!(
+            v["identities"]["staged"].is_null(),
+            !r.head_relative,
+            "{ctx}"
+        );
+        assert_eq!(
+            v["identities"]["unstaged"].is_null(),
+            !r.head_relative,
+            "{ctx}"
+        );
+        assert!(v["identities"]["base"].is_object(), "{ctx}");
+        let id = &v["selection"]["task_start_id"];
+        if args == ["--capture-task-start"] {
+            assert!(is_task_id(id.as_str().unwrap()), "{ctx}: {id}");
+        } else {
+            assert!(id.is_null(), "{ctx}: {id}");
+        }
+    }
+    // Specs are what the user typed; the commits are what they resolved to.
+    let v = ok_json(
+        &["--base", "main", "--head", "feature"],
+        &f.repo.dir,
+        f.home.path(),
+    );
+    assert_eq!(v["selection"]["base"]["spec"], "main");
+    assert_eq!(v["selection"]["head"]["spec"], "feature");
+    let v = ok_json(&["--commit", "feature"], &f.repo.dir, f.home.path());
+    assert_eq!(v["selection"]["base"]["spec"], "feature^");
+    assert_eq!(v["selection"]["head"]["spec"], "feature");
+    // The untracked file is not part of the default comparison, and says so.
+    let plain = ok_json(&[], &f.repo.dir, f.home.path());
+    assert_eq!(plain["inclusion"]["untracked"], false);
+    assert!(!paths(&plain).iter().any(|(p, _)| p == "scratch.txt"));
+    let with = ok_json(&["--include-untracked"], &f.repo.dir, f.home.path());
+    assert_eq!(with["inclusion"]["untracked"], true);
+    // Paths are normalized prefixes; `src` must not match `srcx/`.
+    let scoped = ok_json(
+        &["--paths", "src/", "--paths", "./src"],
+        &f.repo.dir,
+        f.home.path(),
+    );
+    assert_eq!(scoped["inclusion"]["paths"], serde_json::json!(["src"]));
+    // The text output names the resolved commits.
+    let text = run(
+        &["snapshot", "--base", a, "--head", b],
+        &f.repo.dir,
+        f.home.path(),
+    );
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains(&format!("base {a} {a}")), "{text}");
+    assert!(text.contains(&format!("head {b} {b}")), "{text}");
+    // Selections write nothing to the store: only a capture creates it.
+    assert!(
+        f.home.path().join("data").exists(),
+        "capture row created the store"
+    );
+}
+
+#[test]
+fn selection_without_capture_never_creates_the_store() {
+    let f = fixture();
+    let home = f.home.path().join("never");
+    let v = ok_json(&["--base", &f.a, "--include-untracked"], &f.repo.dir, &home);
+    assert_eq!(v["selection"]["base"]["commit"], f.a);
+    assert_eq!(paths(&v).len(), 6);
+    assert!(!home.exists());
+}
+
+fn remedy_of(e: &Value) -> &str {
+    e["remedy"].as_str().unwrap()
+}
+
+fn assert_refusal(e: &Value, code: &str, remedy: &str) {
+    assert_eq!(e["code"], code, "{e}");
+    assert_eq!(e["exit_code"], 3, "{e}");
+    assert_eq!(e["retryable"], false, "{e}");
+    assert!(remedy_of(e).contains(remedy), "{code}: {e}");
+}
+
+#[test]
+fn refusals_exit_three_with_remedy_and_no_snapshot() {
+    let f = fixture();
+    let home = f.home.path().join("h");
+    let before = tree_manifest(&f.repo.dir);
+
+    let e = refused(&["--staged", "--head", "main"], &f.repo.dir, &home);
+    assert_refusal(
+        &e,
+        "conflicting_arguments",
+        "drop one of the conflicting options",
+    );
+    assert!(e["message"].as_str().unwrap().contains("--staged"), "{e}");
+    assert!(e["message"].as_str().unwrap().contains("--head"), "{e}");
+
+    let e = refused(&["--base", "no-such-rev"], &f.repo.dir, &home);
+    assert_refusal(
+        &e,
+        "invalid_revision",
+        "check the spelling of the revision, then run `git fetch --all --tags` if it is a remote revision",
+    );
+    assert!(
+        e["message"].as_str().unwrap().contains("no-such-rev"),
+        "{e}"
+    );
+    // A head that does not resolve is refused too, never replaced by the worktree.
+    let e = refused(
+        &["--base", "main", "--head", "no-such-rev"],
+        &f.repo.dir,
+        &home,
+    );
+    assert_refusal(&e, "invalid_revision", "git fetch --all --tags");
+    // A tree is not a commit.
+    let e = refused(&["--commit", "main^{tree}"], &f.repo.dir, &home);
+    assert_refusal(&e, "invalid_revision", "git fetch --all --tags");
+
+    // Unrelated histories have no merge base and no fallback base.
+    let u = unrelated();
+    let e = refused(
+        &["--base", "main", "--head", "other", "--merge-base"],
+        &u.dir,
+        &home,
+    );
+    assert_refusal(
+        &e,
+        "missing_merge_base",
+        "blindhunk snapshot --base <A> --head <B>",
+    );
+    let e = refused(&["--base", "other", "--merge-base"], &u.dir, &home);
+    assert_refusal(
+        &e,
+        "missing_merge_base",
+        "blindhunk snapshot --base <A> --head <B>",
+    );
+
+    // A depth-1 clone does not hold the older base.
+    let clone = f.repo.tmp.path().join("clone");
+    let out = f
+        .repo
+        .command()
+        .args(["clone", "-q", "--depth", "1"])
+        .arg(format!("file://{}", f.repo.dir.display()))
+        .arg(&clone)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let e = refused(&["--base", &f.a], &clone, &home);
+    assert_refusal(&e, "shallow_history", "git fetch --unshallow");
+    let e = refused(&["--commit", &f.a], &clone, &home);
+    assert_refusal(&e, "shallow_history", "git fetch --unshallow");
+    // The grafted tip looks like a root commit, but its parents were cut off: no empty base.
+    let e = refused(&["--commit", "HEAD"], &clone, &home);
+    assert_refusal(&e, "shallow_history", "git fetch --unshallow");
+    // Both tips resolve, their common ancestor was cut off: shallow history, not "no merge base".
+    let wide = f.repo.tmp.path().join("wide");
+    let out = f
+        .repo
+        .command()
+        .args(["clone", "-q", "--depth", "1", "--no-single-branch"])
+        .arg(format!("file://{}", f.repo.dir.display()))
+        .arg(&wide)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let e = refused(
+        &[
+            "--base",
+            "origin/main",
+            "--head",
+            "origin/feature",
+            "--merge-base",
+        ],
+        &wide,
+        &home,
+    );
+    assert_refusal(&e, "shallow_history", "git fetch --unshallow");
+    // The same revision in a full repository is not a shallow-history problem.
+    assert!(ok_json(&["--base", &f.a], &f.repo.dir, &home)["entries"].is_array());
+
+    // Text mode: the error and its remedy, nothing on stdout.
+    let out = run(&["snapshot", "--base", "no-such-rev"], &f.repo.dir, &home);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.starts_with("error: "), "{err}");
+    assert!(err.contains("remedy: check the spelling of"), "{err}");
+
+    assert_eq!(tree_manifest(&f.repo.dir), before);
+    assert!(!home.exists(), "a refusal creates no store");
+}
+
+fn unrelated() -> GitRepo {
+    let r = GitRepo::new();
+    r.write("one.txt", "1\n");
+    r.commit_all("one");
+    r.git(&["checkout", "-q", "--orphan", "other"]);
+    r.git(&["rm", "-rfq", "."]);
+    r.write("two.txt", "2\n");
+    r.commit_all("two");
+    r.git(&["checkout", "-q", "main"]);
+    r
+}
+
+#[test]
+fn conflicting_selection_flags_exit_three() {
+    let f = fixture();
+    let home = f.home.path().join("h");
+    // The revisions do not exist: the conflict is reported before any resolution is attempted.
+    let conflicts: &[&[&str]] = &[
+        &["--staged", "--head", "nope"],
+        &["--staged", "--commit", "nope"],
+        &["--commit", "nope", "--base", "nope"],
+        &["--commit", "nope", "--head", "nope"],
+        &["--commit", "nope", "--merge-base"],
+        &["--include-untracked", "--head", "nope"],
+        &["--include-untracked", "--commit", "nope"],
+        &["--include-untracked", "--staged"],
+        &["--task-start", "BH-TASK-0000000000000000", "--base", "nope"],
+        &["--task-start", "BH-TASK-0000000000000000", "--head", "nope"],
+        &["--task-start", "BH-TASK-0000000000000000", "--merge-base"],
+        &[
+            "--task-start",
+            "BH-TASK-0000000000000000",
+            "--commit",
+            "nope",
+        ],
+        &["--task-start", "BH-TASK-0000000000000000", "--staged"],
+        &["--capture-task-start", "--base", "nope"],
+        &["--capture-task-start", "--head", "nope"],
+        &["--capture-task-start", "--commit", "nope"],
+        &["--capture-task-start", "--staged"],
+        &["--capture-task-start", "--merge-base"],
+        &[
+            "--capture-task-start",
+            "--task-start",
+            "BH-TASK-0000000000000000",
+        ],
+    ];
+    for args in conflicts {
+        let e = refused(args, &f.repo.dir, &home);
+        assert_refusal(
+            &e,
+            "conflicting_arguments",
+            "drop one of the conflicting options",
+        );
+    }
+    // A flag that only qualifies another one is not a conflict, but it is incomplete.
+    for args in [
+        &["--merge-base"][..],
+        &["--head", "main"][..],
+        &["--merge-base", "--head", "main"][..],
+    ] {
+        let e = refused(args, &f.repo.dir, &home);
+        assert_eq!(e["code"], "invalid_argument", "{args:?}: {e}");
+        assert_eq!(e["exit_code"], 3);
+    }
+    assert!(!home.exists());
+}
+
+#[test]
+fn invalid_paths_rejected() {
+    let f = fixture();
+    let home = f.home.path().join("h");
+    for bad in [
+        "/etc",
+        "/src",
+        "../x",
+        "src/../../x",
+        "a/../b",
+        "",
+        ".",
+        "./",
+        "src/..",
+    ] {
+        let e = refused(&["--paths", bad], &f.repo.dir, &home);
+        assert_eq!(e["code"], "invalid_argument", "{bad:?}: {e}");
+        assert!(
+            remedy_of(&e).contains("blindhunk snapshot --help"),
+            "{bad:?}: {e}"
+        );
+    }
+    // One bad entry among good ones refuses the whole invocation.
+    let e = refused(&["--paths", "src", "--paths", "../x"], &f.repo.dir, &home);
+    assert_eq!(e["code"], "invalid_argument");
+    // Dots inside a name are fine.
+    fs::create_dir_all(f.repo.path("v1..2")).unwrap();
+    f.repo.write("v1..2/f.txt", "x\n");
+    let v = ok_json(
+        &["--paths", "v1..2", "--include-untracked"],
+        &f.repo.dir,
+        &home,
+    );
+    assert_eq!(paths(&v), expect(&[("v1..2/f.txt", "added")]));
+}
+
+/// Revisions that look like options never reach Git as options: they are unknown revisions.
+/// Discriminates `rev_parse_commit`: without `--end-of-options` these fail as `git_failed`
+/// (checked by mutation). `merge_base` and `first_parent` only receive SHAs Git already resolved.
+#[test]
+fn option_looking_revisions_are_refused_as_unknown_revisions() {
+    let f = fixture();
+    let home = f.home.path().join("h");
+    let planted = f.repo.tmp.path().join("planted");
+    let output_flag = format!("--output={}", planted.display());
+    let hostile = [
+        output_flag.as_str(),
+        "--help",
+        "--all",
+        "--upload-pack=touch planted",
+        "-h",
+        "--",
+        "--end-of-options",
+    ];
+    for rev in hostile {
+        let flag = |name: &str| format!("{name}={rev}");
+        let cases: Vec<Vec<String>> = vec![
+            vec![flag("--base")],
+            vec!["--base".into(), "main".into(), flag("--head")],
+            vec![flag("--base"), "--merge-base".into()],
+            vec![
+                "--base".into(),
+                "main".into(),
+                flag("--head"),
+                "--merge-base".into(),
+            ],
+            vec![flag("--commit")],
+        ];
+        for case in cases {
+            let args: Vec<&str> = case.iter().map(String::as_str).collect();
+            let e = refused(&args, &f.repo.dir, &home);
+            assert_eq!(e["code"], "invalid_revision", "{args:?}: {e}");
+        }
+    }
+    assert!(!planted.exists());
+    // Control: the first-parent and merge-base wrappers only ever see commits Git resolved.
+    let v = ok_json(
+        &["--base", "main", "--head", "feature", "--merge-base"],
+        &f.repo.dir,
+        &home,
+    );
+    assert_eq!(v["selection"]["base"]["commit"], f.a);
+}
+
+#[test]
+fn selection_modes_leave_repo_byte_identical() {
+    let fx = fixture();
+    let armed = armed_dirty_repo();
+    let home = fx.home.path().join("h");
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--staged"],
+        &["--include-untracked"],
+        &["--paths", "src"],
+        &["--base", "HEAD"],
+        &["--base", "HEAD", "--head", "HEAD"],
+        &["--base", "HEAD", "--head", "HEAD", "--merge-base"],
+        &["--commit", "HEAD"],
+        &["--staged", "--base", "HEAD"],
+        &["--capture-task-start"],
+        &["--base", "no-such-rev"],
+        &["--staged", "--head", "HEAD"],
+    ];
+    for repo in [&fx.repo, &armed] {
+        let before = tree_manifest(&repo.dir);
+        for args in modes {
+            let mut full = vec!["snapshot", "--format", "json"];
+            full.extend_from_slice(args);
+            let out = run(&full, &repo.dir, &home);
+            assert!(
+                matches!(out.status.code(), Some(0 | 3)),
+                "{args:?}: {out:?}"
+            );
+            assert_eq!(
+                tree_manifest(&repo.dir),
+                before,
+                "{args:?} changed the repository"
+            );
+        }
+        // The task-start modes too, now that an ID exists.
+        let id = ok_json(&["--capture-task-start"], &repo.dir, &home)["selection"]["task_start_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ok_json(&["--task-start", &id], &repo.dir, &home);
+        assert_eq!(
+            tree_manifest(&repo.dir),
+            before,
+            "--task-start changed the repository"
+        );
+    }
+}
+
+#[test]
+fn plain_directory_scopes_paths_and_refuses_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/a.txt"), "a").unwrap();
+    fs::write(dir.path().join("b.txt"), "b").unwrap();
+    let v = ok_json(&["--paths", "src"], dir.path(), home.path());
+    assert_eq!(v["comparison"]["reason"], "not a git repository");
+    assert_eq!(v["inclusion"]["paths"], serde_json::json!(["src"]));
+    assert_eq!(paths(&v), expect(&[("src/a.txt", "present")]));
+    // No Git work tree, no revisions: never a silent directory snapshot instead.
+    for args in [
+        &["--base", "HEAD"][..],
+        &["--commit", "HEAD"][..],
+        &["--merge-base", "--base", "x"][..],
+    ] {
+        let e = refused(args, dir.path(), home.path());
+        assert_eq!(e["code"], "invalid_argument", "{args:?}: {e}");
+    }
+}
+
+#[test]
+fn revision_and_task_start_flags_need_git_to_be_available() {
+    let f = fixture();
+    let home = f.home.path().join("h");
+    let env = [
+        ("PATH", Path::new("/nonexistent")),
+        ("BLINDHUNK_HOME", home.as_path()),
+    ];
+    for args in [
+        &["snapshot", "--json", "--base", "HEAD"][..],
+        &["snapshot", "--json", "--commit", "HEAD"][..],
+        &["snapshot", "--json", "--capture-task-start"][..],
+        &[
+            "snapshot",
+            "--json",
+            "--task-start=BH-TASK-0000000000000000",
+        ][..],
+    ] {
+        let out = run_blindhunk_env(args, &f.repo.dir, &env);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+        let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(e["error"]["code"], "git_failed", "{args:?}: {e}");
+    }
+    assert!(!home.exists(), "no store without a work tree");
+    // A plain snapshot still reports the directory and exits 2 (INCONCLUSIVE).
+    let out = run_blindhunk_env(&["snapshot", "--json"], &f.repo.dir, &env);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["comparison"]["reason"], "git unavailable");
+}
+
+#[test]
+fn unborn_head_cannot_be_the_merge_base_partner() {
+    let r = unrelated();
+    r.git(&["checkout", "-q", "--orphan", "fresh"]);
+    let home = tempfile::tempdir().unwrap();
+    let e = refused(&["--base", "main", "--merge-base"], &r.dir, home.path());
+    assert_eq!(e["code"], "invalid_argument", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("HEAD has no commit yet; pass --head"),
+        "{e}"
+    );
+    // With an explicit head the merge base is well defined.
+    let v = ok_json(
+        &["--base", "main", "--head", "main", "--merge-base"],
+        &r.dir,
+        home.path(),
+    );
+    assert_eq!(v["selection"]["mode"], "merge_base");
+    assert_eq!(
+        v["selection"]["base"]["commit"],
+        r.git(&["rev-parse", "main"])
+    );
+}
