@@ -1,5 +1,9 @@
+#[cfg(unix)]
+pub mod cancel;
 pub mod native;
 pub mod python;
+#[cfg(unix)]
+pub mod runner;
 pub mod typescript;
 
 use blindhunk_core::report::{
@@ -25,16 +29,26 @@ pub trait Runtime {
 pub fn registry(kind: RuntimeKind) -> Box<dyn Runtime> {
     match kind {
         RuntimeKind::NativeBuiltin => Box::new(native::Native),
-        RuntimeKind::PythonPytest => Box::new(python::Python),
+        RuntimeKind::PythonPytest => Box::new(python::Python::default()),
         RuntimeKind::TypescriptVitest => Box::new(typescript::Typescript),
     }
 }
 
-/// Installs the SIGINT handler once the process runner exists; a no-op until then.
-pub fn cancel_install() {}
+/// Routes SIGINT to the cancel flag; call before any fixture load or spawn.
+pub fn cancel_install() {
+    #[cfg(unix)]
+    cancel::install();
+}
 
 pub fn cancel_requested() -> bool {
-    false
+    #[cfg(unix)]
+    {
+        cancel::requested()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// An observation with no results yet; `status` follows `error_class` through `derive_status`.

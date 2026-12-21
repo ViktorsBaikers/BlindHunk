@@ -1,0 +1,475 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use blindhunk_cli::fixture::{self, FixtureSource, Source};
+use blindhunk_cli::runtime::{self, Runtime, python::Python};
+use blindhunk_core::report::{
+    CheckStatus, CoverageStatus, ErrorClass, ExitKind, Observation, Report, RuntimeKind, State,
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
+const UV: &str = "uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv -r fixtures/retry/python/requirements-dev.txt";
+
+const MATRIX: [(&str, u32, u32, &[&str]); 9] = [
+    ("old@base", 6, 6, &[]),
+    ("old@candidate", 5, 6, &["test_zero"]),
+    ("old@corrected", 6, 6, &[]),
+    ("candidate@base", 6, 7, &["test_nine"]),
+    ("candidate@candidate", 7, 7, &[]),
+    ("candidate@corrected", 7, 7, &[]),
+    ("restored@base", 6, 7, &["test_nine"]),
+    ("restored@candidate", 6, 7, &["test_zero"]),
+    ("restored@corrected", 7, 7, &[]),
+];
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn fixture_dir() -> PathBuf {
+    root().join("fixtures/retry/python")
+}
+
+fn require_pytest() {
+    let python = fixture_dir().join(".venv/bin/python");
+    assert!(
+        python.is_file(),
+        "pytest is not provisioned ({} missing); from {} run: {UV}",
+        python.display(),
+        root().display()
+    );
+}
+
+fn demo(runtime: &str, tmp: &Path, extra: &[(&str, &Path)]) -> (Output, Report) {
+    let mut cmd = Command::new(BIN);
+    cmd.args(["demo", "--runtime", runtime, "--format", "json"])
+        .env("TMPDIR", tmp);
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("spawn blindhunk");
+    let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not a report: {e}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out, report)
+}
+
+fn python_demo() -> (Output, Report) {
+    require_pytest();
+    let tmp = tempfile::tempdir().unwrap();
+    demo("python", tmp.path(), &[])
+}
+
+fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn bh_work_entries(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("bh-work-")
+        })
+        .count()
+}
+
+#[test]
+fn python_matrix_from_junit_matches_prd() {
+    require_pytest();
+    let scratch = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let log = scratch.path().join("log");
+    let wrapper = script(
+        scratch.path(),
+        "python",
+        &format!(
+            "printf '%s\\t%s\\n' \"$(pwd)\" \"$*\" >> {}\nexec {} \"$@\"",
+            log.display(),
+            fixture_dir().join(".venv/bin/python").display()
+        ),
+    );
+    let (out, report) = demo("python", tmp.path(), &[("BLINDHUNK_PYTHON", &wrapper)]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(report.run.runtime, RuntimeKind::PythonPytest);
+    let observed: Vec<_> = report
+        .matrix
+        .cells
+        .iter()
+        .map(|c| {
+            (
+                c.cell_id.as_str(),
+                c.passed,
+                c.total,
+                c.failing_test_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let expected: Vec<_> = MATRIX
+        .iter()
+        .map(|(i, p, t, f)| (*i, *p, *t, f.to_vec()))
+        .collect();
+    assert_eq!(observed, expected);
+    assert!(report.expectation.matched);
+
+    let suites: Vec<_> = report
+        .observations
+        .iter()
+        .filter(|o| o.suite.is_some())
+        .collect();
+    assert_eq!(suites.len(), 9);
+    for o in &suites {
+        for flag in ["-I", "-B", "-m", "pytest"] {
+            assert!(o.argv.iter().any(|a| a == flag), "{:?}", o.argv);
+        }
+        assert_eq!(o.argv[0], "{python}");
+        assert!(
+            o.argv.iter().any(|a| a == "--junitxml={work}/junit.xml"),
+            "{:?}",
+            o.argv
+        );
+        assert!(
+            o.runner_version
+                .as_deref()
+                .is_some_and(|v| v == "pytest 9.2.0")
+        );
+    }
+
+    let logged = fs::read_to_string(&log).unwrap();
+    let prefix = format!("{}/bh-work-", tmp.path().display());
+    let cells: Vec<_> = logged.lines().filter(|l| l.contains("-m pytest")).collect();
+    assert_eq!(cells.len(), 9);
+    for line in &logged.lines().collect::<Vec<_>>() {
+        let (cwd, args) = line.split_once('\t').unwrap();
+        assert!(cwd.starts_with(&prefix), "cwd {cwd}");
+        assert!(args.starts_with("-I "), "{args}");
+    }
+    for line in cells {
+        assert!(line.contains("-I -B -m pytest") && line.contains("--junitxml="));
+        assert!(line.contains("-p no:cacheprovider"), "{line}");
+    }
+    assert_eq!(bh_work_entries(tmp.path()), 0);
+}
+
+#[test]
+fn python_stage_verdicts_match_native() {
+    let (out, python) = python_demo();
+    assert_eq!(out.status.code(), Some(0));
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, native) = demo("native", tmp.path(), &[]);
+    let shape = |r: &Report| -> Vec<_> {
+        r.stages
+            .iter()
+            .map(|s| {
+                (
+                    s.stage.clone(),
+                    s.verdict.state,
+                    s.findings
+                        .iter()
+                        .map(|f| {
+                            (
+                                f.rule.clone(),
+                                f.certainty,
+                                f.witness.as_ref().map(|w| w.case_id.clone()),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(shape(&python), shape(&native));
+    let states: Vec<State> = python.stages.iter().map(|s| s.verdict.state).collect();
+    assert_eq!(states, [State::Fail, State::Fail, State::Pass]);
+}
+
+#[test]
+fn python_coverage_two_of_two() {
+    let (_, report) = python_demo();
+    for name in ["base", "candidate", "corrected"] {
+        let c = report
+            .coverage
+            .iter()
+            .find(|c| c.production == name)
+            .unwrap();
+        assert_eq!(c.status, CoverageStatus::Measured, "{name}");
+        assert_eq!((c.numerator, c.denominator), (Some(2), Some(2)), "{name}");
+    }
+}
+
+#[test]
+fn python_unavailable_is_inconclusive_with_remedy() {
+    let cwd = tempfile::tempdir().unwrap();
+    let missing = cwd.path().join("no-such-python");
+    let out = Command::new(BIN)
+        .args(["demo", "--runtime", "python", "--format", "json"])
+        .env_clear()
+        .env("PATH", "")
+        .env("BLINDHUNK_PYTHON", &missing)
+        .current_dir(cwd.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let report: Report = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report.run.runtime, RuntimeKind::PythonPytest);
+    assert_eq!(report.matrix.cells.len(), 9);
+    let root = root().display().to_string();
+    let check = |remedy: &str| {
+        assert!(remedy.contains(UV), "{remedy}");
+        assert!(
+            remedy.contains(&root) && remedy.contains("BLINDHUNK_PYTHON"),
+            "{remedy}"
+        );
+    };
+    for cell in &report.matrix.cells {
+        assert_eq!(cell.status, CheckStatus::Inconclusive);
+    }
+    for o in report.observations.iter().filter(|o| o.suite.is_some()) {
+        assert_eq!(o.error_class, Some(ErrorClass::RunnerUnavailable));
+        check(o.remedy.as_deref().unwrap());
+    }
+    assert_eq!(report.demo_verdict.state, State::Inconclusive);
+    let reasons: Vec<_> = report
+        .demo_verdict
+        .reasons
+        .iter()
+        .filter_map(|r| r.remedy.as_deref())
+        .collect();
+    assert!(!reasons.is_empty());
+    reasons.into_iter().for_each(check);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    check(&stderr);
+    assert_eq!(
+        stderr.matches("python runner unavailable").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
+}
+
+fn run_custom(test_file: &str) -> Observation {
+    require_pytest();
+    let fx = fixture::load(
+        RuntimeKind::PythonPytest,
+        "standard",
+        &FixtureSource::Embedded,
+    )
+    .unwrap();
+    let suite = Source {
+        name: "old".into(),
+        path: fx.suite_path.clone(),
+        text: test_file.into(),
+    };
+    runtime::registry(RuntimeKind::PythonPytest).run_suite(&fx, fx.production("base"), &suite)
+}
+
+#[test]
+fn pytest_zero_tests_is_inconclusive() {
+    let obs = run_custom(include_str!("fixtures/python/empty/test_empty.py"));
+    assert_eq!(obs.status, CheckStatus::Inconclusive);
+    assert_eq!(obs.error_class, Some(ErrorClass::NoTests));
+    assert_eq!(obs.tests_collected, 0);
+}
+
+#[test]
+fn pytest_import_error_is_collection() {
+    let obs = run_custom(include_str!(
+        "fixtures/python/import_error/test_import_error.py"
+    ));
+    assert_eq!(obs.status, CheckStatus::Inconclusive);
+    assert_eq!(obs.error_class, Some(ErrorClass::Collection));
+}
+
+#[test]
+fn pytest_type_error_is_non_assertion_failure() {
+    let obs = run_custom(include_str!(
+        "fixtures/python/type_error/test_type_error.py"
+    ));
+    assert_eq!(obs.status, CheckStatus::Inconclusive);
+    assert_eq!(obs.error_class, Some(ErrorClass::NonAssertionFailure));
+    assert_eq!(obs.failing_test_ids, ["test_type_error"]);
+    assert!(
+        obs.failures[0].message.starts_with("TypeError:"),
+        "{:?}",
+        obs.failures
+    );
+}
+
+fn snapshot(dir: &Path, out: &mut Vec<(String, Vec<u8>)>, base: &Path) {
+    let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if e.file_name() == ".venv" {
+            continue;
+        }
+        let path = e.path();
+        if path.is_dir() {
+            snapshot(&path, out, base);
+        } else {
+            let rel = path.strip_prefix(base).unwrap().display().to_string();
+            out.push((rel, fs::read(&path).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn python_fixture_byte_identical_after_run() {
+    require_pytest();
+    let tree = |dir: &Path| {
+        let mut files = Vec::new();
+        snapshot(dir, &mut files, dir);
+        files
+    };
+    let before = tree(&fixture_dir());
+    assert!(before.len() == 14);
+    let cwd = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = Command::new(BIN)
+        .args(["demo", "--runtime", "python", "--format", "json"])
+        .env("TMPDIR", tmp.path())
+        .current_dir(cwd.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(before == tree(&fixture_dir()));
+    assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn truncated_junit_is_protocol() {
+    let scratch = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = script(
+        scratch.path(),
+        "python",
+        "for a in \"$@\"; do\n  case \"$a\" in\n    -c) echo 9.2.0; exit 0 ;;\n    --junitxml=*) printf '<testsuites><testsuite tests=\"1\"' > \"${a#--junitxml=}\" ;;\n  esac\ndone\nexit 1",
+    );
+    let (out, report) = demo("python", tmp.path(), &[("BLINDHUNK_PYTHON", &fake)]);
+    assert_eq!(out.status.code(), Some(2));
+    let suites: Vec<_> = report
+        .observations
+        .iter()
+        .filter(|o| o.suite.is_some())
+        .collect();
+    assert_eq!(suites.len(), 9);
+    for o in suites {
+        assert_eq!(o.status, CheckStatus::Inconclusive);
+        assert_eq!(o.error_class, Some(ErrorClass::Protocol));
+    }
+}
+
+#[test]
+fn python_two_runs_same_ids() {
+    require_pytest();
+    let tmp = tempfile::tempdir().unwrap();
+    let run = || {
+        let (out, report) = demo("python", tmp.path(), &[]);
+        assert_eq!(out.status.code(), Some(0));
+        (String::from_utf8(out.stdout).unwrap(), report)
+    };
+    let ((raw_a, a), (_, b)) = (run(), run());
+    let ids = |r: &Report| -> Vec<String> {
+        r.stages
+            .iter()
+            .flat_map(|s| s.findings.iter().map(|f| f.id.clone()))
+            .collect()
+    };
+    assert!(!ids(&a).is_empty());
+    assert_eq!(ids(&a), ids(&b));
+    let (tmp_root, root) = (
+        tmp.path().display().to_string(),
+        root().display().to_string(),
+    );
+    for needle in [tmp_root.as_str(), "bh-work-", "/tmp", root.as_str()] {
+        assert!(!raw_a.contains(needle), "report leaks {needle}");
+    }
+    assert_eq!(bh_work_entries(tmp.path()), 0);
+}
+
+const FAKE_HEAD: &str = "for a in \"$@\"; do [ \"$a\" = -c ] && { echo 9.2.0; exit 0; }; done\n";
+
+#[test]
+fn oversized_junit_is_protocol() {
+    let scratch = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let body = format!(
+        "{FAKE_HEAD}for a in \"$@\"; do\n  case \"$a\" in --junitxml=*) {{ printf '<testsuites><testsuite><testcase name=\"test_a\"/>'; head -c 17000000 /dev/zero | tr '\\0' ' '; printf '</testsuite></testsuites>'; }} > \"${{a#--junitxml=}}\" ;; esac\ndone\nexit 0"
+    );
+    let fake = script(scratch.path(), "python", &body);
+    let (out, report) = demo("python", tmp.path(), &[("BLINDHUNK_PYTHON", &fake)]);
+    assert_eq!(out.status.code(), Some(2));
+    let suites: Vec<_> = report
+        .observations
+        .iter()
+        .filter(|o| o.suite.is_some())
+        .collect();
+    assert_eq!(suites.len(), 9);
+    for o in suites {
+        assert_eq!(o.error_class, Some(ErrorClass::Protocol), "{o:?}");
+    }
+}
+
+#[test]
+fn pytest_timeout_is_inconclusive_timeout() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fake = script(scratch.path(), "python", &format!("{FAKE_HEAD}sleep 60"));
+    let fx = fixture::load(
+        RuntimeKind::PythonPytest,
+        "standard",
+        &FixtureSource::Embedded,
+    )
+    .unwrap();
+    let rt = Python::with_runner(fake, Duration::from_secs(1));
+    let started = Instant::now();
+    let obs = rt.run_suite(&fx, fx.production("base"), fx.suite("old"));
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(obs.status, CheckStatus::Inconclusive);
+    assert_eq!(obs.error_class, Some(ErrorClass::Timeout));
+    assert_eq!(obs.exit_state.kind, ExitKind::Timeout);
+}
+
+#[test]
+fn invalid_utf8_junit_is_protocol() {
+    let scratch = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let body = format!(
+        "{FAKE_HEAD}for a in \"$@\"; do\n  case \"$a\" in --junitxml=*) printf '<testsuites><testsuite><testcase name=\"test_\\377\"/></testsuite></testsuites>' > \"${{a#--junitxml=}}\" ;; esac\ndone\nexit 0"
+    );
+    let fake = script(scratch.path(), "python", &body);
+    let (out, report) = demo("python", tmp.path(), &[("BLINDHUNK_PYTHON", &fake)]);
+    assert_eq!(out.status.code(), Some(2));
+    let suites: Vec<_> = report
+        .observations
+        .iter()
+        .filter(|o| o.suite.is_some())
+        .collect();
+    assert_eq!(suites.len(), 9);
+    for o in suites {
+        assert_eq!(o.error_class, Some(ErrorClass::Protocol), "{o:?}");
+    }
+}
