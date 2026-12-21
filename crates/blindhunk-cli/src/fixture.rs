@@ -23,23 +23,47 @@ pub const MAX_ENTRIES: usize = 256;
 /// Total bytes a directory source may hold or read: 8 MiB.
 const MAX_TOTAL_BYTES: u64 = 8 << 20;
 
+/// Directories (relative to `fixtures/retry`, `""` is the root) the build script watches.
+pub fn watched_dirs() -> &'static [&'static str] {
+    embedded::WATCHED
+}
+
 pub fn embedded() -> &'static [(&'static str, &'static [u8])] {
     embedded::FILES
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureErrorKind {
+    Invalid,
+    /// The requested `--variant` is not declared by the manifest.
+    UnknownVariant,
+}
+
 #[derive(Debug)]
-pub struct FixtureError(pub String);
+pub struct FixtureError {
+    pub kind: FixtureErrorKind,
+    pub message: String,
+}
+
+impl FixtureError {
+    pub fn new(message: String) -> Self {
+        Self {
+            kind: FixtureErrorKind::Invalid,
+            message,
+        }
+    }
+}
 
 impl fmt::Display for FixtureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for FixtureError {}
 
 fn err<T>(msg: impl fmt::Display) -> Result<T, FixtureError> {
-    Err(FixtureError(msg.to_string()))
+    Err(FixtureError::new(msg.to_string()))
 }
 
 pub enum FixtureSource {
@@ -398,7 +422,12 @@ pub fn load(
     let spec = match (variant, manifest.variants.get(variant)) {
         (STANDARD, _) => None,
         (_, Some(spec)) => Some(spec),
-        _ => return err(format!("unknown variant `{variant}`")),
+        _ => {
+            return Err(FixtureError {
+                kind: FixtureErrorKind::UnknownVariant,
+                message: format!("unknown variant `{variant}`"),
+            });
+        }
     };
 
     let (prod_file, suite_file) = (
@@ -550,6 +579,6 @@ mod tests {
         assert_eq!(read_guarded(&root, "a.txt").unwrap().text, "12345");
         assert_eq!(root.remaining.get(), 3);
         let e = read_guarded(&root, "a.txt").unwrap_err();
-        assert!(e.0.contains("8 MiB total read limit"), "{e}");
+        assert!(e.message.contains("8 MiB total read limit"), "{e}");
     }
 }

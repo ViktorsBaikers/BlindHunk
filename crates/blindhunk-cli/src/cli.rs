@@ -1,9 +1,158 @@
+use std::ffi::OsString;
+use std::io::Write;
 use std::path::PathBuf;
 
 use blindhunk_core::report::RuntimeKind;
+use clap::error::{ContextKind, ErrorKind};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::{Map, Value, json};
 
 use crate::demo::{Options, StageKind};
+use crate::fixture::{FixtureError, FixtureErrorKind};
+
+/// Every invocation error exits with this code.
+pub const EXIT_INVALID: u8 = 3;
+
+/// The closed set of `error.code` values; README §Errors documents each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorCode {
+    InvalidArgument,
+    UnknownArgument,
+    ConflictingArguments,
+    InvalidFixture,
+    InvalidReplay,
+    OutputExists,
+    IoError,
+}
+
+impl ErrorCode {
+    pub const ALL: [Self; 7] = [
+        Self::InvalidArgument,
+        Self::UnknownArgument,
+        Self::ConflictingArguments,
+        Self::InvalidFixture,
+        Self::InvalidReplay,
+        Self::OutputExists,
+        Self::IoError,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "invalid_argument",
+            Self::UnknownArgument => "unknown_argument",
+            Self::ConflictingArguments => "conflicting_arguments",
+            Self::InvalidFixture => "invalid_fixture",
+            Self::InvalidReplay => "invalid_replay",
+            Self::OutputExists => "output_exists",
+            Self::IoError => "io_error",
+        }
+    }
+
+    fn remedy(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "run `blindhunk demo --help` for the accepted values",
+            Self::UnknownArgument => "run `blindhunk --help` for the available flags and commands",
+            Self::ConflictingArguments => {
+                "drop one of the conflicting options; see `blindhunk demo --help`"
+            }
+            Self::InvalidFixture => {
+                "use a directory in the layout docs/fixture-format.md describes"
+            }
+            Self::InvalidReplay => {
+                "pass a report written by `blindhunk demo --format json` (schema_version 1)"
+            }
+            Self::OutputExists => {
+                "choose a path that does not exist; blindhunk never overwrites files"
+            }
+            Self::IoError => "check that the path exists and is writable",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CliError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub details: Option<Value>,
+}
+
+impl CliError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    pub fn from_clap(e: &clap::Error) -> Self {
+        let code = match e.kind() {
+            ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand => ErrorCode::UnknownArgument,
+            ErrorKind::ArgumentConflict => ErrorCode::ConflictingArguments,
+            _ => ErrorCode::InvalidArgument,
+        };
+        let rendered = e.render().to_string();
+        let message = match e.kind() {
+            ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                "a subcommand is required"
+            }
+            _ => rendered.lines().next().unwrap_or_default(),
+        };
+        let details: Map<String, Value> = [
+            ("argument", ContextKind::InvalidArg),
+            ("value", ContextKind::InvalidValue),
+        ]
+        .into_iter()
+        .filter_map(|(k, kind)| Some((k, e.get(kind)?.to_string())))
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| (k.to_owned(), Value::from(v)))
+        .collect();
+        Self {
+            code,
+            message: message
+                .strip_prefix("error: ")
+                .unwrap_or(message)
+                .to_owned(),
+            details: (!details.is_empty()).then_some(Value::Object(details)),
+        }
+    }
+
+    /// One JSON object, or one plain line plus the remedy.
+    pub fn print(&self, json: bool, err: &mut dyn Write) {
+        let remedy = self.code.remedy();
+        let _ = if json {
+            let body = json!({"error": {
+                "code": self.code.as_str(),
+                "message": self.message,
+                "exit_code": EXIT_INVALID,
+                "remedy": remedy,
+                "details": self.details,
+            }});
+            writeln!(err, "{body}")
+        } else {
+            writeln!(err, "error: {}\nremedy: {remedy}", self.message)
+        };
+    }
+}
+
+impl From<FixtureError> for CliError {
+    fn from(e: FixtureError) -> Self {
+        let code = match e.kind {
+            FixtureErrorKind::UnknownVariant => ErrorCode::InvalidArgument,
+            FixtureErrorKind::Invalid => ErrorCode::InvalidFixture,
+        };
+        Self::new(code, e.message)
+    }
+}
+
+/// Clap reports before the format is parsed, so JSON mode comes from the raw arguments.
+pub fn wants_json(argv: &[OsString]) -> bool {
+    argv.iter().enumerate().any(|(i, a)| {
+        a == "--json"
+            || a == "--format=json"
+            || (a == "--format" && argv.get(i + 1).is_some_and(|v| v == "json"))
+    })
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "blindhunk", version)]
@@ -49,8 +198,25 @@ pub struct DemoArgs {
     /// Same as `--format json`
     #[arg(long, conflicts_with = "format")]
     pub json: bool,
+    /// Write the report to a new file at PATH instead of stdout; never overwrites
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+    /// Re-render the stored JSON report at FILE without running anything
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["runtime", "stage", "variant", "fixture_dir"]
+    )]
+    pub replay: Option<PathBuf>,
+    /// Disable colour (also honours NO_COLOR)
     #[arg(long)]
     pub no_color: bool,
+    /// Accepted for compatibility; the demo never uses the network
+    #[arg(long)]
+    pub offline: bool,
+    /// Accepted for compatibility; the demo never prompts
+    #[arg(long)]
+    pub no_input: bool,
 }
 
 impl DemoArgs {

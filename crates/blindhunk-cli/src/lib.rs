@@ -4,74 +4,240 @@ pub mod expect;
 pub mod fixture;
 pub mod native;
 pub mod render;
+pub mod replay;
 pub mod runtime;
 
-use std::io::{self, ErrorKind, Write};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use blindhunk_core::report::{CheckStatus, Report, State};
 use clap::Parser;
 
-use cli::{Cli, Command, DemoArgs, Format, RuntimeArg};
-use fixture::{FixtureError, FixtureSource};
+use cli::{Cli, CliError, Command, DemoArgs, EXIT_INVALID, ErrorCode, Format, RuntimeArg};
+use fixture::FixtureSource;
 
-const EXIT_INVALID: u8 = 3;
+fn cancelled(skipped: usize, err: &mut dyn Write) {
+    let _ = writeln!(err, "cancelled; {skipped} cells not run");
+}
 
-/// Writes the report to `out`; a cancelled run prints nothing there and one line to `err`.
+/// Removes `path` only while it still names the file this run created.
+fn remove_created(path: &Path, file: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same = |a: fs::Metadata, b: fs::Metadata| a.dev() == b.dev() && a.ino() == b.ino();
+        if file
+            .metadata()
+            .and_then(|a| Ok(same(a, fs::symlink_metadata(path)?)))
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn io_error(path: &Path, e: &io::Error) -> CliError {
+    let shown = path.display();
+    if e.kind() == ErrorKind::AlreadyExists {
+        CliError::new(
+            ErrorCode::OutputExists,
+            format!("output path `{shown}` already exists"),
+        )
+    } else {
+        CliError::new(ErrorCode::IoError, format!("cannot write `{shown}`: {e}"))
+    }
+}
+
+/// Creates `path` (never overwriting) and writes `body`; true when cancel removed it again.
+fn write_new(path: &Path, body: &str) -> Result<bool, CliError> {
+    if runtime::cancel_requested() {
+        return Ok(true);
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| io_error(path, &e))?;
+    let wrote = file.write_all(body.as_bytes()).and_then(|()| file.flush());
+    let cancel = runtime::cancel_requested();
+    if wrote.is_err() || cancel {
+        remove_created(path, &file);
+    }
+    wrote.map_err(|e| io_error(path, &e))?;
+    Ok(cancel)
+}
+
+pub struct Delivery<'a> {
+    pub format: Format,
+    pub color: bool,
+    pub output: Option<&'a Path>,
+}
+
+/// Plain delivery to `out` (no colour, no file); invocation errors are printed to `err` as text.
 pub fn emit(report: &Report, format: Format, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    if report.demo_verdict.state == State::Cancelled {
+    let plain = Delivery {
+        format,
+        color: false,
+        output: None,
+    };
+    deliver(report, &plain, out, err).unwrap_or_else(|e| {
+        e.print(false, err);
+        EXIT_INVALID
+    })
+}
+
+/// Delivers the report to `output` or `out`; a cancelled run prints nothing there and one line to `err`.
+pub fn deliver(
+    report: &Report,
+    d: &Delivery,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, CliError> {
+    let Delivery {
+        format,
+        color,
+        output,
+    } = *d;
+    let replayed = report.replay.is_some();
+    if !replayed && report.demo_verdict.state == State::Cancelled {
         let skipped = report
             .matrix
             .cells
             .iter()
             .filter(|c| c.status == CheckStatus::Cancelled)
             .count();
-        let _ = writeln!(err, "cancelled; {skipped} cells not run");
-        return report.process_exit_code;
+        cancelled(skipped, err);
+        return Ok(report.process_exit_code);
     }
-    let body = match format {
-        Format::Json => render::json(report),
-        Format::Text => render::text(report),
+    let body = match (format, &report.replay) {
+        (Format::Json, _) => render::json(report),
+        (Format::Text, None) => render::text_with(report, color),
+        (Format::Text, Some(r)) => replay::banner(r) + &render::text_with(report, color),
     };
-    match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => report.process_exit_code,
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => report.process_exit_code,
-        Err(e) => {
-            let _ = writeln!(err, "error: cannot write report: {e}");
-            EXIT_INVALID
+    // A replay exits 0 whatever the stored run concluded.
+    let code = if replayed {
+        0
+    } else {
+        report.process_exit_code
+    };
+    if let Some(path) = output {
+        if write_new(path, &body)? {
+            cancelled(0, err);
+            return Ok(130);
         }
+        return Ok(code);
+    }
+    match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(code),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(code),
+        Err(e) => Err(CliError::new(
+            ErrorCode::IoError,
+            format!("cannot write report: {e}"),
+        )),
     }
 }
 
-fn source(args: &DemoArgs) -> Result<FixtureSource, FixtureError> {
+fn source(args: &DemoArgs) -> Result<FixtureSource, CliError> {
     match &args.fixture_dir {
         None => Ok(FixtureSource::Embedded),
-        Some(_) if args.runtime != RuntimeArg::Native => Err(FixtureError(
-            "--fixture-dir is native-only: python and typescript run only the bundled controlled fixtures".into(),
+        Some(_) if args.runtime != RuntimeArg::Native => Err(CliError::new(
+            ErrorCode::ConflictingArguments,
+            "--fixture-dir is native-only: python and typescript run only the bundled controlled fixtures",
         )),
-        Some(path) => FixtureSource::directory(path),
+        Some(path) => Ok(FixtureSource::directory(path)?),
     }
+}
+
+/// Colour needs a terminal stdout (a file is never coloured), no `--no-color` and no non-empty `NO_COLOR`.
+pub fn color_for(args: &DemoArgs, stdout_is_terminal: bool, no_color_env: Option<&OsStr>) -> bool {
+    render::use_color(
+        stdout_is_terminal && args.output.is_none(),
+        args.no_color,
+        no_color_env,
+    )
+}
+
+pub fn execute(args: &DemoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, CliError> {
+    if let Some(path) = &args.output
+        && fs::symlink_metadata(path).is_ok()
+    {
+        return Err(io_error(path, &ErrorKind::AlreadyExists.into()));
+    }
+    let report = match &args.replay {
+        Some(path) => replay::load(path)?,
+        None => demo::run_in(&args.options(), &source(args)?)?,
+    };
+    let color = color_for(
+        args,
+        io::stdout().is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
+    let delivery = Delivery {
+        format: args.format(),
+        color,
+        output: args.output.as_deref(),
+    };
+    deliver(&report, &delivery, out, err)
 }
 
 pub fn run() -> ExitCode {
     runtime::cancel_install();
-    let cli = match Cli::try_parse() {
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
+    let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
-        Err(e) => {
-            let code = if e.use_stderr() { EXIT_INVALID } else { 0 };
+        Err(e) if !e.use_stderr() => {
             let _ = e.print();
-            return ExitCode::from(code);
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            CliError::from_clap(&e).print(cli::wants_json(&argv), &mut err);
+            return ExitCode::from(EXIT_INVALID);
         }
     };
     let Command::Demo(args) = cli.command;
-    let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
-    ExitCode::from(
-        match source(&args).and_then(|s| demo::run_in(&args.options(), &s)) {
-            Ok(report) => emit(&report, args.format(), &mut out, &mut err),
-            Err(e) => {
-                let _ = writeln!(err, "error: {e}");
-                EXIT_INVALID
-            }
-        },
-    )
+    ExitCode::from(execute(&args, &mut out, &mut err).unwrap_or_else(|e| {
+        e.print(args.format() == Format::Json, &mut err);
+        EXIT_INVALID
+    }))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_new_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        fs::write(&path, b"keep").unwrap();
+        let e = write_new(&path, "new").unwrap_err();
+        assert_eq!(e.code, ErrorCode::OutputExists);
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_file(&path).unwrap();
+        assert!(!write_new(&path, "new").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn remove_created_spares_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let mine = File::create_new(&path).unwrap();
+        remove_created(&path, &mine);
+        assert!(!path.exists(), "own file is removed");
+        let mine = File::create_new(&path).unwrap();
+        fs::rename(&path, dir.path().join("moved")).unwrap();
+        fs::write(&path, b"other").unwrap();
+        remove_created(&path, &mine);
+        assert_eq!(fs::read(&path).unwrap(), b"other", "another file survives");
+    }
 }

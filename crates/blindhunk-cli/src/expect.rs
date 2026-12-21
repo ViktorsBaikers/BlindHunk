@@ -100,14 +100,14 @@ pub fn compare(
     stages: &[Stage],
 ) -> Result<Comparison, FixtureError> {
     let mut file: ExpectedFile = toml::from_str(&expected.text)
-        .map_err(|e| FixtureError(format!("{}: {e}", expected.path)))?;
+        .map_err(|e| FixtureError::new(format!("{}: {e}", expected.path)))?;
     if let Some(bad) = file
         .stages
         .iter()
         .filter_map(|w| w.variant.as_deref())
         .find(|v| !variants.iter().any(|known| known == v))
     {
-        return Err(FixtureError(format!(
+        return Err(FixtureError::new(format!(
             "{}: unknown variant `{bad}`",
             expected.path
         )));
@@ -117,7 +117,7 @@ pub fn compare(
         .iter()
         .find(|w| !StageKind::ALL.iter().any(|k| k.name() == w.stage))
     {
-        return Err(FixtureError(format!(
+        return Err(FixtureError::new(format!(
             "{}: unknown stage `{}`",
             expected.path, bad.stage
         )));
@@ -126,7 +126,7 @@ pub fn compare(
         .retain(|w| w.variant.as_deref().unwrap_or("standard") == variant);
     for (i, w) in file.stages.iter().enumerate() {
         if file.stages[..i].iter().any(|p| p.stage == w.stage) {
-            return Err(FixtureError(format!(
+            return Err(FixtureError::new(format!(
                 "{}: duplicate expectation for stage `{}` in variant `{variant}`",
                 expected.path, w.stage
             )));

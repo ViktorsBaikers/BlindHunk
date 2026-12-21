@@ -8,6 +8,8 @@ use clap::ValueEnum;
 
 use self::analyze::{Changes, Evidence, Probed};
 use crate::expect;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::fixture::{self, Fixture, FixtureError, FixtureSource, Source};
 use crate::runtime::{self, ProbeResult, Runtime};
 
@@ -73,7 +75,7 @@ fn check_rollback_work(fixture: &Fixture) -> Result<(), FixtureError> {
         let changed = fixture.production(name);
         let count = diff::unit_count(fixture.production("base"), changed);
         if count > fixture::MAX_ENTRIES {
-            return Err(FixtureError(format!(
+            return Err(FixtureError::new(format!(
                 "more than {} rollback units between base and {name}",
                 fixture::MAX_ENTRIES
             )));
@@ -82,7 +84,7 @@ fn check_rollback_work(fixture: &Fixture) -> Result<(), FixtureError> {
         bytes += count * changed.text.len();
     }
     if units * fixture.probe_args.len() > MAX_PROBE_WORK || bytes > MAX_UNIT_BYTES {
-        return Err(FixtureError(format!(
+        return Err(FixtureError::new(format!(
             "rollback units ({units}) x probe inputs ({}) exceed the {MAX_PROBE_WORK} work or {} MiB copy limit",
             fixture.probe_args.len(),
             MAX_UNIT_BYTES >> 20
@@ -91,12 +93,20 @@ fn check_rollback_work(fixture: &Fixture) -> Result<(), FixtureError> {
     Ok(())
 }
 
+static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Demo runs started by this process; lets tests prove a replay never executes one.
+pub fn executions() -> usize {
+    EXECUTIONS.load(Ordering::Relaxed)
+}
+
 pub fn run_with(
     rt: &dyn Runtime,
     fixture: &Fixture,
     expected: &Source,
     opts: &Options,
 ) -> Result<Report, FixtureError> {
+    EXECUTIONS.fetch_add(1, Ordering::Relaxed);
     check_rollback_work(fixture)?;
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -222,7 +232,7 @@ pub fn run_with(
 }
 
 /// RFC 3339 UTC from Unix seconds (Hinnant's civil-from-days).
-fn rfc3339(secs: u64) -> String {
+pub(crate) fn rfc3339(secs: u64) -> String {
     let z = (secs / 86_400) as i64 + 719_468;
     let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;

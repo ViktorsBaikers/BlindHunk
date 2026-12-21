@@ -432,18 +432,43 @@ fn fixture_dir_rejects_unsafe_entries() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{needle}: {err}");
         assert!(out.stdout.is_empty(), "{needle}");
+        let e = error_json(&out);
+        assert_eq!(e["code"], "invalid_fixture", "{needle}: {err}");
         assert!(
-            err.starts_with("error:") && err.contains(needle),
+            e["message"].as_str().unwrap().contains(needle),
             "{needle}: {err}"
         );
     }
     let missing = demo_dir(Path::new("/nonexistent/blindhunk-fixture"), &[]);
     assert_eq!(missing.status.code(), Some(3));
-    let err = String::from_utf8_lossy(&missing.stderr);
+    let e = error_json(&missing);
+    let message = e["message"].as_str().unwrap();
+    assert_eq!(e["code"], "invalid_fixture");
     assert!(
-        err.starts_with("error: fixture directory") && err.contains("No such file"),
-        "{err}"
+        message.starts_with("fixture directory") && message.contains("No such file"),
+        "{message}"
     );
+}
+
+/// The `error` object of a JSON-mode invocation error (stderr is exactly that one object).
+fn error_json(out: &Output) -> serde_json::Value {
+    let v: serde_json::Value = serde_json::from_slice(&out.stderr).expect("stderr is JSON");
+    assert_eq!(v.as_object().unwrap().len(), 1, "{v}");
+    v["error"].clone()
+}
+
+#[test]
+fn unknown_variant_is_a_typed_fixture_error() {
+    use blindhunk_cli::fixture::{self, FixtureErrorKind, FixtureSource};
+    use blindhunk_core::report::RuntimeKind;
+    let e = fixture::load(
+        RuntimeKind::NativeBuiltin,
+        "ghost",
+        &FixtureSource::Embedded,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, FixtureErrorKind::UnknownVariant);
+    assert!(e.message.contains("unknown variant `ghost`"), "{e}");
 }
 
 #[test]

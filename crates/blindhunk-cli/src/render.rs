@@ -1,6 +1,5 @@
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
-use std::io::IsTerminal;
 
 use blindhunk_core::report::{CheckStatus, Finding, Report};
 use serde::Serialize;
@@ -114,16 +113,6 @@ fn finding(out: &mut Out, f: &Finding) {
     }
     let argv: Vec<String> = f.reproduce.argv.iter().map(|a| shell_word(a)).collect();
     let _ = writeln!(out, "    reproduce: {}", argv.join(" "));
-}
-
-pub fn text(report: &Report) -> String {
-    // shortcut: --no-color is read from process args because emit() does not pass it; thread it through lib.rs when that file is in scope.
-    let flag = std::env::args_os().any(|a| a == "--no-color");
-    let env = std::env::var_os("NO_COLOR");
-    text_with(
-        report,
-        use_color(std::io::stdout().is_terminal(), flag, env.as_deref()),
-    )
 }
 
 pub fn text_with(report: &Report, color: bool) -> String {
