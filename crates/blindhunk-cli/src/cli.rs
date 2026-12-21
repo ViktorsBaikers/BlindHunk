@@ -88,63 +88,66 @@ impl ErrorCode {
         self == Self::StoreBusy
     }
 
-    /// `command` is the failing subcommand when it is not the demo, so the remedy points at its help.
+    /// `command` is the failing subcommand when it is not the demo; the remedy names that command.
     fn remedy(self, command: Option<&str>) -> &'static str {
-        if command == Some("snapshot") {
-            match self {
-                Self::InvalidArgument => {
-                    return "`blindhunk snapshot --help` lists the accepted values and flags";
-                }
-                Self::ConflictingArguments => {
-                    return "drop one of the conflicting options; see `blindhunk snapshot --help`";
-                }
-                Self::IoError => return "check that the path exists and is readable",
-                _ => {}
+        match (command, self) {
+            (Some("snapshot"), Self::InvalidArgument) => {
+                "`blindhunk snapshot --help` lists the accepted values and flags"
             }
-        }
-        if command == Some("cache") {
-            match self {
-                Self::InvalidArgument => {
-                    return "`blindhunk cache stats` lists the root IDs and aliases; `blindhunk cache --help` lists the flags";
-                }
-                Self::ConflictingArguments => {
-                    return "drop one of the conflicting options; see `blindhunk cache --help`";
-                }
-                Self::StoreError => {
-                    return "run `blindhunk cache repair` if the message names a damaged cache database; otherwise fix the store path or file it names";
-                }
-                Self::StoreBusy => {
-                    return "retry the `blindhunk cache` command when the other blindhunk process using the store has finished";
-                }
-                _ => {}
+            (Some("snapshot"), Self::ConflictingArguments) => {
+                "drop one of the conflicting options; see `blindhunk snapshot --help`"
             }
-        }
-        if command == Some("data") {
-            match self {
-                Self::InvalidArgument => {
-                    return "`blindhunk cache stats` lists the root IDs and aliases; `blindhunk data --help` lists the flags";
-                }
-                Self::ConflictingArguments => {
-                    return "drop one of the conflicting options; see `blindhunk data --help`";
-                }
-                Self::OutputExists => {
-                    return "choose a path that does not exist; `blindhunk data export` never overwrites files";
-                }
-                Self::IoError => {
-                    return "check that the output directory exists and is writable, then rerun `blindhunk data export`";
-                }
-                Self::AmbiguousRoot => {
-                    return "pass a full root ID from `details.root_ids` as `--root` to `blindhunk data`";
-                }
-                Self::StoreError => {
-                    return "fix the store path or file named in the message, then rerun the `blindhunk data` command";
-                }
-                Self::StoreBusy => {
-                    return "retry the `blindhunk data` command when the other blindhunk process using the store has finished";
-                }
-                _ => {}
+            (Some("snapshot"), Self::IoError) => "check that the path exists and is readable",
+            (Some("snapshot"), Self::UnknownTaskStart) => {
+                "pick one of the IDs in `details.task_start_ids` and rerun `blindhunk snapshot`"
             }
+            (Some("snapshot"), Self::StoreError) => {
+                "fix the store path or file named in the message, then rerun `blindhunk snapshot`"
+            }
+            (Some("snapshot"), Self::StoreBusy) => {
+                "retry the `blindhunk snapshot` command when the other blindhunk process using the store has finished"
+            }
+            (Some("cache"), Self::InvalidArgument) => {
+                "`blindhunk cache stats` lists the root IDs and aliases; `blindhunk cache --help` lists the flags"
+            }
+            (Some("cache"), Self::ConflictingArguments) => {
+                "drop one of the conflicting options; see `blindhunk cache --help`"
+            }
+            (Some("cache"), Self::AmbiguousRoot) => {
+                "pass a full root ID from `details.root_ids` as `--root` to `blindhunk cache`"
+            }
+            (Some("cache"), Self::StoreError) => {
+                "run `blindhunk cache repair` if the message names a damaged cache database; otherwise fix the store path or file it names"
+            }
+            (Some("cache"), Self::StoreBusy) => {
+                "retry the `blindhunk cache` command when the other blindhunk process using the store has finished"
+            }
+            (Some("data"), Self::InvalidArgument) => {
+                "`blindhunk cache stats` lists the root IDs and aliases; `blindhunk data --help` lists the flags"
+            }
+            (Some("data"), Self::ConflictingArguments) => {
+                "drop one of the conflicting options; see `blindhunk data --help`"
+            }
+            (Some("data"), Self::OutputExists) => {
+                "choose a path that does not exist; `blindhunk data export` never overwrites files"
+            }
+            (Some("data"), Self::IoError) => {
+                "check that the output directory exists and is writable, then rerun `blindhunk data export`"
+            }
+            (Some("data"), Self::AmbiguousRoot) => {
+                "pass a full root ID from `details.root_ids` as `--root` to `blindhunk data`"
+            }
+            (Some("data"), Self::StoreError) => {
+                "fix the store path or file named in the message, then rerun the `blindhunk data` command"
+            }
+            (Some("data"), Self::StoreBusy) => {
+                "retry the `blindhunk data` command when the other blindhunk process using the store has finished"
+            }
+            _ => self.default_remedy(),
         }
+    }
+
+    fn default_remedy(self) -> &'static str {
         match self {
             Self::InvalidArgument => "`blindhunk demo --help` lists the accepted values and flags",
             Self::UnknownArgument => "run `blindhunk --help` for the available flags and commands",
@@ -627,5 +630,39 @@ impl DemoArgs {
             stages,
             variant: self.variant.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErrorCode::*;
+
+    #[test]
+    fn remedies_name_their_own_command() {
+        for (command, code, text) in [
+            ("snapshot", StoreError, "rerun `blindhunk snapshot`"),
+            (
+                "snapshot",
+                StoreBusy,
+                "retry the `blindhunk snapshot` command",
+            ),
+            ("snapshot", UnknownTaskStart, "rerun `blindhunk snapshot`"),
+            ("cache", AmbiguousRoot, "to `blindhunk cache`"),
+            ("cache", StoreBusy, "retry the `blindhunk cache` command"),
+            ("data", AmbiguousRoot, "to `blindhunk data`"),
+            ("data", StoreError, "rerun the `blindhunk data` command"),
+        ] {
+            let remedy = code.remedy(Some(command));
+            assert!(remedy.contains(text), "{command} {code:?}: {remedy}");
+        }
+        // The demo and an unknown command keep the generic wording.
+        assert_eq!(
+            StoreError.remedy(None),
+            "fix the store path or file named in the message, then rerun"
+        );
+        assert_eq!(
+            AmbiguousRoot.remedy(None),
+            "pass a full root ID from `details.root_ids`"
+        );
     }
 }

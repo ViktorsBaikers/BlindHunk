@@ -283,6 +283,29 @@ fn export_archive_and_store_hold_no_secrets() {
         paths.contains(&".env"),
         "{paths:?}: the scan must cover a captured .env"
     );
+    // Digests leave the store keyed: the plain BLAKE3 of an untracked `.env` could be confirmed by a
+    // guess, so the archive carries BLAKE3-keyed(store key, "task-start\0" || stored digest) instead.
+    let dotenv = task_starts[0]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == ".env")
+        .unwrap();
+    let plain = blake3::hash(b"TOKEN=DOTENV_SECRET_BYTES\n")
+        .to_hex()
+        .to_string();
+    let store_key: [u8; 32] = fs::read(w.home.join("data/key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let mut keyed = blake3::Hasher::new_keyed(&store_key);
+    keyed.update(b"task-start\0").update(plain.as_bytes());
+    assert_ne!(dotenv["digest"], plain.as_str(), "{dotenv}");
+    assert_eq!(
+        dotenv["digest"],
+        keyed.finalize().to_hex().as_str(),
+        "{dotenv}"
+    );
     // The redacted forms survive as evidence the run is there.
     let manifest = &r["runs"][0]["manifest"];
     assert_eq!(manifest["argv"][3], "[REDACTED]", "{manifest}");

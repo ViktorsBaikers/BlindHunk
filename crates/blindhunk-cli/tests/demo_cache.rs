@@ -816,3 +816,40 @@ fn python_runner_disables_plugin_autoload() {
     rt.run_suite(&fx, fx.production("base"), fx.suite("old"));
     assert_eq!(fs::read_to_string(seen).unwrap(), "autoload=1\n");
 }
+
+/// A non-UTF-8 `--output` name once panicked the demo (exit 101, no report) while it recorded argv.
+#[test]
+fn non_utf8_output_name_still_reports_and_records_history() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = scratch();
+    let output = s
+        .home
+        .parent()
+        .unwrap()
+        .join(std::ffi::OsStr::from_bytes(b"report-\xff\xfe.json"));
+    let out = Command::new(BIN)
+        .args([
+            "demo",
+            "--runtime",
+            "native",
+            "--format",
+            "json",
+            "--fixture-dir",
+        ])
+        .arg(&s.copy)
+        .arg("--output")
+        .arg(&output)
+        .env("BLINDHUNK_HOME", &s.home)
+        .output()
+        .unwrap();
+    assert!(out.status.code().is_some_and(|c| c <= 1), "{out:?}");
+    let report: Report = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+    let runs: i64 = history_db(&s.home, &s.copy)
+        .query_row(
+            "SELECT COUNT(*) FROM runs WHERE run_id = ?1",
+            [&report.run.run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(runs, 1);
+}

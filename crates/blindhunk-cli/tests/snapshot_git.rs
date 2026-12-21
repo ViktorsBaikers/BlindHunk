@@ -747,3 +747,99 @@ fn hostile_gitdir_files_do_not_distrust_the_system() {
         assert!(!marker.exists());
     }
 }
+
+/// A git older than 2.44 ignores `GIT_NO_LAZY_FETCH`: simulated by a wrapper that strips it. The
+/// partial-clone remote of the hostile repository must still not run its `core.sshCommand`.
+#[test]
+fn lazy_fetch_never_runs_the_repository_ssh_command() {
+    let r = GitRepo::new();
+    r.write("src/lib.rs", "v1\n");
+    r.commit_all("base");
+    let marker = r.tmp.path().join("ssh-ran");
+    let missing = "1234567890123456789012345678901234567890";
+    r.git(&["config", "core.repositoryformatversion", "1"]);
+    r.git(&["config", "extensions.partialClone", "origin"]);
+    r.git(&["config", "remote.origin.url", "ssh://x/y"]);
+    r.git(&[
+        "config",
+        "core.sshCommand",
+        &format!("touch {} #", marker.display()),
+    ]);
+    r.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{missing},src/missing.rs"),
+    ]);
+    // Control: the repository is armed, a plain git lazily fetches and runs the command.
+    let armed = r
+        .command()
+        .args(["cat-file", "-s", missing])
+        .output()
+        .unwrap();
+    assert!(marker.exists(), "control did not fire: {armed:?}");
+    fs::remove_file(&marker).unwrap();
+
+    let real = real_git_dir();
+    let wrapper = stub_git(&format!(
+        "unset GIT_NO_LAZY_FETCH\nexec {}/git \"$@\"",
+        real.display()
+    ));
+    let path = std::env::join_paths([wrapper.path(), real.as_path()]).unwrap();
+    let out = run_blindhunk_env(
+        &["snapshot", "--staged", "--format", "json"],
+        &r.dir,
+        &[("PATH", std::path::Path::new(&path))],
+    );
+    assert!(!marker.exists(), "the repository's sshCommand ran: {out:?}");
+}
+
+/// `.git` or `commondir` that is a FIFO or oversized is refused promptly, never read unbounded.
+#[test]
+fn hostile_gitdir_files_are_refused_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let real = real_git_dir();
+
+    let fifo = root.join("fifo");
+    fs::create_dir_all(fifo.join("gd")).unwrap();
+    fs::write(fifo.join("gd/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(fifo.join("gd/commondir"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    fs::write(
+        fifo.join(".git"),
+        format!("gitdir: {}\n", fifo.join("gd").display()),
+    )
+    .unwrap();
+
+    let huge = root.join("huge");
+    fs::create_dir(&huge).unwrap();
+    fs::write(
+        huge.join(".git"),
+        format!("gitdir: /{}\n", "x".repeat(8192)),
+    )
+    .unwrap();
+
+    for dir in [&fifo, &huge] {
+        let start = Instant::now();
+        let out = run_blindhunk_env(
+            &["snapshot", "--format", "json"],
+            dir,
+            &[("PATH", real.as_path())],
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "{dir:?}"
+        );
+        assert_eq!(out.status.code(), Some(3), "{dir:?}: {out:?}");
+        let e = support::error_of(&out);
+        assert_eq!(e["code"], "git_failed", "{dir:?}: {e}");
+        assert!(
+            e["message"].as_str().unwrap().contains("at most 4 KiB"),
+            "{e}"
+        );
+    }
+}

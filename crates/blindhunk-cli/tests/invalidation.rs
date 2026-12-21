@@ -495,6 +495,12 @@ fn key_covers_every_req008_field() {
         ..c.clone()
     };
     variants.push(("version", key_of(&version, &inputs(), &base_snap)));
+    let mut reclassified = dir_snap();
+    reclassified.record.classification_version = "v2".into();
+    variants.push((
+        "classification version",
+        key_of(&c, &inputs(), &reclassified),
+    ));
 
     // Matched tuples: content and mode of a declared path; unknown digests: any unknown file.
     fs::write(root.join("src/main.rs"), "fn main() { 1 }\n").unwrap();

@@ -2,6 +2,10 @@
 //!
 //! Only run manifests and task-start digests leave the store. The per-store key, cache payloads and
 //! canonical root paths never do, and every string passes through the history redaction again.
+//!
+//! A task-start entry `digest` is not the file's plain BLAKE3, which anyone could confirm for a
+//! guessable file such as `.env`: it is `BLAKE3-keyed(store key, "task-start\0" || stored digest)`
+//! in hex, so it still tells two entries of this store apart but can be checked only with the key.
 
 use super::redact::{redact_argv, redact_json};
 use super::{Location, RootError, StoreError, db_err, discover_in, open_readonly, select};
@@ -46,7 +50,7 @@ pub fn export(
     let mut roots = Vec::with_capacity(found.len());
     for f in found {
         let (runs, task_starts) = match &f.data {
-            Some(dir) => read_history(&dir.join("history.sqlite"))?,
+            Some(dir) => read_history(&dir.join("history.sqlite"), location)?,
             None => Default::default(),
         };
         roots.push(ExportRoot {
@@ -63,11 +67,33 @@ pub fn export(
     })
 }
 
-fn read_history(db: &Path) -> Result<(Vec<Value>, Vec<Value>), StoreError> {
+fn read_history(db: &Path, location: &Location) -> Result<(Vec<Value>, Vec<Value>), StoreError> {
     let Some(conn) = open_readonly(db)? else {
         return Ok(Default::default());
     };
-    Ok((runs(&conn, db)?, task_starts(&conn, db)?))
+    Ok((runs(&conn, db)?, task_starts(&conn, db, location)?))
+}
+
+fn store_key(location: &Location) -> Result<[u8; 32], StoreError> {
+    let path = location.data.join("key");
+    std::fs::read(&path)
+        .map_err(|e| StoreError::io(&path, &e))?
+        .try_into()
+        .map_err(|_| StoreError::Store(format!("{} is not a 32-byte key", path.display())))
+}
+
+/// Replaces every entry `digest` with its keyed form (see the module note).
+fn rekey_digests(entries: &mut Value, key: &[u8; 32]) {
+    let Some(entries) = entries.as_array_mut() else {
+        return;
+    };
+    for digest in entries.iter_mut().filter_map(|e| e.get_mut("digest")) {
+        if let Some(plain) = digest.as_str() {
+            let mut h = blake3::Hasher::new_keyed(key);
+            h.update(b"task-start\0").update(plain.as_bytes());
+            *digest = Value::from(h.finalize().to_hex().to_string());
+        }
+    }
 }
 
 fn parse(db: &Path, what: &str, id: &str, text: &str) -> Result<Value, StoreError> {
@@ -137,7 +163,11 @@ fn runs(conn: &Connection, db: &Path) -> Result<Vec<Value>, StoreError> {
     Ok(out)
 }
 
-fn task_starts(conn: &Connection, db: &Path) -> Result<Vec<Value>, StoreError> {
+fn task_starts(
+    conn: &Connection,
+    db: &Path,
+    location: &Location,
+) -> Result<Vec<Value>, StoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT task_start_id, worktree_id, captured_at, classification_version, entries \
@@ -156,10 +186,16 @@ fn task_starts(conn: &Connection, db: &Path) -> Result<Vec<Value>, StoreError> {
         })
         .map_err(|e| db_err(db, e))?;
     let mut out = Vec::new();
+    let mut key = None;
     for row in rows {
         let (id, worktree_id, captured_at, classification_version, entries) =
             row.map_err(|e| db_err(db, e))?;
-        let entries = parse(db, "task-start record", &id, &entries)?;
+        let mut entries = parse(db, "task-start record", &id, &entries)?;
+        let key = match key {
+            Some(key) => key,
+            None => *key.insert(store_key(location)?),
+        };
+        rekey_digests(&mut entries, &key);
         let mut ts = json!({
             "task_start_id": id,
             "worktree_id": worktree_id,

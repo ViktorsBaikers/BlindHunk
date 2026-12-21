@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 /// Wall-clock limit per git invocation.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+const PROTOCOLS: [&str; 6] = ["ssh", "git", "http", "https", "file", "ext"];
 /// Cap on buffered listings; the `cat-file --batch` stream is capped per object instead.
 pub const MAX_LISTING_BYTES: usize = 512 * 1024 * 1024;
 /// Largest blob whose bytes are read (EDGE-006).
@@ -44,7 +45,7 @@ pub enum GitError {
 impl fmt::Display for GitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable => f.write_str("git unavailable"),
+            Self::Unavailable => f.write_str("no usable git 2.44 or newer on PATH"),
             Self::TimedOut(args) => write!(f, "git timed out after 120 s: {args}"),
             Self::Protocol(why) => write!(f, "git protocol error: {why}"),
             Self::Failed { args, code, stderr } => {
@@ -276,27 +277,69 @@ pub struct Git {
     path: OsString,
 }
 
+/// Longest `.git`, `commondir` or `gitdir` file read: real ones hold one path line.
+const MAX_GITDIR_FILE: u64 = 4096;
+
+/// The bytes of a small regular file, `None` when it does not exist. A FIFO, a device, a file over
+/// 4 KiB or any other failure is an error: the repository is refused rather than read unbounded or
+/// waited on (`O_NONBLOCK` keeps even the open of a FIFO from blocking).
+fn read_gitdir_file(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let refuse = |why: &str| protocol(format!("{} is {why}", path.display()));
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(GitError::Io(e)),
+    };
+    let meta = file.metadata().map_err(GitError::Io)?;
+    if !meta.is_file() || meta.len() > MAX_GITDIR_FILE {
+        return Err(refuse("not a regular file of at most 4 KiB"));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_GITDIR_FILE + 1)
+        .read_to_end(&mut buf)
+        .map_err(GitError::Io)?;
+    if buf.len() as u64 > MAX_GITDIR_FILE {
+        return Err(refuse("not a regular file of at most 4 KiB"));
+    }
+    Ok(Some(buf))
+}
+
 /// Where `.git` (a file) points: its `gitdir:` target, the common directory that holds, and that
 /// directory's parent, the main work tree a linked worktree or submodule belongs to.
-fn linked_roots(dot_git: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(text) = fs::read_to_string(dot_git) else {
-        return;
+fn linked_roots(dot_git: &Path, out: &mut Vec<PathBuf>) -> Result<(), GitError> {
+    let Some(text) = read_gitdir_file(dot_git)? else {
+        return Ok(());
     };
-    let Some(target) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else {
-        return;
+    let Some(target) = text
+        .split(|b| *b == b'\n')
+        .find_map(|l| l.strip_prefix(b"gitdir:"))
+    else {
+        return Ok(());
     };
     let base = dot_git.parent().unwrap_or(Path::new("/"));
-    let Ok(gitdir) = base.join(target.trim()).canonicalize() else {
-        return;
+    let Ok(gitdir) = base
+        .join(OsStr::from_bytes(target.trim_ascii()))
+        .canonicalize()
+    else {
+        return Ok(());
     };
     // Only a real git directory counts: `gitdir: /` must not distrust the whole system.
     let is_git_dir = |dir: &Path| dir.join("HEAD").is_file();
-    let common = fs::read_to_string(gitdir.join("commondir"))
-        .ok()
-        .and_then(|c| gitdir.join(c.trim()).canonicalize().ok())
-        .unwrap_or_else(|| gitdir.clone());
+    let common = match read_gitdir_file(&gitdir.join("commondir"))? {
+        Some(c) => gitdir
+            .join(OsStr::from_bytes(c.trim_ascii()))
+            .canonicalize()
+            .ok(),
+        None => None,
+    }
+    .unwrap_or_else(|| gitdir.clone());
     if !is_git_dir(&gitdir) || !is_git_dir(&common) {
-        return;
+        return Ok(());
     }
     // Never `/`: a root with no parent is not a work tree.
     out.extend(
@@ -306,13 +349,14 @@ fn linked_roots(dot_git: &Path, out: &mut Vec<PathBuf>) {
             .map(Path::to_owned),
     );
     out.extend([gitdir, common]);
+    Ok(())
 }
 
 /// Directories whose contents are not trusted to supply a program for work on `dir`: the
 /// outermost ancestor holding `.git` (a nested repository, a submodule or a bogus `.git` below it
 /// all count as the outer tree) or `dir` itself, plus the main work tree of any linked worktree
-/// or submodule along the way.
-fn untrusted_roots(dir: &Path) -> Vec<PathBuf> {
+/// or submodule along the way. An unreadable or oversized `.git` file is an error.
+fn untrusted_roots(dir: &Path) -> Result<Vec<PathBuf>, GitError> {
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
     let mut roots = Vec::new();
     let mut outermost = None;
@@ -321,12 +365,12 @@ fn untrusted_roots(dir: &Path) -> Vec<PathBuf> {
         if dot_git.exists() {
             outermost = Some(ancestor);
             if dot_git.is_file() {
-                linked_roots(&dot_git, &mut roots);
+                linked_roots(&dot_git, &mut roots)?;
             }
         }
     }
     roots.push(outermost.unwrap_or(&dir).to_owned());
-    roots
+    Ok(roots)
 }
 
 /// `path` with `.` and `..` resolved by name alone, symlinks untouched.
@@ -366,6 +410,51 @@ fn trusted_git(path: &OsStr, untrusted: &[PathBuf]) -> (Vec<PathBuf>, Option<Pat
     (dirs, found)
 }
 
+/// `GIT_NO_LAZY_FETCH` and the other hardening below need this; older gits would lazily fetch
+/// (and so run `core.sshCommand` of) a partial clone, so they are refused.
+const MIN_GIT: (u32, u32) = (2, 44);
+
+/// `(major, minor)` of `git version 2.47.3` and its vendor-suffixed spellings.
+fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text
+        .trim()
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?
+        .split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor.parse().ok()?))
+}
+
+/// `Unavailable` below 2.44; a `--version` that does not parse is a protocol error (fail closed).
+fn check_version(program: &Path, path: &OsStr) -> Result<(), GitError> {
+    let mut cmd = Command::new(program);
+    cmd.env_clear()
+        .env("PATH", path)
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .arg("--version");
+    let (out, status, _) = supervise(cmd, b"", Duration::from_secs(10), read_capped, "--version")?;
+    let text = String::from_utf8_lossy(&out);
+    match parse_version(&text) {
+        Some(version) if status.success() => {
+            if version < MIN_GIT {
+                return Err(GitError::Unavailable);
+            }
+            Ok(())
+        }
+        _ => Err(protocol(format!(
+            "unreadable `git --version` output {:?}",
+            text.trim()
+        ))),
+    }
+}
+
 impl Git {
     /// Runs every command with `cwd` as its working directory, through the `git` found on a
     /// `PATH` stripped of relative entries and of anything inside the work tree. `Unavailable`
@@ -374,17 +463,20 @@ impl Git {
         let path = std::env::var_os("PATH").unwrap_or_default();
         // The target's trees, and the process's own: `blindhunk snapshot /clean` run from inside
         // a hostile repository must not use that repository's `bin` either.
-        let mut untrusted = untrusted_roots(cwd);
+        let mut untrusted = untrusted_roots(cwd)?;
         if let Ok(process_cwd) = std::env::current_dir() {
-            untrusted.extend(untrusted_roots(&process_cwd));
+            untrusted.extend(untrusted_roots(&process_cwd)?);
         }
         let (dirs, program) = trusted_git(&path, &untrusted);
+        let program = program.ok_or(GitError::Unavailable)?;
+        let path = std::env::join_paths(dirs).unwrap_or_default();
+        check_version(&program, &path)?;
         Ok(Self {
             cwd: cwd.to_owned(),
             hooks: OnceLock::new(),
             timeout: GIT_TIMEOUT,
-            program: program.ok_or(GitError::Unavailable)?.into(),
-            path: std::env::join_paths(dirs).unwrap_or_default(),
+            program: program.into(),
+            path,
         })
     }
 
@@ -420,7 +512,16 @@ impl Git {
             ("GIT_NO_REPLACE_OBJECTS", "1"),
         ]);
         cmd.current_dir(&self.cwd)
-            .args(["--no-pager", "-c", "core.fsmonitor=false", "-c"])
+            .args(["--no-pager", "-c", "core.fsmonitor=false"])
+            // Defence in depth with the >= 2.44 gate: forbid every transport so a lazy fetch cannot
+            // run `core.sshCommand`; per-protocol keys outrank `protocol.allow` in repo config.
+            .args(["-c", "protocol.allow=never"])
+            .args(
+                PROTOCOLS
+                    .iter()
+                    .flat_map(|p| ["-c".to_owned(), format!("protocol.{p}.allow=never")]),
+            )
+            .arg("-c")
             .arg(format!("core.hooksPath={}", self.hooks_path().display()))
             .args(["-c", "core.untrackedCache=false"])
             .args(args);
@@ -934,6 +1035,74 @@ mod tests {
         );
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(Git::new(outside.path()).unwrap().toplevel().unwrap(), None);
+    }
+
+    #[test]
+    fn version_parsing_and_old_git_refusal() {
+        for (text, want) in [
+            ("git version 2.47.3\n", Some((2, 47))),
+            ("git version 2.39.5 (Apple Git-154)\n", Some((2, 39))),
+            ("git version 2.45.0-rc1", Some((2, 45))),
+            ("git version 2.44.0.windows.1", Some((2, 44))),
+            ("git version 10.2", Some((10, 2))),
+            ("", None),
+            ("version 2.47.3", None),
+            ("git version two.1", None),
+            ("git version 2", None),
+        ] {
+            assert_eq!(parse_version(text), want, "{text:?}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let check = |reported: &str| {
+            let stub = script(tmp.path(), "git", &format!("echo '{reported}'"));
+            loop {
+                match check_version(&stub, OsStr::new("/usr/bin")) {
+                    Err(GitError::Io(e)) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    other => break other,
+                }
+            }
+        };
+        assert!(matches!(
+            check("git version 2.43.9"),
+            Err(GitError::Unavailable)
+        ));
+        assert!(matches!(
+            check("git version 1.9.1"),
+            Err(GitError::Unavailable)
+        ));
+        assert!(check("git version 2.44.0").is_ok());
+        assert!(check("git version 3.0.0").is_ok());
+        assert!(matches!(check("not git"), Err(GitError::Protocol(_))));
+        assert!(GitError::Unavailable.to_string().contains("2.44"));
+    }
+
+    #[test]
+    fn every_command_forbids_network_protocols() {
+        let repo = init_repo();
+        let git = Git::new(repo.path()).unwrap();
+        let args: Vec<_> = git
+            .command(&["status".to_owned()])
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args
+            .iter()
+            .position(|a| a == "protocol.allow=never")
+            .unwrap();
+        assert_eq!(args[at - 1], "-c");
+        let out = git.ok(&["config", "--get", "protocol.allow"], b"").unwrap();
+        assert_eq!(out, b"never\n");
+        std::process::Command::new("git")
+            .args(["config", "protocol.ssh.allow", "always"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        let out = git
+            .ok(&["config", "--get", "protocol.ssh.allow"], b"")
+            .unwrap();
+        assert_eq!(out, b"never\n");
     }
 
     #[test]

@@ -94,6 +94,8 @@ pub struct KeyMaterial {
     pub command_template: String,
     pub env_fingerprint: String,
     pub platform: String,
+    /// How files were assigned their classes: another version can move a file between classes.
+    pub classification_version: String,
     pub policy: String,
     pub requirements: String,
     pub seed: u64,
@@ -372,6 +374,7 @@ pub fn key(
         command_template: inputs.command_template.clone(),
         env_fingerprint: inputs.env_fingerprint.clone(),
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        classification_version: record.classification_version.clone(),
         policy: inputs.policy.clone(),
         requirements: inputs.requirements.clone(),
         seed: inputs.seed,

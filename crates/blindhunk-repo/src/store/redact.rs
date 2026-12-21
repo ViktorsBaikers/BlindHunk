@@ -1,11 +1,37 @@
 pub const REDACTED: &str = "[REDACTED]";
 const SECRET_FLAGS: [&str; 4] = ["--password", "--token", "--secret", "--api-key"];
 
+const AUTHORIZATION: &str = "authorization:";
+
 fn is_secret_flag(flag: &str) -> bool {
-    SECRET_FLAGS.contains(&flag.to_ascii_lowercase().as_str())
+    // `-p` only as written: `-P` is another flag in most tools.
+    flag == "-p" || SECRET_FLAGS.contains(&flag.to_ascii_lowercase().as_str())
 }
 
-/// DEC-006: values of `--password|--token|--secret|--api-key` (separate and `=` forms) and URL userinfo.
+fn is_authorization(s: &str) -> bool {
+    s.get(..AUTHORIZATION.len())
+        .is_some_and(|h| h.eq_ignore_ascii_case(AUTHORIZATION))
+}
+
+/// An `Authorization:` header at the start of `arg` or after the `=` of `--header=`, with its value
+/// redacted; the flag is true when the value is the next argument.
+fn redact_header(arg: &str) -> Option<(String, bool)> {
+    let start = if is_authorization(arg) {
+        0
+    } else {
+        arg.split_once('=')
+            .filter(|(_, v)| is_authorization(v))
+            .map(|(flag, _)| flag.len() + 1)?
+    };
+    let end = start + AUTHORIZATION.len();
+    if arg[end..].trim().is_empty() {
+        return Some((arg.to_owned(), true));
+    }
+    Some((format!("{} {REDACTED}", &arg[..end]), false))
+}
+
+/// DEC-006: values of `--password|--token|--secret|--api-key|-p` (separate and `=` forms),
+/// `Authorization:` header values and URL userinfo.
 pub fn redact_argv(argv: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
     let mut value_next = false;
@@ -17,6 +43,9 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
         } else if is_secret_flag(arg) {
             value_next = true;
             out.push(arg.clone());
+        } else if let Some((header, next)) = redact_header(arg) {
+            value_next = next;
+            out.push(header);
         } else {
             match arg.split_once('=') {
                 Some((flag, _)) if is_secret_flag(flag) => out.push(format!("{flag}={REDACTED}")),
@@ -76,7 +105,7 @@ mod tests {
 
     #[test]
     fn dec006_rules_table() {
-        let cases: [(&[&str], &[&str]); 13] = [
+        let cases: [(&[&str], &[&str]); 22] = [
             (
                 &["--token", "--password", "x"],
                 &["--token", "[REDACTED]", "[REDACTED]"],
@@ -105,6 +134,30 @@ mod tests {
             ),
             (&["https://u:p@h"], &["https://[REDACTED]@h"]),
             (&["--token"], &["--token"]),
+            (&["-p", "hunter2", "x"], &["-p", "[REDACTED]", "x"]),
+            (&["-P", "8080"], &["-P", "8080"]),
+            (&["-p"], &["-p"]),
+            (
+                &["-H", "Authorization: Bearer abc"],
+                &["-H", "Authorization: [REDACTED]"],
+            ),
+            (
+                &["--header=authorization:Basic Zm9v"],
+                &["--header=authorization: [REDACTED]"],
+            ),
+            (
+                &["-H", "Authorization:", "Bearer abc", "keep"],
+                &["-H", "Authorization:", "[REDACTED]", "keep"],
+            ),
+            (
+                &["-H", "Content-Type: a", "-H", "X-Authorization: kept"],
+                &["-H", "Content-Type: a", "-H", "X-Authorization: kept"],
+            ),
+            (&["Authorization"], &["Authorization"]),
+            (
+                &["--note=Authorization: x"],
+                &["--note=Authorization: [REDACTED]"],
+            ),
         ];
         for (input, want) in cases {
             assert_eq!(redact_argv(&argv(input)), argv(want), "{input:?}");

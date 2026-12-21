@@ -88,7 +88,7 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `ambiguous_root` | 3 | A root alias matches more than one stored root; `details.root_ids` lists them |
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait; retryable |
-| `git_failed` | 3 | `snapshot` found `git` but a run timed out (120 s), failed or broke the plumbing output format; a missing `git` is not an error (exit 2, `comparison.reason` `git unavailable`) |
+| `git_failed` | 3 | `snapshot` found `git` but a run timed out (120 s), failed or broke the plumbing output format; a missing `git`, or one older than 2.44 (which would lazily fetch from a partial-clone remote of the repository), is not an error (exit 2, `comparison.reason` `git unavailable`) |
 
 ## Local store
 
@@ -102,7 +102,8 @@ absolute path (a relative value is a `store_error` that quotes it). Without it t
 
 `blindhunk data export --output PATH` writes a sanitized JSON archive (`schema_version` `export.v1`) of every run and
 task start, per root; `--root ID|ALIAS` limits it to one root. The archive holds redacted argv, environment
-variable names with keyed hashes of their values, and file digests. It never holds the hash key, cache payloads,
+variable names with keyed hashes of their values, and task-start file digests re-keyed under the store key
+(`BLAKE3-keyed(key, "task-start\0" || stored digest)`, so a plain BLAKE3 of a guessable file such as `.env` cannot be confirmed). It never holds the hash key, cache payloads,
 the roots' stored canonical paths, secret values or file contents; recorded argv keeps whatever paths the user typed.
 The archive is written to a 0600 temporary file and linked to PATH only when complete, so PATH never holds a partial
 archive, and the command never overwrites: an existing PATH (a symlink too, dangling or not) exits 3 `output_exists`

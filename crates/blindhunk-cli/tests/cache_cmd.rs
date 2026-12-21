@@ -956,13 +956,12 @@ fn demo_unusable_store_exits_three_store_error() {
     let error = error_of(&out);
     assert_eq!(error["code"], "store_error");
     assert_eq!(error["retryable"], false);
+    let message = error["message"].as_str().unwrap();
     assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains(home.to_str().unwrap()),
+        message.starts_with("run store could not be opened: "),
         "{error}"
     );
+    assert!(message.contains(home.to_str().unwrap()), "{error}");
     assert!(
         error["remedy"]
             .as_str()

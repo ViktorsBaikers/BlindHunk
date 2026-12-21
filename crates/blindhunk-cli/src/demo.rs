@@ -69,10 +69,12 @@ pub struct Options {
     pub variant: String,
 }
 
-/// Why a run stopped: a bad fixture, or run history that could not be recorded.
+/// Why a run stopped: a bad fixture, a store that could not be opened, or run history that could
+/// not be recorded.
 #[derive(Debug)]
 pub enum RunError {
     Fixture(FixtureError),
+    StoreOpen(StoreError),
     History(StoreError),
 }
 
@@ -86,6 +88,12 @@ impl From<RunError> for CliError {
     fn from(e: RunError) -> Self {
         match e {
             RunError::Fixture(e) => e.into(),
+            RunError::StoreOpen(e) => {
+                let message = format!("run store could not be opened: {e}");
+                let mut error = Self::from(e);
+                error.message = message;
+                error
+            }
             RunError::History(e) => {
                 let message = format!("run history was not recorded: {e}");
                 let mut error = Self::from(e);
@@ -115,7 +123,7 @@ pub fn run_in(opts: &Options, source: &FixtureSource) -> Result<Report, RunError
     match (snapshot, source.root_path()) {
         (Some(snapshot), Some(root)) => {
             let mut dir = Directory::open(snapshot, root.to_path_buf(), &*rt, &fixture, &expected)
-                .map_err(RunError::History)?;
+                .map_err(RunError::StoreOpen)?;
             run_cells(
                 &*rt,
                 &fixture,
@@ -530,7 +538,9 @@ impl Directory {
             session: run_id.to_owned(),
             command: "demo".into(),
             started_at: started_at.to_owned(),
-            argv: std::env::args().collect(),
+            argv: std::env::args_os()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
             env: Vec::new(),
             components,
         };
@@ -656,7 +666,7 @@ pub fn run_with(
     .map_err(|e| match e {
         RunError::Fixture(e) => e,
         // No directory means no store, so history is never written here.
-        RunError::History(e) => FixtureError::new(e.to_string()),
+        RunError::StoreOpen(e) | RunError::History(e) => FixtureError::new(e.to_string()),
     })
 }
 
