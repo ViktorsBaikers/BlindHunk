@@ -1,5 +1,12 @@
 {
   "$defs": {
+    "Backend": {
+      "enum": [
+        "local",
+        "docker"
+      ],
+      "type": "string"
+    },
     "CacheComponent": {
       "properties": {
         "component": {
@@ -72,6 +79,90 @@
         "unavailable"
       ],
       "type": "string"
+    },
+    "Cap": {
+      "enum": [
+        "wall_time",
+        "stdout",
+        "stderr",
+        "scratch_bytes",
+        "scratch_files",
+        "file_size",
+        "memory",
+        "processes",
+        "cpu_time",
+        "cpu_rate",
+        "artifact_count",
+        "artifact_bytes"
+      ],
+      "type": "string"
+    },
+    "CapRecord": {
+      "description": "`limit` is in milliseconds for the time caps `wall_time` and `cpu_time`, a CPU count for\n`cpu_rate`, and bytes or a count for every other cap.",
+      "properties": {
+        "cap": {
+          "$ref": "#/$defs/Cap"
+        },
+        "limit": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/CapStatus"
+        }
+      },
+      "required": [
+        "cap",
+        "limit",
+        "status"
+      ],
+      "type": "object"
+    },
+    "CapStatus": {
+      "enum": [
+        "enforced",
+        "detected",
+        "not_enforced"
+      ],
+      "type": "string"
+    },
+    "CapabilityCheck": {
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/CapabilityRow"
+          },
+          "type": "array"
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "checks",
+        "passed"
+      ],
+      "type": "object"
+    },
+    "CapabilityRow": {
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "detail",
+        "name",
+        "ok"
+      ],
+      "type": "object"
     },
     "Category": {
       "enum": [
@@ -250,9 +341,77 @@
         "ambiguous_oracle",
         "unsupported_platform",
         "cancelled",
-        "internal"
+        "internal",
+        "budget_exhausted",
+        "budget_unobservable",
+        "malformed_output",
+        "refused"
       ],
       "type": "string"
+    },
+    "Execution": {
+      "properties": {
+        "backend": {
+          "$ref": "#/$defs/Backend"
+        },
+        "capability_check": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CapabilityCheck"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "caps": {
+          "items": {
+            "$ref": "#/$defs/CapRecord"
+          },
+          "type": "array"
+        },
+        "containment_note": {
+          "type": "string"
+        },
+        "image": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recovered_runs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "refusals": {
+          "items": {
+            "$ref": "#/$defs/Refusal"
+          },
+          "type": "array"
+        },
+        "residual_risks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tier": {
+          "$ref": "#/$defs/TrustTier"
+        }
+      },
+      "required": [
+        "backend",
+        "capability_check",
+        "caps",
+        "containment_note",
+        "image",
+        "recovered_runs",
+        "refusals",
+        "residual_risks",
+        "tier"
+      ],
+      "type": "object"
     },
     "ExitKind": {
       "enum": [
@@ -675,6 +834,17 @@
           },
           "type": "array"
         },
+        "cap": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Cap"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The budget that ended this observation, when a cap did."
+        },
         "check_id": {
           "type": "string"
         },
@@ -844,6 +1014,38 @@
       ],
       "type": "string"
     },
+    "Refusal": {
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/RefusalCode"
+        },
+        "diagnostics": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "remedy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "diagnostics",
+        "remedy"
+      ],
+      "type": "object"
+    },
+    "RefusalCode": {
+      "enum": [
+        "tier_forbids_execution",
+        "runner_not_approved",
+        "isolation_unavailable",
+        "isolation_required",
+        "unsupported_platform"
+      ],
+      "type": "string"
+    },
     "Repair": {
       "properties": {
         "actions": {
@@ -954,6 +1156,17 @@
         },
         "containment_note": {
           "type": "string"
+        },
+        "execution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Execution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the execution backend enforced or refused; absent for native runs."
         },
         "inputs": {
           "$ref": "#/$defs/Inputs"
@@ -1101,7 +1314,9 @@
     },
     "TrustTier": {
       "enum": [
-        "trusted-local"
+        "inspect",
+        "trusted-local",
+        "isolated"
       ],
       "type": "string"
     },

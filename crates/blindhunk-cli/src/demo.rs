@@ -810,6 +810,7 @@ fn run_cells(
             seed: 0,
             inputs: fixture.inputs(identity),
             cache: dir.map(|d| d.report()),
+            execution: None,
         },
         observations,
         matrix: Matrix { cells },

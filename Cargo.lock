@@ -150,6 +150,7 @@ dependencies = [
  "blake3",
  "blindhunk-core",
  "blindhunk-repo",
+ "blindhunk-runner",
  "clap",
  "jsonschema",
  "libc",
@@ -167,6 +168,7 @@ name = "blindhunk-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "jsonschema",
  "schemars",
  "serde",
  "serde_json",
@@ -182,6 +184,16 @@ dependencies = [
  "libc",
  "rusqlite",
  "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "blindhunk-runner"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

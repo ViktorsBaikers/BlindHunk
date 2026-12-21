@@ -343,9 +343,12 @@ fn zero_tests_never_pass_through_the_verdict() {
 }
 
 #[test]
-fn trust_tier_is_single_valued_and_note_denies_containment() {
+fn trust_tier_has_three_values_and_note_denies_containment() {
     let root = schema();
-    assert_eq!(root["$defs"]["TrustTier"]["enum"], json!(["trusted-local"]));
+    assert_eq!(
+        root["$defs"]["TrustTier"]["enum"],
+        json!(["inspect", "trusted-local", "isolated"])
+    );
     assert_eq!(
         root["$defs"]["Run"]["properties"]["trust_tier"]["$ref"],
         "#/$defs/TrustTier"
@@ -518,5 +521,174 @@ fn m01_report_shape_still_validates() {
     assert!(
         serde_json::from_value::<RunCache>(nullable.take()).is_err(),
         "reason is required"
+    );
+}
+
+#[test]
+fn execution_fields_stay_optional() {
+    let root = schema();
+    assert!(!required_of(&root, "Run").contains(&"execution"));
+    assert!(root["$defs"]["Run"]["properties"]["execution"].is_object());
+    assert!(!required_of(&root, "Observation").contains(&"cap"));
+    assert!(root["$defs"]["Observation"]["properties"]["cap"].is_object());
+    for entity in ["Execution", "CapabilityCheck", "CapabilityRow", "Refusal"] {
+        let fields = root["$defs"][entity]["properties"].as_object().unwrap();
+        let required = required_of(&root, entity);
+        assert!(
+            fields.keys().all(|k| required.contains(&k.as_str())),
+            "{entity} has an optional field"
+        );
+    }
+    let record = required_of(&root, "CapRecord");
+    for field in ["cap", "limit", "status"] {
+        assert!(record.contains(&field), "CapRecord.required lacks {field}");
+    }
+    assert_eq!(
+        root["$defs"]["ErrorClass"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|c| c.starts_with("budget_") || ["malformed_output", "refused"].contains(c))
+            .collect::<Vec<_>>(),
+        [
+            "budget_exhausted",
+            "budget_unobservable",
+            "malformed_output",
+            "refused"
+        ]
+    );
+    assert_eq!(
+        root["$defs"]["Cap"]["enum"],
+        json!([
+            "wall_time",
+            "stdout",
+            "stderr",
+            "scratch_bytes",
+            "scratch_files",
+            "file_size",
+            "memory",
+            "processes",
+            "cpu_time",
+            "cpu_rate",
+            "artifact_count",
+            "artifact_bytes"
+        ])
+    );
+}
+
+fn report_json(tier: &str, execution: Option<Value>, cap: Option<&str>) -> Value {
+    let digest = |p: &str| json!({"path": p, "blake3": "0".repeat(64)});
+    let mut observation =
+        serde_json::to_value(obs(1, 0, Some("budget_exhausted"), "exited", Some(0))).unwrap();
+    if let Some(cap) = cap {
+        observation["cap"] = json!(cap);
+    }
+    let mut run = json!({
+        "run_id": "run-1", "tool_version": "0.1.0", "started_at": "2026-01-01T00:00:00Z",
+        "runtime": "python-pytest", "variant": "standard", "trust_tier": tier,
+        "containment_note": "note", "selected_checks": [], "seed": 0,
+        "inputs": {
+            "identity": "snapshot-v1",
+            "base_production": digest("a"), "candidate_production": digest("b"),
+            "corrected_production": digest("c"), "old_suite": digest("d"),
+            "candidate_suite": digest("e"), "restored_suite": digest("f"),
+            "contracts": [], "requirements": digest("g"),
+        },
+    });
+    if let Some(execution) = execution {
+        run["execution"] = execution;
+    }
+    json!({
+        "schema_version": 1, "run": run, "observations": [observation],
+        "matrix": {"cells": []}, "stages": [], "coverage": [],
+        "expectation": {"source": "s", "matched": true, "mismatches": []},
+        "demo_verdict": {
+            "state": "INCONCLUSIVE", "exit_code": 2, "scope": "s", "mandatory_complete": false,
+            "blocking": [], "unknown_checks": [], "reasons": [], "omissions": []
+        },
+        "process_exit_code": 2,
+    })
+}
+
+#[test]
+fn reports_from_each_tier_and_refusal_validate() {
+    let schema = schema();
+    let validator = jsonschema::draft202012::options().build(&schema).unwrap();
+    let execution = |tier: &str, backend: &str, refusals: Value| {
+        json!({
+            "tier": tier, "backend": backend,
+            "image": if backend == "docker" { json!("docker.io/library/python:3.13-slim@sha256:00") } else { Value::Null },
+            "caps": [
+                {"cap": "wall_time", "limit": 60000, "status": "enforced"},
+                {"cap": "memory", "limit": 2147483648u64, "status": "detected"},
+                {"cap": "processes", "limit": 256, "status": "not_enforced"},
+            ],
+            "capability_check": if backend == "docker" {
+                json!({"passed": true, "checks": [{"name": "docker version", "ok": true, "detail": "29"}]})
+            } else { Value::Null },
+            "containment_note": "note", "refusals": refusals,
+            "residual_risks": ["setsid escape"], "recovered_runs": 0,
+        })
+    };
+    let refusal = json!([{
+        "code": "isolation_required", "remedy": "rerun with --tier isolated",
+        "diagnostics": ["ci_token_present"]
+    }]);
+    let reports = [
+        report_json(
+            "trusted-local",
+            Some(execution("trusted-local", "local", json!([]))),
+            Some("stdout"),
+        ),
+        report_json(
+            "isolated",
+            Some(execution("isolated", "docker", json!([]))),
+            Some("scratch_bytes"),
+        ),
+        report_json(
+            "inspect",
+            Some(execution("inspect", "local", refusal.clone())),
+            None,
+        ),
+        report_json(
+            "trusted-local",
+            Some(execution("trusted-local", "local", refusal)),
+            None,
+        ),
+    ];
+    for value in reports {
+        let errors: Vec<String> = validator
+            .iter_errors(&value)
+            .map(|e| e.to_string())
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let report: blindhunk_core::report::Report = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&report).unwrap(), value, "round trip");
+    }
+    let mut broken = report_json(
+        "isolated",
+        Some(execution("isolated", "docker", json!([]))),
+        None,
+    );
+    broken["run"]["execution"]["refusals"] =
+        json!([{"code": "made_up", "remedy": "r", "diagnostics": []}]);
+    assert!(!validator.is_valid(&broken), "unknown refusal code");
+    let mut broken = report_json(
+        "isolated",
+        Some(execution("isolated", "docker", json!([]))),
+        None,
+    );
+    broken["run"]["execution"]
+        .as_object_mut()
+        .unwrap()
+        .remove("caps");
+    assert!(!validator.is_valid(&broken), "execution requires caps");
+    let mut broken = report_json("sandboxed", None, None);
+    assert!(!validator.is_valid(&broken), "unknown tier");
+    broken["run"]["trust_tier"] = json!("trusted-local");
+    assert!(
+        validator.is_valid(&broken),
+        "no execution, no cap: the M01 shape"
     );
 }

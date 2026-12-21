@@ -91,6 +91,7 @@ pub fn blank(production: &str, suite: Option<&str>, command_template: String) ->
         freshness: Freshness::Fresh,
         runner_version: None,
         remedy: None,
+        cap: None,
     }
 }
 

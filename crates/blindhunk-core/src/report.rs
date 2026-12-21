@@ -1,6 +1,5 @@
+use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
-use schemars::transform::transform_subschemas;
-use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -112,6 +111,10 @@ pub enum ErrorClass {
     UnsupportedPlatform,
     Cancelled,
     Internal,
+    BudgetExhausted,
+    BudgetUnobservable,
+    MalformedOutput,
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -125,7 +128,9 @@ pub enum RuntimeKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum TrustTier {
+    Inspect,
     TrustedLocal,
+    Isolated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -235,6 +240,95 @@ pub struct Run {
     /// Component-cache outcome of a directory-source run; absent for embedded fixtures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<RunCache>,
+    /// What the execution backend enforced or refused; absent for native runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<Execution>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Cap {
+    WallTime,
+    Stdout,
+    Stderr,
+    ScratchBytes,
+    ScratchFiles,
+    FileSize,
+    Memory,
+    Processes,
+    CpuTime,
+    CpuRate,
+    ArtifactCount,
+    ArtifactBytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CapStatus {
+    Enforced,
+    Detected,
+    NotEnforced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    Local,
+    Docker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalCode {
+    TierForbidsExecution,
+    RunnerNotApproved,
+    IsolationUnavailable,
+    IsolationRequired,
+    UnsupportedPlatform,
+}
+
+/// `limit` is in milliseconds for the time caps `wall_time` and `cpu_time`, a CPU count for
+/// `cpu_rate`, and bytes or a count for every other cap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CapRecord {
+    pub cap: Cap,
+    pub limit: u64,
+    pub status: CapStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CapabilityRow {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CapabilityCheck {
+    pub passed: bool,
+    pub checks: Vec<CapabilityRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Refusal {
+    pub code: RefusalCode,
+    pub remedy: String,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Execution {
+    pub tier: TrustTier,
+    pub backend: Backend,
+    #[serde(deserialize_with = "required")]
+    pub image: Option<String>,
+    pub caps: Vec<CapRecord>,
+    #[serde(deserialize_with = "required")]
+    pub capability_check: Option<CapabilityCheck>,
+    pub containment_note: String,
+    pub refusals: Vec<Refusal>,
+    pub residual_risks: Vec<String>,
+    pub recovered_runs: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -336,6 +430,9 @@ pub struct Observation {
     pub runner_version: Option<String>,
     #[serde(deserialize_with = "required")]
     pub remedy: Option<String>,
+    /// The budget that ended this observation, when a cap did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<Cap>,
 }
 
 impl Observation {
@@ -573,20 +670,36 @@ pub fn finding_id(rule: &str, path: &str, symbol: &str, case_id: &str) -> String
     format!("BH-{}", &hasher.finalize().to_hex()[..16])
 }
 
-// Every field is required (nullable fields are `T | null`) except additive optional ones.
-const ADDITIVE_OPTIONAL: [&str; 2] = ["replay", "cache"];
+// Every field is required (nullable fields are `T | null`) except these additive optional
+// (definition, field) pairs; `Report` is the root schema.
+const ADDITIVE_OPTIONAL: [(&str, &str); 4] = [
+    ("Report", "replay"),
+    ("Run", "cache"),
+    ("Run", "execution"),
+    ("Observation", "cap"),
+];
 
-fn require_all_fields(schema: &mut Schema) {
-    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+/// Sets `required` on every object schema; `definition` names the `$defs` entry it belongs to.
+fn require_all_fields(value: &mut Value, definition: &str) {
+    let Value::Object(map) = value else { return };
+    if let Some(props) = map.get("properties").and_then(Value::as_object) {
         let mut required: Vec<&String> = props
             .keys()
-            .filter(|k| !ADDITIVE_OPTIONAL.contains(&k.as_str()))
+            .filter(|k| !ADDITIVE_OPTIONAL.contains(&(definition, k.as_str())))
             .collect();
         required.sort();
         let required = required.into_iter().cloned().map(Value::String).collect();
-        schema.insert("required".into(), Value::Array(required));
+        map.insert("required".into(), Value::Array(required));
     }
-    transform_subschemas(&mut require_all_fields, schema);
+    for (key, child) in map.iter_mut() {
+        if key == "$defs" {
+            for (name, def) in child.as_object_mut().into_iter().flatten() {
+                require_all_fields(def, name);
+            }
+        } else if key != "required" {
+            require_all_fields(child, "");
+        }
+    }
 }
 
 // Rebuilds objects with keys in sorted order so `serde_json/preserve_order` cannot change the bytes.
@@ -605,10 +718,10 @@ fn sorted(value: Value) -> Value {
 /// Deterministic pretty JSON of the report v1 schema, newline terminated.
 pub fn schema_json() -> String {
     let schema = SchemaSettings::draft2020_12()
-        .with_transform(require_all_fields)
         .into_generator()
         .into_root_schema_for::<Report>();
-    let value = serde_json::to_value(&schema).expect("schema serializes");
+    let mut value = serde_json::to_value(&schema).expect("schema serializes");
+    require_all_fields(&mut value, "Report");
     let mut text = serde_json::to_string_pretty(&sorted(value)).expect("schema serializes");
     text.push('\n');
     text
