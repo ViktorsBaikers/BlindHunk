@@ -1,6 +1,8 @@
 use blindhunk_core::report::{Observation, RuntimeKind};
 use serde_json::Value;
 
+#[cfg(unix)]
+use super::runner;
 use super::{ProbeResult, Runtime};
 use crate::fixture::{Fixture, Source};
 
@@ -9,7 +11,9 @@ const KIND: RuntimeKind = RuntimeKind::TypescriptVitest;
 #[derive(Default)]
 pub struct Typescript {
     #[cfg(unix)]
-    runner: std::sync::OnceLock<Result<imp::Runner, String>>,
+    runner: std::sync::OnceLock<Result<imp::Runner, runner::Unavailable>>,
+    #[cfg(unix)]
+    executions: std::sync::Mutex<Option<blindhunk_core::report::Execution>>,
     #[cfg(unix)]
     pinned: Option<imp::Pinned>,
 }
@@ -35,6 +39,20 @@ impl Typescript {
 impl Runtime for Typescript {
     fn kind(&self) -> RuntimeKind {
         KIND
+    }
+
+    fn execution(&self) -> Option<blindhunk_core::report::Execution> {
+        #[cfg(unix)]
+        {
+            self.executions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     fn identity(&self) -> Option<super::RunnerIdentity> {
@@ -76,17 +94,18 @@ impl Runtime for Typescript {
 #[cfg(unix)]
 mod imp {
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::time::Duration;
 
-    use blindhunk_core::report::{ErrorClass, ExitKind, Failure, Observation};
+    use blindhunk_core::report::{ErrorClass, Execution, ExitKind, Failure, Observation};
     use serde_json::Value;
 
     use super::Typescript;
     use crate::fixture::{Fixture, Source};
-    use crate::runtime::runner::{self, Invocation, RunOutcome};
+    use crate::runtime::runner::{self, Invocation, RunOutcome, Unavailable};
     use crate::runtime::{
-        ProbeResult, blank, cancel, cancelled, failed, finish, probe_failed, probe_outputs,
-        unmeasured,
+        ProbeResult, blank, cancel_requested, cancelled, failed, finish, probe_failed,
+        probe_outputs, unmeasured,
     };
 
     pub type Pinned = (PathBuf, PathBuf, Duration);
@@ -152,18 +171,22 @@ mod imp {
         pkg["version"].as_str().map(str::to_owned)
     }
 
-    fn discover(pinned: Option<&Pinned>) -> Result<Runner, String> {
+    fn discover(
+        pinned: Option<&Pinned>,
+        executions: &Mutex<Option<Execution>>,
+    ) -> Result<Runner, Unavailable> {
         let timeout = pinned.map_or(TIMEOUT, |p| p.2);
         let node = match (pinned, env_path("BLINDHUNK_NODE")) {
             (Some((node, ..)), _) => node.clone(),
             (None, Some(node)) => node,
-            (None, None) => node_on_path().ok_or_else(|| remedy("node was not found on PATH"))?,
+            (None, None) => node_on_path()
+                .ok_or_else(|| Unavailable::runner(remedy("node was not found on PATH")))?,
         };
         if !node.is_file() {
-            return Err(remedy(&format!(
+            return Err(Unavailable::runner(remedy(&format!(
                 "node binary {} does not exist",
                 node.display()
-            )));
+            ))));
         }
         let vitest = match (pinned, env_path("BLINDHUNK_VITEST")) {
             (Some((_, vitest, _)), _) => vitest.clone(),
@@ -173,19 +196,19 @@ mod imp {
             }
         };
         if !vitest.join("vitest.mjs").is_file() {
-            return Err(remedy(&format!(
+            return Err(Unavailable::runner(remedy(&format!(
                 "vitest package {} has no vitest.mjs",
                 vitest.display()
-            )));
+            ))));
         }
         let Some(version) = vitest_version(&vitest) else {
-            return Err(remedy(&format!(
+            return Err(Unavailable::runner(remedy(&format!(
                 "vitest package {} has no readable package.json version",
                 vitest.display()
-            )));
+            ))));
         };
-        let work =
-            runner::work_dir().map_err(|e| format!("cannot create a work directory: {e}"))?;
+        let work = runner::work_dir()
+            .map_err(|e| Unavailable::runner(format!("cannot create a work directory: {e}")))?;
         let dir = node.parent().unwrap_or(Path::new("/usr/bin"));
         let outcome = runner::run(&Invocation {
             argv: vec![node.display().to_string(), "--version".into()],
@@ -193,19 +216,26 @@ mod imp {
             cwd: work.path().to_path_buf(),
             timeout,
         })
-        .map_err(|e| remedy(&format!("cannot start {}: {e}", node.display())))?;
-        let node_version = outcome.stdout.trim();
+        .map_err(|e| {
+            Unavailable::runner(remedy(&format!("cannot start {}: {e}", node.display())))
+        })?;
+        runner::note(executions, &outcome);
+        if let Some(blocked) = Unavailable::blocked(&outcome, remedy) {
+            return Err(blocked);
+        }
+        let node_version = runner::hide(outcome.stdout.trim(), outcome.scratch.as_deref());
+        let node_version = node_version.as_str();
         if outcome.exit.kind != ExitKind::Exited || outcome.exit.code != Some(0) {
             let detail = outcome.stderr.lines().last().unwrap_or("no output");
-            return Err(remedy(&format!(
+            return Err(Unavailable::runner(remedy(&format!(
                 "node is not usable at {} ({detail})",
                 node.display()
-            )));
+            ))));
         }
         if !strips_types(node_version) {
-            return Err(remedy(&format!(
+            return Err(Unavailable::runner(remedy(&format!(
                 "node {node_version} cannot run TypeScript probes (needs node 22.18 or newer 22, 24, or 26 and newer)"
-            )));
+            ))));
         }
         Ok(Runner {
             node,
@@ -218,12 +248,12 @@ mod imp {
 
     impl Typescript {
         /// `Err` carries the full remedy; it is printed once per process, on first discovery.
-        fn runner(&self) -> Result<&Runner, &String> {
+        fn runner(&self) -> Result<&Runner, &Unavailable> {
             self.runner
                 .get_or_init(|| {
-                    discover(self.pinned.as_ref()).inspect_err(|r| {
-                        if !cancel::requested() {
-                            eprintln!("error: typescript runner unavailable: {r}");
+                    discover(self.pinned.as_ref(), &self.executions).inspect_err(|r| {
+                        if !cancel_requested() {
+                            eprintln!("error: typescript runner unavailable: {}", r.remedy);
                         }
                     })
                 })
@@ -266,6 +296,7 @@ mod imp {
     }
 
     fn execute(
+        ts: &Typescript,
         run: &Runner,
         work: &Path,
         args: &[String],
@@ -281,6 +312,7 @@ mod imp {
             timeout: run.timeout,
         })
         .map_err(|e| format!("cannot start {}: {e}", run.node.display()))?;
+        runner::note(&ts.executions, &outcome);
         outcome.argv[0] = "{node}".into();
         let vitest = run.vitest.display().to_string();
         for arg in &mut outcome.argv[1..] {
@@ -337,10 +369,11 @@ mod imp {
         let run = match ts.runner() {
             Ok(r) => r,
             Err(r) => {
-                if cancel::requested() {
+                if cancel_requested() {
                     return cancelled(&production.name, Some(&suite.name));
                 }
-                return failed(obs, ErrorClass::RunnerUnavailable, r.clone());
+                obs.cap = r.cap;
+                return failed(obs, r.class, r.remedy.clone());
             }
         };
         obs.runner_version = Some(format!("vitest {}", run.version));
@@ -362,7 +395,7 @@ mod imp {
             "--reporter=json".into(),
             format!("--outputFile={}", report.display()),
         ];
-        let outcome = match execute(run, work.path(), &args, &mut obs) {
+        let outcome = match execute(ts, run, work.path(), &args, &mut obs) {
             Ok(o) => o,
             Err(e) => return failed(obs, ErrorClass::Internal, e),
         };
@@ -438,7 +471,9 @@ mod imp {
             return Some(ErrorClass::Protocol);
         };
         let vitest = vitest.display().to_string();
-        let clean = |s: &str| runner::rewrite(s, work).replace(&vitest, "{vitest}");
+        let scratch = outcome.scratch.as_deref();
+        let clean =
+            |s: &str| runner::rewrite(&runner::hide(s, scratch), work).replace(&vitest, "{vitest}");
         let (mut collection, mut foreign) = (false, false);
         for file in files {
             let Some(cases) = file["assertionResults"].as_array() else {
@@ -458,17 +493,15 @@ mod imp {
                     Some("pending" | "skipped" | "todo") => {}
                     Some("failed") => {
                         obs.tests_failed += 1;
-                        let name = case["fullName"]
-                            .as_str()
-                            .or(case["title"].as_str())
-                            .unwrap_or_default();
+                        let name = case["fullName"].as_str().or(case["title"].as_str());
+                        let name = clean(name.unwrap_or_default());
                         let stack = clean(case["failureMessages"][0].as_str().unwrap_or_default());
                         let first = stack.lines().next().unwrap_or_default();
                         foreign |= non_assertion(first);
-                        obs.failing_test_ids.push(name.to_owned());
+                        obs.failing_test_ids.push(name.clone());
                         let location = location(&stack, &fx.suite_path);
                         obs.failures.push(Failure {
-                            test_id: name.to_owned(),
+                            test_id: name,
                             assertion: assertion(suite, &fx.suite_path, &location, first),
                             location,
                             message: first.to_owned(),
@@ -516,16 +549,11 @@ mod imp {
         let run = match ts.runner() {
             Ok(r) => r,
             Err(r) => {
-                if cancel::requested() {
+                if cancel_requested() {
                     return crate::runtime::cancelled_probe(&production.name, count);
                 }
-                return broken(
-                    obs,
-                    &production.name,
-                    count,
-                    ErrorClass::RunnerUnavailable,
-                    r.clone(),
-                );
+                obs.cap = r.cap;
+                return broken(obs, &production.name, count, r.class, r.remedy.clone());
             }
         };
         let Some(probe_mjs) = asset("probe.mjs") else {
@@ -548,7 +576,7 @@ mod imp {
             fx.function.clone(),
             "inputs.json".into(),
         ];
-        let outcome = match execute(run, work.path(), &args, &mut obs) {
+        let outcome = match execute(ts, run, work.path(), &args, &mut obs) {
             Ok(o) => o,
             Err(e) => return broken(obs, &production.name, count, ErrorClass::Internal, e),
         };
@@ -556,7 +584,8 @@ mod imp {
             if class == ErrorClass::Cancelled {
                 return crate::runtime::cancelled_probe(&production.name, count);
             }
-            let why = format!("probe ended early ({class:?})");
+            let why = outcome.remedy.clone();
+            let why = why.unwrap_or_else(|| format!("probe ended early ({class:?})"));
             return broken(obs, &production.name, count, class, why);
         }
         let report = match runner::probe_report(&outcome, work.path()) {

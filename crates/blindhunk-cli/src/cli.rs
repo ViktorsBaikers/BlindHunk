@@ -33,10 +33,11 @@ pub enum ErrorCode {
     StoreError,
     StoreBusy,
     GitFailed,
+    TierNotApplicable,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::InvalidArgument,
         Self::UnknownArgument,
         Self::ConflictingArguments,
@@ -52,6 +53,7 @@ impl ErrorCode {
         Self::StoreError,
         Self::StoreBusy,
         Self::GitFailed,
+        Self::TierNotApplicable,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -71,6 +73,7 @@ impl ErrorCode {
             Self::StoreError => "store_error",
             Self::StoreBusy => "store_busy",
             Self::GitFailed => "git_failed",
+            Self::TierNotApplicable => "tier_not_applicable",
         }
     }
 
@@ -179,6 +182,9 @@ impl ErrorCode {
             }
             Self::GitFailed => {
                 "check that `git --version` reports 2.44 or newer, then rerun; see `blindhunk snapshot --help`"
+            }
+            Self::TierNotApplicable => {
+                "--tier applies only to --runtime python or typescript; drop --tier for the native runtime"
             }
         }
     }
@@ -344,6 +350,11 @@ pub enum RuntimeArg {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum TierArg {
+    TrustedLocal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Format {
     Text,
     Json,
@@ -354,6 +365,9 @@ pub enum Format {
 pub struct DemoArgs {
     #[arg(long, value_enum, default_value = "native")]
     pub runtime: RuntimeArg,
+    /// Execution tier of the python and typescript runners (default: trusted-local)
+    #[arg(long, value_enum)]
+    pub tier: Option<TierArg>,
     /// Stage to report; repeatable (default: all)
     #[arg(long, value_enum)]
     pub stage: Vec<StageKind>,
@@ -374,7 +388,7 @@ pub struct DemoArgs {
     #[arg(
         long,
         value_name = "FILE",
-        conflicts_with_all = ["runtime", "stage", "variant", "fixture_dir"]
+        conflicts_with_all = ["runtime", "tier", "stage", "variant", "fixture_dir"]
     )]
     pub replay: Option<PathBuf>,
     /// Disable colour (also honours NO_COLOR)

@@ -1,20 +1,26 @@
-use std::fs::{self, File};
-use std::io::{self, Read};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+//! The cli's only bridge to `blindhunk_runner`: the adapters describe an invocation in their work
+//! directory, and it runs as a trusted-local plan over a private copy of that directory.
 
-use blindhunk_core::report::{ErrorClass, ExitKind, ExitState, Observation};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use blindhunk_core::report::{self, ErrorClass, ExitKind, ExitState, Observation};
+use blindhunk_runner::outcome::Termination;
+use blindhunk_runner::plan::{Arg, Caps, Input, Plan, PlanKind, RunnerMapping, Tier};
 use serde_json::Value;
 use tempfile::TempDir;
 
-use super::cancel;
+use super::exec;
 
-/// Largest captured stdout or stderr; a child writing more is killed and reported as oversized.
-pub const OUTPUT_CAP: u64 = 16 * 1024 * 1024;
-const POLL: Duration = Duration::from_millis(10);
+/// Largest captured stdout or stderr; a child writing more is killed and reported as over budget.
+pub const OUTPUT_CAP: u64 = 1024 * 1024;
+/// Largest result file (JUnit, Vitest JSON, package manifest) an adapter reads.
+pub const RESULT_CAP: u64 = 16 * 1024 * 1024;
+/// The result files the adapters ask their runners to write into the work directory.
+const ARTIFACTS: [&str; 2] = ["junit.xml", "vitest.json"];
 
 pub struct Invocation {
     pub argv: Vec<String>,
@@ -32,6 +38,43 @@ pub struct RunOutcome {
     pub stderr: String,
     pub oversized: bool,
     pub duration_ms: u64,
+    /// Set unless the child exited by itself; its output then decides nothing.
+    pub class: Option<ErrorClass>,
+    pub cap: Option<report::Cap>,
+    pub remedy: Option<String>,
+    /// The run was refused or ran out of an observable budget.
+    pub gated: bool,
+    /// What the backend enforced or refused; `None` when cancel kept the run from starting.
+    pub execution: Option<report::Execution>,
+    /// The run's private root: `stdout` keeps it, anything bound for the report hides it.
+    pub scratch: Option<PathBuf>,
+}
+
+/// `text` with the run's work directory and private root replaced, so a random path never reaches
+/// the report. Apply it to parsed strings: JSON and XML may spell the same path with escapes.
+pub fn hide(text: &str, scratch: Option<&Path>) -> String {
+    let Some(root) = scratch else {
+        return text.to_owned();
+    };
+    text.replace(&root.join("work").display().to_string(), "{work}")
+        .replace(&root.display().to_string(), "{scratch}")
+}
+
+fn hide_json(value: &mut Value, scratch: Option<&Path>) {
+    match value {
+        Value::String(s) => *s = hide(s, scratch),
+        Value::Array(items) => items.iter_mut().for_each(|v| hide_json(v, scratch)),
+        Value::Object(map) => {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(key, mut v)| {
+                    hide_json(&mut v, scratch);
+                    (hide(&key, scratch), v)
+                })
+                .collect();
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 pub fn work_dir() -> io::Result<TempDir> {
@@ -75,24 +118,58 @@ pub fn stage(files: &[(&str, &str)]) -> Result<TempDir, String> {
     Ok(work)
 }
 
-/// The error class a run's exit state forces before any output is read.
-pub fn forced(outcome: &RunOutcome) -> Option<ErrorClass> {
-    if outcome.oversized {
-        return Some(ErrorClass::Protocol);
+/// Why an adapter cannot run at all; every cell and probe repeats it.
+pub struct Unavailable {
+    pub class: ErrorClass,
+    pub cap: Option<report::Cap>,
+    pub remedy: String,
+}
+
+impl Unavailable {
+    pub fn runner(remedy: String) -> Self {
+        Self {
+            class: ErrorClass::RunnerUnavailable,
+            cap: None,
+            remedy,
+        }
     }
-    match outcome.exit.kind {
-        ExitKind::Cancelled => Some(ErrorClass::Cancelled),
-        ExitKind::Timeout => Some(ErrorClass::Timeout),
-        ExitKind::Signaled => Some(ErrorClass::NonAssertionFailure),
-        _ => None,
+
+    /// A version probe that never gave its answer: refused and over-budget runs keep their class,
+    /// and a child that could not start is an unavailable runner explained by `provision`.
+    pub fn blocked(outcome: &RunOutcome, provision: impl Fn(&str) -> String) -> Option<Self> {
+        let remedy = outcome.remedy.as_deref()?;
+        match outcome.class? {
+            class if outcome.gated => Some(Self {
+                class,
+                cap: outcome.cap,
+                remedy: remedy.to_owned(),
+            }),
+            ErrorClass::Internal => Some(Self::runner(provision(remedy))),
+            _ => None,
+        }
     }
 }
 
-/// Copies a finished run's argv, exit state and duration onto `obs`.
+/// Folds a run's execution record into the adapter's.
+pub fn note(total: &Mutex<Option<report::Execution>>, outcome: &RunOutcome) {
+    if let Some(next) = &outcome.execution {
+        let mut total = total.lock().unwrap_or_else(PoisonError::into_inner);
+        exec::merge(&mut total, next.clone());
+    }
+}
+
+/// The error class a run's ending forces before any output is read.
+pub fn forced(outcome: &RunOutcome) -> Option<ErrorClass> {
+    outcome.class
+}
+
+/// Copies a finished run's argv, exit state, duration and any budget or refusal onto `obs`.
 pub fn record(outcome: &RunOutcome, obs: &mut Observation) {
     obs.argv = outcome.argv.clone();
     obs.exit_state = outcome.exit.clone();
     obs.duration_ms = outcome.duration_ms;
+    obs.cap = outcome.cap;
+    obs.remedy = outcome.remedy.clone();
 }
 
 /// The probe's JSON report, or the class and remedy for exit != 0, non-JSON stdout or a `load_error`.
@@ -100,9 +177,10 @@ pub fn probe_report(outcome: &RunOutcome, work: &Path) -> Result<Value, (ErrorCl
     let report: Option<Value> = (outcome.exit.code == Some(0))
         .then(|| serde_json::from_str(&outcome.stdout).ok())
         .flatten();
-    let Some(report) = report else {
+    let Some(mut report) = report else {
         return Err((ErrorClass::Protocol, "probe printed no valid JSON".into()));
     };
+    hide_json(&mut report, outcome.scratch.as_deref());
     if let Some(why) = report["load_error"].as_str() {
         let remedy = format!("fix the fixture source: {}", rewrite(why, work));
         return Err((ErrorClass::Collection, remedy));
@@ -142,146 +220,146 @@ pub fn rewrite(text: &str, root: &Path) -> String {
         .fold(text.to_owned(), |out, s| out.replace(s.as_str(), "{work}"))
 }
 
-fn kill_group(pgid: u32) {
-    // SAFETY: plain `kill(2)` on a process group this runner created; no memory is shared.
-    unsafe {
-        libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
-    }
-}
-
-/// Reads at most `OUTPUT_CAP` bytes; the flag says the file held more.
+/// Reads at most `RESULT_CAP` bytes; the flag says the file held more.
 pub fn read_capped_bytes(path: &Path) -> io::Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(OUTPUT_CAP + 1)
+        .take(RESULT_CAP + 1)
         .read_to_end(&mut bytes)?;
-    let over = bytes.len() as u64 > OUTPUT_CAP;
-    bytes.truncate(OUTPUT_CAP as usize);
+    let over = bytes.len() as u64 > RESULT_CAP;
+    bytes.truncate(RESULT_CAP as usize);
     Ok((bytes, over))
 }
 
-/// Like `read_capped_bytes`, decoding lossily; for process output only.
-pub fn read_capped(path: &Path) -> io::Result<(String, bool)> {
-    let (bytes, over) = read_capped_bytes(path)?;
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), over))
-}
-
-fn exit_state(status: ExitStatus) -> ExitState {
-    match status.code() {
-        Some(code) => ExitState {
-            kind: ExitKind::Exited,
-            code: Some(code),
-        },
-        None => ExitState {
-            kind: ExitKind::Signaled,
-            code: status.signal(),
-        },
-    }
-}
-
-fn ended(kind: ExitKind) -> ExitState {
-    ExitState { kind, code: None }
-}
-
-/// The group leader; dropping it before `finish` kills the group so no child outlives an error.
-struct Leader {
-    child: Child,
-    reaped: bool,
-}
-
-impl Leader {
-    /// True once the leader has exited; it stays an unreaped zombie, so its group id stays pinned.
-    fn exited(&self) -> io::Result<bool> {
-        // SAFETY: a zeroed `siginfo_t` is a valid out-parameter that `waitid` only writes.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        // SAFETY: `info` outlives the call and the id names our own unreaped child.
-        let rc =
-            unsafe { libc::waitid(libc::P_PID, self.child.id() as libc::id_t, &mut info, flags) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `waitid` succeeded and `info` was zeroed first, so `si_pid` is initialised
-        // (zero when no child changed state).
-        Ok(unsafe { info.si_pid() } != 0)
-    }
-
-    /// Kills the whole group while the leader still pins its id, then reaps the leader.
-    fn finish(&mut self) -> io::Result<ExitStatus> {
-        kill_group(self.child.id());
-        let status = self.child.wait();
-        self.reaped = true;
-        status
-    }
-}
-
-impl Drop for Leader {
-    fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.finish();
+/// Every regular file below `dir`, keyed by its path relative to `root`.
+fn inputs(root: &Path, dir: &Path, out: &mut Vec<Input>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            inputs(root, &entry.path(), out)?;
+        } else if kind.is_file() {
+            let source = entry.path();
+            let rel = source.strip_prefix(root).map_err(io::Error::other)?.into();
+            out.push(Input { rel, source });
         }
     }
+    Ok(())
+}
+
+/// `arg` with a path into the invocation's work directory turned into the run's.
+fn map_arg(arg: &str, cwd: &str) -> Arg {
+    match arg.split_once(cwd) {
+        Some((prefix, rest)) if rest.is_empty() || rest.starts_with('/') => Arg::Work {
+            prefix: prefix.into(),
+            rel: rest.trim_start_matches('/').into(),
+        },
+        _ => Arg::Lit(arg.into()),
+    }
+}
+
+/// The trusted-local plan for `inv`; the approved runner is the interpreter the adapter resolved.
+fn plan(inv: &Invocation) -> io::Result<Plan> {
+    let Some((program, args)) = inv.argv.split_first() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
+    };
+    let cwd = inv.cwd.display().to_string();
+    let mut argv = vec![Arg::Lit(program.clone())];
+    argv.extend(args.iter().map(|a| map_arg(a, &cwd)));
+    let mut files = Vec::new();
+    inputs(&inv.cwd, &inv.cwd, &mut files)?;
+    Ok(Plan {
+        kind: PlanKind::Run,
+        tier: Tier::TrustedLocal,
+        mapping: RunnerMapping {
+            id: Path::new(program)
+                .file_name()
+                .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned()),
+            program: program.clone(),
+            image: None,
+            deps: None,
+            remedy: String::new(),
+        },
+        argv,
+        cwd: PathBuf::new(),
+        inputs: files,
+        env: inv.env.clone(),
+        caps: Caps {
+            wall_time: inv.timeout,
+            stdout: OUTPUT_CAP,
+            stderr: OUTPUT_CAP,
+            ..Caps::default()
+        },
+        artifacts: ARTIFACTS.iter().map(PathBuf::from).collect(),
+        untrusted_candidate: false,
+    })
 }
 
 pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
     let argv: Vec<String> = inv.argv.iter().map(|a| rewrite(a, &inv.cwd)).collect();
-    let mut outcome = RunOutcome {
-        argv,
-        exit: ended(ExitKind::Cancelled),
-        stdout: String::new(),
-        stderr: String::new(),
-        oversized: false,
-        duration_ms: 0,
-    };
-    if cancel::requested() {
-        return Ok(outcome);
+    if super::cancel_requested() {
+        return Ok(RunOutcome {
+            argv,
+            exit: ExitState {
+                kind: ExitKind::Cancelled,
+                code: None,
+            },
+            stdout: String::new(),
+            stderr: String::new(),
+            oversized: false,
+            duration_ms: 0,
+            class: Some(ErrorClass::Cancelled),
+            cap: None,
+            remedy: None,
+            gated: false,
+            execution: None,
+            scratch: None,
+        });
     }
-    let Some((program, args)) = inv.argv.split_first() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
+    let result = exec::run_plan(plan(inv)?, &super::context());
+    let ending = exec::ending(&result);
+    let (oversized, gated) = match &result.termination {
+        Termination::CapExceeded(cap) => (
+            matches!(
+                cap,
+                blindhunk_runner::outcome::Cap::Stdout | blindhunk_runner::outcome::Cap::Stderr
+            ),
+            true,
+        ),
+        Termination::Refused(_) | Termination::BudgetUnobservable(_) => (false, true),
+        Termination::Exited(_)
+        | Termination::Signaled(_)
+        | Termination::Timeout
+        | Termination::Cancelled
+        | Termination::Error(_) => (false, false),
     };
-    let capture = tempfile::Builder::new().prefix("bh-out-").tempdir()?;
-    let (out_path, err_path) = (capture.path().join("stdout"), capture.path().join("stderr"));
-    let started = Instant::now();
-    let mut leader = Leader {
-        child: Command::new(program)
-            .args(args)
-            .env_clear()
-            .envs(inv.env.iter().map(|(k, v)| (k, v)))
-            .current_dir(&inv.cwd)
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(File::create(&out_path)?)
-            .stderr(File::create(&err_path)?)
-            .spawn()?,
-        reaped: false,
-    };
-    let too_big = |path: &Path| fs::metadata(path).is_ok_and(|m| m.len() > OUTPUT_CAP);
-    outcome.exit = loop {
-        if leader.exited()? {
-            break exit_state(leader.finish()?);
-        }
-        if cancel::requested() {
-            leader.finish()?;
-            break ended(ExitKind::Cancelled);
-        }
-        if started.elapsed() >= inv.timeout {
-            leader.finish()?;
-            break ended(ExitKind::Timeout);
-        }
-        if too_big(&out_path) || too_big(&err_path) {
-            leader.finish()?;
-            outcome.oversized = true;
-            break ended(ExitKind::Signaled);
-        }
-        sleep(POLL);
-    };
-    outcome.duration_ms = started.elapsed().as_millis() as u64;
-    let (stdout, over_out) = read_capped(&out_path)?;
-    let (stderr, over_err) = read_capped(&err_path)?;
-    outcome.oversized |= over_out || over_err;
-    outcome.stdout = rewrite(&stdout, &inv.cwd);
-    outcome.stderr = rewrite(&stderr, &inv.cwd);
-    Ok(outcome)
+    // A refused run has no work directory, and rewriting an empty path would mangle every string.
+    let work = (!result.work_path.as_os_str().is_empty()).then_some(result.work_path.as_path());
+    // `HOME`, `TMPDIR` and `XDG_*` sit beside the work directory, under the scratch root.
+    let scratch = work.and_then(Path::parent);
+    // Written as collected: the adapters hide run paths in the strings they parse out.
+    for artifact in &result.artifacts {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(inv.cwd.join(&artifact.rel))?
+            .write_all(&artifact.bytes)?;
+    }
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    Ok(RunOutcome {
+        argv,
+        exit: ending.exit,
+        stdout: work.map_or_else(|| stdout.to_string(), |w| rewrite(&stdout, w)),
+        stderr: hide(&String::from_utf8_lossy(&result.stderr), scratch),
+        oversized,
+        duration_ms: result.duration.as_millis() as u64,
+        class: ending.class,
+        cap: ending.cap,
+        remedy: ending.remedy.map(|r| hide(&r, scratch)),
+        gated,
+        execution: Some(exec::to_execution(&result.execution)),
+        scratch: scratch.map(Path::to_path_buf),
+    })
 }
 
 pub enum CaseOutcome {
@@ -366,6 +444,12 @@ mod tests {
             stderr: String::new(),
             oversized: false,
             duration_ms: 0,
+            class: None,
+            cap: None,
+            remedy: None,
+            gated: false,
+            execution: None,
+            scratch: None,
         }
     }
 
@@ -385,6 +469,20 @@ mod tests {
             let (class, _) = probe_report(&outcome, work.path()).unwrap_err();
             assert_eq!(class, ErrorClass::Protocol);
         }
+    }
+
+    #[test]
+    fn probe_report_hides_the_run_paths_in_parsed_strings() {
+        let mut outcome = probe_outcome(
+            0,
+            r#"{"outputs":[{"ok":true,"value":["/t/a\u0026b/work/x","/t/a\u0026b/home"]}]}"#,
+        );
+        outcome.scratch = Some("/t/a&b".into());
+        let report = probe_report(&outcome, Path::new("/elsewhere")).unwrap();
+        assert_eq!(
+            report["outputs"][0]["value"],
+            serde_json::json!(["{work}/x", "{scratch}/home"])
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #[cfg(unix)]
-pub mod cancel;
+pub mod exec;
 pub mod native;
 pub mod python;
 #[cfg(unix)]
@@ -7,8 +7,8 @@ pub mod runner;
 pub mod typescript;
 
 use blindhunk_core::report::{
-    CheckStatus, Coverage, CoverageStatus, CoverageUnit, ErrorClass, ExitKind, ExitState,
-    Freshness, Observation, ObservationKind, RuntimeKind,
+    CheckStatus, Coverage, CoverageStatus, CoverageUnit, ErrorClass, Execution, ExitKind,
+    ExitState, Freshness, Observation, ObservationKind, RuntimeKind,
 };
 use serde_json::Value;
 
@@ -34,6 +34,11 @@ pub trait Runtime {
     fn identity(&self) -> Option<RunnerIdentity> {
         None
     }
+    /// What the execution backend enforced or refused across this adapter's runs; `None` in
+    /// process and before any run.
+    fn execution(&self) -> Option<Execution> {
+        None
+    }
     fn run_suite(&self, fixture: &Fixture, production: &Source, suite: &Source) -> Observation;
     fn probe(&self, fixture: &Fixture, production: &Source, inputs: &[Vec<Value>]) -> ProbeResult;
 }
@@ -46,16 +51,32 @@ pub fn registry(kind: RuntimeKind) -> Box<dyn Runtime> {
     }
 }
 
-/// Routes SIGINT to the cancel flag; call before any fixture load or spawn.
+/// Routes SIGINT and SIGTERM to the cancel flag; call before any fixture load or spawn.
 pub fn cancel_install() {
     #[cfg(unix)]
-    cancel::install();
+    blindhunk_runner::cancel::install();
+}
+
+/// What the bridge runs plans under: the process's defaults with a canonical temp root, so the
+/// paths a child prints are the ones rewritten in its output. No journal observer yet.
+#[cfg(unix)]
+pub fn context() -> blindhunk_runner::plan::Context {
+    let mut ctx = blindhunk_runner::plan::Context::default();
+    if let Ok(root) = ctx.temp_root.canonicalize() {
+        ctx.temp_root = root;
+    }
+    ctx
+}
+
+/// Runs of earlier processes cleaned up at start; there is no recovery yet.
+pub fn recovered_runs() -> u32 {
+    0
 }
 
 pub fn cancel_requested() -> bool {
     #[cfg(unix)]
     {
-        cancel::requested()
+        blindhunk_runner::cancel::requested()
     }
     #[cfg(not(unix))]
     {

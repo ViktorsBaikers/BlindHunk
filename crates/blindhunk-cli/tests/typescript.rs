@@ -54,7 +54,8 @@ fn demo(runtime: &str, tmp: &Path, args: &[&str], env: &[(&str, &Path)]) -> (Out
     let mut cmd = Command::new(BIN);
     cmd.args(["demo", "--runtime", runtime, "--format", "json"])
         .args(args)
-        .env("TMPDIR", tmp);
+        .env("TMPDIR", tmp)
+        .env("BLINDHUNK_HOME", tmp.join("home"));
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -290,6 +291,7 @@ fn typescript_unavailable_is_inconclusive_with_remedy() {
         .env_clear()
         .env("PATH", "")
         .env("BLINDHUNK_NODE", &missing)
+        .env("BLINDHUNK_HOME", cwd.path().join("home"))
         .current_dir(cwd.path())
         .output()
         .unwrap();
@@ -414,6 +416,7 @@ fn typescript_fixture_byte_identical_after_run() {
     let out = Command::new(BIN)
         .args(["demo", "--runtime", "typescript", "--format", "json"])
         .env("TMPDIR", tmp.path())
+        .env("BLINDHUNK_HOME", tmp.path().join("home"))
         .current_dir(cwd.path())
         .output()
         .unwrap();
@@ -549,10 +552,24 @@ fn vitest_sees_only_the_sanitized_env() {
     let keys: Vec<_> = env.keys().map(String::as_str).collect();
     assert_eq!(
         keys,
-        ["CI", "HOME", "LANG", "NO_COLOR", "PATH", "TMPDIR", "TZ"]
+        [
+            "CI",
+            "HOME",
+            "LANG",
+            "NO_COLOR",
+            "PATH",
+            "TMPDIR",
+            "TZ",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_RUNTIME_DIR",
+            "XDG_STATE_HOME"
+        ]
     );
-    assert_eq!(env["HOME"], env["TMPDIR"]);
+    assert_ne!(env["HOME"], env["TMPDIR"]);
     assert!(env["HOME"].contains("/bh-work-"), "{}", env["HOME"]);
+    assert!(env["TMPDIR"].contains("/bh-work-"), "{}", env["TMPDIR"]);
     assert!(env["PATH"].ends_with(":/usr/bin:/bin"), "{}", env["PATH"]);
     let fixed = [
         ("LANG", "C.UTF-8"),

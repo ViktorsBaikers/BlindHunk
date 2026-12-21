@@ -145,7 +145,31 @@ fn every_error_code_has_its_exact_remedy() {
         missing.to_str().unwrap(),
     );
     let invalid = "`blindhunk demo --help` lists the accepted values and flags";
-    let cases: [(&[&str], &str, &str); 12] = [
+    let cases: [(&[&str], &str, &str); 14] = [
+        (
+            &[
+                "demo",
+                "--runtime",
+                "native",
+                "--tier",
+                "trusted-local",
+                "--json",
+            ],
+            "tier_not_applicable",
+            "--tier applies only to --runtime python or typescript; drop --tier for the native runtime",
+        ),
+        (
+            &[
+                "demo",
+                "--tier",
+                "trusted-local",
+                "--replay",
+                junk,
+                "--json",
+            ],
+            "conflicting_arguments",
+            "drop one of the conflicting options; see `blindhunk demo --help`",
+        ),
         (
             &["demo", "--runtime", "ruby", "--json"],
             "invalid_argument",

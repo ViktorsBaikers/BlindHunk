@@ -103,7 +103,7 @@ fn fake_python(dir: &Path, body: &str) -> PathBuf {
 }
 
 #[test]
-fn oversized_output_is_protocol() {
+fn oversized_output_is_budget_exhausted() {
     let work = runner::work_dir().unwrap();
     let outcome = runner::run(&Invocation {
         argv: vec![
@@ -126,6 +126,7 @@ fn oversized_output_is_protocol() {
         .args(["demo", "--runtime", "python", "--format", "json"])
         .env("BLINDHUNK_PYTHON", &fake)
         .env("TMPDIR", tmp.path())
+        .env("BLINDHUNK_HOME", tmp.path().join("home"))
         .output()
         .unwrap();
     let report: Report = serde_json::from_slice(&out.stdout).unwrap();
@@ -136,7 +137,7 @@ fn oversized_output_is_protocol() {
         .collect();
     assert_eq!(suites.len(), 9);
     assert!(suites.iter().all(|o| {
-        o.error_class == Some(blindhunk_core::report::ErrorClass::Protocol)
+        o.error_class == Some(blindhunk_core::report::ErrorClass::BudgetExhausted)
             && o.status == blindhunk_core::report::CheckStatus::Inconclusive
     }));
     assert_eq!(out.status.code(), Some(2));
@@ -156,6 +157,7 @@ fn sigint_exits_130_without_survivors() {
         .args(["demo", "--runtime", "python", "--format", "json"])
         .env("BLINDHUNK_PYTHON", &fake)
         .env("TMPDIR", tmp.path())
+        .env("BLINDHUNK_HOME", tmp.path().join("home"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -209,15 +211,27 @@ fn child_env_is_exactly_the_sanitized_set() {
         .filter_map(|l| l.split_once('='))
         .filter(|(k, _)| !["PWD", "OLDPWD", "SHLVL", "_"].contains(k))
         .collect();
-    let expected = std::collections::BTreeMap::from([
+    let root = seen["HOME"].strip_suffix("/home").expect("scratch home");
+    let name = Path::new(root).file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("bh-work-"), "{root}");
+    let at = |rel: &str| format!("{root}/{rel}");
+    let scratch = [
+        ("HOME", at("home")),
+        ("TMPDIR", at("tmp")),
+        ("XDG_CACHE_HOME", at("xdg/cache")),
+        ("XDG_CONFIG_HOME", at("xdg/config")),
+        ("XDG_DATA_HOME", at("xdg/data")),
+        ("XDG_RUNTIME_DIR", at("xdg/runtime")),
+        ("XDG_STATE_HOME", at("xdg/state")),
+    ];
+    let mut expected = std::collections::BTreeMap::from([
         ("CI", "1"),
-        ("HOME", "{work}"),
         ("LANG", "C.UTF-8"),
         ("NO_COLOR", "1"),
         ("PATH", "/usr/bin:/usr/bin:/bin"),
-        ("TMPDIR", "{work}"),
         ("TZ", "UTC"),
     ]);
+    expected.extend(scratch.iter().map(|(k, v)| (*k, v.as_str())));
     assert_eq!(seen, expected);
 }
 

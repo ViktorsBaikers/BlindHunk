@@ -1,6 +1,8 @@
 use blindhunk_core::report::{Observation, RuntimeKind};
 use serde_json::Value;
 
+#[cfg(unix)]
+use super::runner;
 use super::{ProbeResult, Runtime};
 use crate::fixture::{Fixture, Source};
 
@@ -9,7 +11,9 @@ const KIND: RuntimeKind = RuntimeKind::PythonPytest;
 #[derive(Default)]
 pub struct Python {
     #[cfg(unix)]
-    interpreter: std::sync::OnceLock<Result<imp::Interpreter, String>>,
+    interpreter: std::sync::OnceLock<Result<imp::Interpreter, runner::Unavailable>>,
+    #[cfg(unix)]
+    executions: std::sync::Mutex<Option<blindhunk_core::report::Execution>>,
     #[cfg(unix)]
     pinned: Option<(std::path::PathBuf, std::time::Duration)>,
 }
@@ -33,6 +37,20 @@ impl Python {
 impl Runtime for Python {
     fn kind(&self) -> RuntimeKind {
         KIND
+    }
+
+    fn execution(&self) -> Option<blindhunk_core::report::Execution> {
+        #[cfg(unix)]
+        {
+            self.executions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     fn identity(&self) -> Option<super::RunnerIdentity> {
@@ -74,18 +92,21 @@ impl Runtime for Python {
 #[cfg(unix)]
 mod imp {
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use blindhunk_core::report::{
-        Coverage, CoverageStatus, CoverageUnit, ErrorClass, ExitKind, Failure, Observation,
+        Coverage, CoverageStatus, CoverageUnit, ErrorClass, Execution, ExitKind, Failure,
+        Observation,
     };
     use serde_json::Value;
 
     use super::Python;
     use crate::fixture::{Fixture, Source};
-    use crate::runtime::runner::{self, CaseOutcome, Invocation, RunOutcome};
+    use crate::runtime::runner::{self, CaseOutcome, Invocation, RunOutcome, Unavailable};
     use crate::runtime::{
-        ProbeResult, blank, cancel, cancelled, failed, finish, probe_failed, probe_outputs,
+        ProbeResult, blank, cancel_requested, cancelled, failed, finish, probe_failed,
+        probe_outputs,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(60);
@@ -115,7 +136,10 @@ mod imp {
         )
     }
 
-    fn discover(pinned: Option<&(PathBuf, Duration)>) -> Result<Interpreter, String> {
+    fn discover(
+        pinned: Option<&(PathBuf, Duration)>,
+        executions: &Mutex<Option<Execution>>,
+    ) -> Result<Interpreter, Unavailable> {
         let timeout = pinned.map_or(TIMEOUT, |(_, t)| *t);
         let python = match (
             pinned,
@@ -128,13 +152,13 @@ mod imp {
             (None, None) => runner::checkout_root().join("fixtures/retry/python/.venv/bin/python"),
         };
         if !python.is_file() {
-            return Err(remedy(&format!(
+            return Err(Unavailable::runner(remedy(&format!(
                 "python interpreter {} does not exist",
                 python.display()
-            )));
+            ))));
         }
-        let work =
-            runner::work_dir().map_err(|e| format!("cannot create a work directory: {e}"))?;
+        let work = runner::work_dir()
+            .map_err(|e| Unavailable::runner(format!("cannot create a work directory: {e}")))?;
         let dir = python.parent().unwrap_or(Path::new("/usr/bin"));
         let outcome = runner::run(&Invocation {
             argv: vec![
@@ -147,12 +171,18 @@ mod imp {
             cwd: work.path().to_path_buf(),
             timeout,
         })
-        .map_err(|e| remedy(&format!("cannot start {}: {e}", python.display())))?;
-        let (version, packages) = outcome
-            .stdout
+        .map_err(|e| {
+            Unavailable::runner(remedy(&format!("cannot start {}: {e}", python.display())))
+        })?;
+        runner::note(executions, &outcome);
+        if let Some(blocked) = Unavailable::blocked(&outcome, remedy) {
+            return Err(blocked);
+        }
+        let stdout = runner::hide(&outcome.stdout, outcome.scratch.as_deref());
+        let (version, packages) = stdout
             .trim()
             .split_once('\n')
-            .unwrap_or((outcome.stdout.trim(), ""));
+            .unwrap_or((stdout.trim(), ""));
         if outcome.exit.kind == ExitKind::Exited
             && outcome.exit.code == Some(0)
             && !version.is_empty()
@@ -165,20 +195,20 @@ mod imp {
             });
         }
         let detail = outcome.stderr.lines().last().unwrap_or("no output");
-        Err(remedy(&format!(
+        Err(Unavailable::runner(remedy(&format!(
             "pytest is not usable with {} ({detail})",
             python.display()
-        )))
+        ))))
     }
 
     impl Python {
         /// `Err` carries the full remedy; it is printed once per process, on first discovery.
-        fn interpreter(&self) -> Result<&Interpreter, &String> {
+        fn interpreter(&self) -> Result<&Interpreter, &Unavailable> {
             self.interpreter
                 .get_or_init(|| {
-                    discover(self.pinned.as_ref()).inspect_err(|r| {
-                        if !cancel::requested() {
-                            eprintln!("error: python runner unavailable: {r}");
+                    discover(self.pinned.as_ref(), &self.executions).inspect_err(|r| {
+                        if !cancel_requested() {
+                            eprintln!("error: python runner unavailable: {}", r.remedy);
                         }
                     })
                 })
@@ -208,6 +238,7 @@ mod imp {
     }
 
     fn execute(
+        py: &Python,
         interp: &Interpreter,
         work: &Path,
         args: &[String],
@@ -230,6 +261,7 @@ mod imp {
             timeout: interp.timeout,
         })
         .map_err(|e| format!("cannot start {}: {e}", interp.python.display()))?;
+        runner::note(&py.executions, &outcome);
         outcome.argv[0] = "{python}".into();
         runner::record(&outcome, obs);
         Ok(outcome)
@@ -295,10 +327,11 @@ mod imp {
         let interp = match py.interpreter() {
             Ok(i) => i,
             Err(r) => {
-                if cancel::requested() {
+                if cancel_requested() {
                     return cancelled(&production.name, Some(&suite.name));
                 }
-                return failed(obs, ErrorClass::RunnerUnavailable, r.clone());
+                obs.cap = r.cap;
+                return failed(obs, r.class, r.remedy.clone());
             }
         };
         obs.runner_version = Some(format!("pytest {}", interp.version));
@@ -327,7 +360,7 @@ mod imp {
             format!("--junitxml={}", junit.display()),
             tests,
         ];
-        let outcome = match execute(interp, work.path(), &args, &mut obs) {
+        let outcome = match execute(py, interp, work.path(), &args, &mut obs) {
             Ok(o) => o,
             Err(e) => return failed(obs, ErrorClass::Internal, e),
         };
@@ -371,13 +404,16 @@ mod imp {
                 CaseOutcome::Failed { message, text } => {
                     foreign |= non_assertion(&message, &text);
                     obs.tests_failed += 1;
-                    obs.failing_test_ids.push(case.name.clone());
-                    let clean = |s: &str| runner::rewrite(s, work);
+                    // Cleaned before parsing: `location` skips a path with a space in it.
+                    let scratch = outcome.scratch.as_deref();
+                    let clean = |s: &str| runner::rewrite(&runner::hide(s, scratch), work);
+                    let (name, message, text) = (clean(&case.name), clean(&message), clean(&text));
+                    obs.failing_test_ids.push(name.clone());
                     obs.failures.push(Failure {
-                        test_id: case.name,
-                        assertion: clean(&assertion(&text, &message)),
-                        location: clean(&location(&text, &fx.suite_path)),
-                        message: clean(message.lines().next().unwrap_or_default()),
+                        test_id: name,
+                        assertion: assertion(&text, &message),
+                        location: location(&text, &fx.suite_path),
+                        message: message.lines().next().unwrap_or_default().to_owned(),
                     });
                 }
             }
@@ -420,16 +456,17 @@ mod imp {
         let interp = match py.interpreter() {
             Ok(i) => i,
             Err(r) => {
-                if cancel::requested() {
+                if cancel_requested() {
                     return crate::runtime::cancelled_probe(&production.name, count);
                 }
                 let reason = "coverage not measured: python runner unavailable";
+                obs.cap = r.cap;
                 return probe_failed(
                     obs,
                     &production.name,
                     count,
-                    ErrorClass::RunnerUnavailable,
-                    r.clone(),
+                    r.class,
+                    r.remedy.clone(),
                     reason,
                 );
             }
@@ -458,7 +495,7 @@ mod imp {
             fx.function.clone(),
             "inputs.json".into(),
         ];
-        let outcome = match execute(interp, work.path(), &args, &mut obs) {
+        let outcome = match execute(py, interp, work.path(), &args, &mut obs) {
             Ok(o) => o,
             Err(e) => return broken(obs, &production.name, count, ErrorClass::Internal, e),
         };
@@ -466,13 +503,9 @@ mod imp {
             if class == ErrorClass::Cancelled {
                 return crate::runtime::cancelled_probe(&production.name, count);
             }
-            return broken(
-                obs,
-                &production.name,
-                count,
-                class,
-                format!("probe ended early ({class:?})"),
-            );
+            let why = outcome.remedy.clone();
+            let why = why.unwrap_or_else(|| format!("probe ended early ({class:?})"));
+            return broken(obs, &production.name, count, class, why);
         }
         let report = match runner::probe_report(&outcome, work.path()) {
             Ok(report) => report,

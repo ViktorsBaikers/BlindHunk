@@ -18,8 +18,8 @@ the exit code the command returns.
 ## Usage
 
 ```text
-blindhunk demo [--runtime native|python|typescript] [--stage broken|code-only|restored]...
-               [--variant NAME] [--fixture-dir PATH] [--format text|json | --json]
+blindhunk demo [--runtime native|python|typescript] [--tier trusted-local]
+               [--stage broken|code-only|restored]... [--variant NAME] [--fixture-dir PATH] [--format text|json | --json]
                [--output PATH] [--replay FILE] [--no-color] [--offline] [--no-input]
 blindhunk snapshot [PATH] [--format text|json | --json] [--no-color]
 blindhunk data export --output PATH [--root ID|ALIAS] [--format text|json | --json] [--no-color]
@@ -30,12 +30,13 @@ blindhunk --help | --version
 | Flag | Meaning |
 | --- | --- |
 | `--runtime` | `native` (default, built in), `python` (pytest) or `typescript` (Vitest) |
+| `--tier` | Execution tier of `python` and `typescript`: `trusted-local` (default, see [docs/execution.md](docs/execution.md)); not for `native` |
 | `--stage` | Report only this stage; repeatable. Default: all three |
 | `--variant` | Fixture variant; default `standard`. Every bundled fixture (native, python, typescript) also has `mixed-block` and `removed-contract` |
 | `--fixture-dir PATH` | Run the native fixture tree at PATH instead of the bundled one (native only; layout in [docs/fixture-format.md](docs/fixture-format.md)) |
 | `--format text\|json`, `--json` | Output format; `--json` is `--format json` |
 | `--output PATH` | Write the report to a new file instead of stdout. Refuses an existing path and never overwrites |
-| `--replay FILE` | Re-render a stored JSON report without running anything; incompatible with `--runtime`, `--stage`, `--variant`, `--fixture-dir` |
+| `--replay FILE` | Re-render a stored JSON report without running anything; incompatible with `--runtime`, `--tier`, `--stage`, `--variant`, `--fixture-dir` |
 | `--no-color` | No colour; also off when stdout is not a terminal or `NO_COLOR` is set and non-empty |
 | `--offline`, `--no-input` | Accepted no-ops: the demo is always offline and non-interactive |
 
@@ -58,9 +59,14 @@ The JSON record follows `schemas/snapshot.v1.schema.json`; fields are described 
 | 1 | The demonstration did not match its expectations |
 | 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, or `snapshot`, `cache` or `data` found the store busy |
 | 3 | Invalid invocation or refusal (see Errors) |
-| 130 | Cancelled by SIGINT; stdout stays empty, stderr says `cancelled; N cells not run`, and an `--output` file is not left behind |
+| 130 | Cancelled by SIGINT, or for `demo` also SIGTERM. For `demo` stdout stays empty, stderr says `cancelled; N cells not run` and no `--output` file is left behind. The other commands end by the signal, without a message, and an interrupted `data export` can leave `<output>.tmp-<hex>`, which is safe to delete. |
 
 ## Errors
+
+There are two error shapes. A refused or capped execution of `--runtime python` or `typescript` exits 2 with a
+normal report: its observations are inconclusive, `run.execution.refusals[]` carries each refusal's `code`, `remedy`
+and `diagnostics`, and the text format also prints one `refused: <code>: <remedy>` line per distinct refusal on stderr
+(see [docs/execution.md](docs/execution.md)). Everything else below is the `error` object.
 
 Every invalid invocation exits 3, except `store_busy`, which exits 2. With `--format json` or `--json`, stderr is
 one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
@@ -74,7 +80,7 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 
 | Code | Exit | When |
 | --- | --- | --- |
-| `invalid_argument` | 3 | A flag value is not accepted (`--runtime`, `--stage`, `--variant`, `--format`) |
+| `invalid_argument` | 3 | A flag value is not accepted (`--runtime`, `--tier`, `--stage`, `--variant`, `--format`) |
 | `unknown_argument` | 3 | An unknown flag or command |
 | `conflicting_arguments` | 3 | Options that exclude each other: `--json` with `--format`, `--replay` with an execution flag, `--fixture-dir` with `python` or `typescript` |
 | `invalid_fixture` | 3 | `--fixture-dir` is missing, unreadable, over a size limit, holds symlinks or special files, or its manifest or TOML is wrong |
@@ -89,6 +95,7 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait; retryable |
 | `git_failed` | 3 | `snapshot` found `git` but a run timed out (120 s), failed or broke the plumbing output format; a missing `git`, or one older than 2.44 (which would lazily fetch from a partial-clone remote of the repository), is not an error (exit 2, `comparison.reason` `git unavailable`) |
+| `tier_not_applicable` | 3 | `--tier` with the native runtime: `--tier applies only to --runtime python or typescript; drop --tier for the native runtime` |
 
 ## Local store
 
@@ -155,8 +162,11 @@ npm ci --prefix fixtures/retry/typescript --ignore-scripts
 
 Without them `--runtime python` or `--runtime typescript` exits 2 with the exact command above in its
 `remedy`. `BLINDHUNK_PYTHON`, `BLINDHUNK_NODE` and `BLINDHUNK_VITEST` point the demo at another interpreter,
-node binary or Vitest package. External runners only ever see the bundled fixtures, copied into private
-temporary directories; this is not hostile-code containment.
+node binary or Vitest package. External runners only ever see the bundled fixtures and run at the `trusted-local`
+tier: argv-only approved runner, sanitized environment, private scratch copy, time and output limits; this is not
+hostile-code containment: the network stays open, absolute paths outside scratch stay readable, a Git worktree alone
+provides checkout separation only, and polled caps may overshoot by one poll interval before the kill. Tiers, caps
+and residual risks are in [docs/execution.md](docs/execution.md).
 
 ## Development
 

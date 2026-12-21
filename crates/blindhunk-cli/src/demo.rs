@@ -16,6 +16,7 @@ use blindhunk_repo::identity;
 use blindhunk_repo::snapshot::{self, Selection, Snapshot};
 use blindhunk_repo::store::fingerprint::env_fingerprint;
 use blindhunk_repo::store::{Location, RunManifest, Store, StoreError};
+use blindhunk_runner::outcome::TRUSTED_LOCAL_NOTE;
 use clap::ValueEnum;
 
 use self::analyze::{Changes, Evidence, Probed};
@@ -793,6 +794,11 @@ fn run_cells(
         findings: Vec::new(),
         errors: Vec::new(),
     });
+    let execution = rt.execution();
+    let containment_note = match rt.kind() {
+        RuntimeKind::NativeBuiltin => CONTAINMENT_NOTE,
+        RuntimeKind::PythonPytest | RuntimeKind::TypescriptVitest => TRUSTED_LOCAL_NOTE,
+    };
     Ok(Report {
         schema_version: 1,
         run: Run {
@@ -802,7 +808,7 @@ fn run_cells(
             runtime: rt.kind(),
             variant: fixture.variant.clone(),
             trust_tier: TrustTier::TrustedLocal,
-            containment_note: CONTAINMENT_NOTE.into(),
+            containment_note: containment_note.into(),
             selected_checks: selected
                 .iter()
                 .map(|s| format!("stage:{}", s.name()))
@@ -810,7 +816,7 @@ fn run_cells(
             seed: 0,
             inputs: fixture.inputs(identity),
             cache: dir.map(|d| d.report()),
-            execution: None,
+            execution,
         },
         observations,
         matrix: Matrix { cells },

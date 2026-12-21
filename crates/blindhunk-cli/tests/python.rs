@@ -61,7 +61,8 @@ fn demo_args(
     let mut cmd = Command::new(BIN);
     cmd.args(["demo", "--runtime", runtime, "--format", "json"])
         .args(args)
-        .env("TMPDIR", tmp);
+        .env("TMPDIR", tmp)
+        .env("BLINDHUNK_HOME", tmp.join("home"));
     for (k, v) in extra {
         cmd.env(k, v);
     }
@@ -253,6 +254,7 @@ fn python_unavailable_is_inconclusive_with_remedy() {
         .env_clear()
         .env("PATH", "")
         .env("BLINDHUNK_PYTHON", &missing)
+        .env("BLINDHUNK_HOME", cwd.path().join("home"))
         .current_dir(cwd.path())
         .output()
         .unwrap();
@@ -374,6 +376,7 @@ fn python_fixture_byte_identical_after_run() {
     let out = Command::new(BIN)
         .args(["demo", "--runtime", "python", "--format", "json"])
         .env("TMPDIR", tmp.path())
+        .env("BLINDHUNK_HOME", tmp.path().join("home"))
         .current_dir(cwd.path())
         .output()
         .unwrap();

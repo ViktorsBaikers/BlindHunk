@@ -121,6 +121,9 @@ pub fn deliver(
         cancelled(skipped, err);
         return Ok(report.process_exit_code);
     }
+    if format == Format::Text {
+        print_refusals(report, err);
+    }
     let body = match (format, &report.replay) {
         (Format::Json, _) => render::json(report),
         (Format::Text, None) => render::text_with(report, color),
@@ -140,6 +143,23 @@ pub fn deliver(
         return Ok(code);
     }
     write_report(out, &body, "report", code)
+}
+
+/// One `refused: <code>: <remedy>` line per distinct refusal, escaped like any report data.
+fn print_refusals(report: &Report, err: &mut dyn Write) {
+    let refusals = report.run.execution.iter().flat_map(|e| &e.refusals);
+    let mut lines = Vec::new();
+    for refusal in refusals {
+        let code = serde_json::to_value(refusal.code)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let line = format!("refused: {code}: {}", render::cell(&refusal.remedy));
+        if !lines.contains(&line) {
+            let _ = writeln!(err, "{line}");
+            lines.push(line);
+        }
+    }
 }
 
 fn source(args: &DemoArgs) -> Result<FixtureSource, CliError> {
@@ -168,6 +188,12 @@ pub fn execute(args: &DemoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Res
     {
         return Err(io_error(path, &ErrorKind::AlreadyExists.into()));
     }
+    if args.tier.is_some() && args.runtime == RuntimeArg::Native {
+        return Err(CliError::new(
+            ErrorCode::TierNotApplicable,
+            "--tier does not apply to the native runtime",
+        ));
+    }
     let report = match &args.replay {
         Some(path) => replay::load(path)?,
         None => demo::run_in(&args.options(), &source(args)?)?,
@@ -186,7 +212,6 @@ pub fn execute(args: &DemoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Res
 }
 
 pub fn run() -> ExitCode {
-    runtime::cancel_install();
     let argv: Vec<OsString> = std::env::args_os().collect();
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
     let cli = match Cli::try_parse_from(&argv) {
@@ -207,7 +232,11 @@ pub fn run() -> ExitCode {
         }
     };
     let (result, format) = match &cli.command {
-        Command::Demo(args) => (execute(args, &mut out, &mut err), args.format()),
+        Command::Demo(args) => {
+            // Only the demo polls the flag; elsewhere a signal must end the process at once.
+            runtime::cancel_install();
+            (execute(args, &mut out, &mut err), args.format())
+        }
         Command::Snapshot(args) => (
             snapshot_cmd::execute(args, &mut out).map_err(|e| e.in_command("snapshot")),
             args.format(),
@@ -230,6 +259,53 @@ pub fn run() -> ExitCode {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_remedies_print_on_stderr() {
+        use blindhunk_core::report::{Backend, Execution, Refusal, RefusalCode, TrustTier};
+        let opts = demo::Options {
+            runtime: blindhunk_core::report::RuntimeKind::NativeBuiltin,
+            stages: demo::StageKind::ALL.to_vec(),
+            variant: "standard".into(),
+        };
+        let mut report = demo::run_in(&opts, &FixtureSource::Embedded).unwrap();
+        let refusal = |code, remedy: &str| Refusal {
+            code,
+            remedy: remedy.into(),
+            diagnostics: Vec::new(),
+        };
+        report.run.execution = Some(Execution {
+            tier: TrustTier::TrustedLocal,
+            backend: Backend::Local,
+            image: None,
+            caps: Vec::new(),
+            capability_check: None,
+            containment_note: String::new(),
+            refusals: vec![
+                refusal(
+                    RefusalCode::UnsupportedPlatform,
+                    "use Linux\x1b[0m\nforged: line",
+                ),
+                refusal(
+                    RefusalCode::UnsupportedPlatform,
+                    "use Linux\x1b[0m\nforged: line",
+                ),
+                refusal(RefusalCode::IsolationRequired, "rerun with --tier isolated"),
+            ],
+            residual_risks: Vec::new(),
+            recovered_runs: 0,
+        });
+        let printed = |format| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            emit(&report, format, &mut out, &mut err);
+            String::from_utf8(err).unwrap()
+        };
+        assert_eq!(
+            printed(Format::Text),
+            "refused: unsupported_platform: use Linux\\u{1b}[0m\\u{a}forged: line\nrefused: isolation_required: rerun with --tier isolated\n"
+        );
+        assert_eq!(printed(Format::Json), "");
+    }
 
     #[test]
     fn write_new_never_overwrites() {
