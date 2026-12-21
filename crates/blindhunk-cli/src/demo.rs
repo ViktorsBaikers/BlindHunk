@@ -270,6 +270,25 @@ impl Directory {
         production: &Source,
         suite: &Source,
     ) -> Observation {
+        let (tracked, reused) = self.lookup_cell(rt, production, suite);
+        let obs = match reused {
+            Some(mut obs) => {
+                obs.freshness = Freshness::Reused;
+                obs
+            }
+            None => rt.run_suite(fixture, production, suite),
+        };
+        self.components.push(tracked);
+        obs
+    }
+
+    /// Consults the cache for one cell: the tracked component and the stored observation, when reused.
+    fn lookup_cell(
+        &mut self,
+        rt: &dyn Runtime,
+        production: &Source,
+        suite: &Source,
+    ) -> (Tracked, Option<Observation>) {
         let id = format!("{}@{}", suite.name, production.name);
         let check_id = format!("cell:{id}");
         let kind = format!("demo-cell:{id}");
@@ -284,88 +303,85 @@ impl Directory {
             reason: None,
             proof: None,
         };
-        let mut proof = None;
-        let mut put = None;
-        let mut reused = None;
-        if self.cache.is_none() || self.runner_version.is_none() {
+        let (Some(cache), Some(runner_version)) = (&self.cache, &self.runner_version) else {
             let why = if self.cache.is_none() {
                 "store_unavailable"
             } else {
                 "runner_unavailable"
             };
             entry.reason = Some(why.into());
-        } else {
-            let deps = vec![
-                Dep::Path(MANIFEST.into()),
-                Dep::Path(suite_rel.to_owned()),
-                Dep::Path(production_rel.to_owned()),
-            ];
-            let component = Component {
-                kind,
-                version: 1,
-                deps: Deps::Declared(deps.clone()),
+            let tracked = Tracked {
+                check_id,
+                entry,
+                proof: None,
+                put: None,
             };
-            let inputs = KeyInputs {
-                runner_version: self.runner_version.clone().unwrap_or_default(),
-                analyzer_version: env!("CARGO_PKG_VERSION").into(),
-                command_template: format!("{:?} in-process cell", rt.kind()),
-                env_fingerprint: self.env_fingerprint.clone(),
-                policy: effective(&deps, &self.snapshot, Class::Policy),
-                requirements: effective(&deps, &self.snapshot, Class::Requirements),
-                seed: 0,
-                coverage_mapping: String::new(),
-                variant_binding: vec![
-                    ("production".into(), production_rel.into()),
-                    ("suite".into(), suite_rel.into()),
-                ],
-            };
-            match cache::key(&component, &inputs, &self.snapshot) {
-                Err(refusal) => entry.reason = Some(refusal.reason().into()),
-                Ok(key) => {
-                    entry.key = Some(key.as_str().to_owned());
-                    let found = self.cache.as_ref().map(|c| c.lookup(&key));
-                    match found {
-                        Some(Ok(Lookup::Hit { payload, proof: p })) => {
-                            match serde_json::from_slice::<Observation>(&payload) {
-                                Ok(obs) if obs.check_id == check_id => {
-                                    reused = Some(obs);
-                                    entry.status = CacheStatus::Reused;
-                                    entry.proof = Some(report_proof(&p));
-                                    proof = Some(*p);
-                                }
-                                _ => {
-                                    entry.reason = Some("corrupt_entry".into());
-                                    put = Some(key);
-                                }
+            return (tracked, None);
+        };
+        let (mut proof, mut put, mut reused) = (None, None, None);
+        let deps = vec![
+            Dep::Path(MANIFEST.into()),
+            Dep::Path(suite_rel.to_owned()),
+            Dep::Path(production_rel.to_owned()),
+        ];
+        let component = Component {
+            kind,
+            version: 1,
+            deps: Deps::Declared(deps.clone()),
+        };
+        let inputs = KeyInputs {
+            runner_version: runner_version.clone(),
+            analyzer_version: env!("CARGO_PKG_VERSION").into(),
+            command_template: format!("{:?} in-process cell", rt.kind()),
+            env_fingerprint: self.env_fingerprint.clone(),
+            policy: effective(&deps, &self.snapshot, Class::Policy),
+            requirements: effective(&deps, &self.snapshot, Class::Requirements),
+            seed: 0,
+            coverage_mapping: String::new(),
+            variant_binding: vec![
+                ("production".into(), production_rel.into()),
+                ("suite".into(), suite_rel.into()),
+            ],
+        };
+        match cache::key(&component, &inputs, &self.snapshot) {
+            Err(refusal) => entry.reason = Some(refusal.reason().into()),
+            Ok(key) => {
+                entry.key = Some(key.as_str().to_owned());
+                match cache.lookup(&key) {
+                    Ok(Lookup::Hit { payload, proof: p }) => {
+                        match serde_json::from_slice::<Observation>(&payload) {
+                            Ok(obs) if obs.check_id == check_id => {
+                                reused = Some(obs);
+                                entry.status = CacheStatus::Reused;
+                                entry.proof = Some(report_proof(&p));
+                                proof = Some(*p);
+                            }
+                            _ => {
+                                entry.reason = Some("corrupt_entry".into());
+                                put = Some(key);
                             }
                         }
-                        Some(Ok(Lookup::Miss { reason })) => {
-                            entry.reason = Some(reason.as_str().into());
-                            put = Some(key);
-                        }
-                        Some(Err(e)) => {
-                            self.degrade("lookup", &e);
-                            entry.reason = Some("store_unavailable".into());
-                        }
-                        None => {}
+                    }
+                    Ok(Lookup::Miss { reason }) => {
+                        entry.reason = Some(reason.as_str().into());
+                        put = Some(key);
+                    }
+                    Err(e) => {
+                        self.degrade("lookup", &e);
+                        entry.reason = Some("store_unavailable".into());
                     }
                 }
             }
         }
-        let obs = match reused {
-            Some(mut obs) => {
-                obs.freshness = Freshness::Reused;
-                obs
-            }
-            None => rt.run_suite(fixture, production, suite),
-        };
-        self.components.push(Tracked {
-            check_id,
-            entry,
-            proof,
-            put,
-        });
-        obs
+        (
+            Tracked {
+                check_id,
+                entry,
+                proof,
+                put,
+            },
+            reused,
+        )
     }
 
     fn verify(&mut self, paths: &[&str]) {

@@ -11,15 +11,10 @@ use blindhunk_repo::store::{Location, RootError, export, publish_new};
 use serde::Serialize;
 
 use crate::cli::{CliError, DataArgs, DataCommand, ErrorCode, ExportArgs, Format, PurgeArgs};
-use crate::render::escape;
+use crate::render::{cell, write_report};
 
 fn root_err(e: RootError) -> CliError {
     CliError::from_root(e, "root")
-}
-
-/// Escapes control and bidi characters, newlines included, so one record stays one line.
-fn cell(s: &str) -> String {
-    escape(s).replace('\n', "\\u{a}")
 }
 
 fn io_err(path: &Path, e: &std::io::Error) -> CliError {
@@ -196,12 +191,5 @@ pub fn execute(args: &DataArgs, out: &mut dyn Write) -> Result<u8, CliError> {
         DataCommand::Export(e) => export_cmd(e, format)?,
         DataCommand::Purge(p) => purge_cmd(p, format)?,
     };
-    match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => Ok(0),
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(0),
-        Err(e) => Err(CliError::new(
-            ErrorCode::IoError,
-            format!("cannot write data report: {e}"),
-        )),
-    }
+    write_report(out, &body, "data report", 0)
 }

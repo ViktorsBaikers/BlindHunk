@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 use blindhunk_repo::store::{Location, RunManifest, Store};
 use rusqlite::Connection;
 use serde_json::Value;
-use support::{BIN, GitRepo};
+use support::{BIN, GitRepo, error_of};
 
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
@@ -123,12 +123,6 @@ fn meta(db: &Path, key: &str) -> String {
         .unwrap()
         .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .unwrap()
-}
-
-fn error_of(out: &Output) -> Value {
-    let v: Value = serde_json::from_slice(&out.stderr)
-        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
-    v["error"].clone()
 }
 
 /// Every regular file under `dir`, relative path to bytes (symlinks are not followed).

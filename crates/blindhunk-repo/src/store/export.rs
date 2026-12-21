@@ -4,7 +4,7 @@
 //! canonical root paths never do, and every string passes through the history redaction again.
 
 use super::redact::{redact_argv, redact_json};
-use super::{Location, RootError, StoreError, discover_in, open_readonly, select};
+use super::{Location, RootError, StoreError, db_err, discover_in, open_readonly, select};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -61,13 +61,6 @@ pub fn export(
         exported_at: exported_at.to_owned(),
         roots,
     })
-}
-
-fn db_err(db: &Path, e: rusqlite::Error) -> StoreError {
-    match StoreError::from(e) {
-        StoreError::Store(m) => StoreError::Store(format!("{}: {m}", db.display())),
-        busy => busy,
-    }
 }
 
 fn read_history(db: &Path) -> Result<(Vec<Value>, Vec<Value>), StoreError> {

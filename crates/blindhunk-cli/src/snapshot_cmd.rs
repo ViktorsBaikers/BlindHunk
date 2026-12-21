@@ -1,7 +1,7 @@
 //! `blindhunk snapshot`: resolve a snapshot and print its record as text or JSON.
 
 use std::fmt::Write as _;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::Path;
 
 use blindhunk_repo::classify::Class;
@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cli::{CliError, ErrorCode, Format, SnapshotArgs};
-use crate::render::escape;
+use crate::render::{cell, write_report};
 
 impl From<Refusal> for CliError {
     fn from(r: Refusal) -> Self {
@@ -72,11 +72,6 @@ fn tag<T: Serialize>(value: &T) -> String {
         Ok(serde_json::Value::String(s)) => s,
         _ => String::new(),
     }
-}
-
-/// Escapes control characters and bidi marks, newlines included, so one record stays one line.
-fn cell(s: &str) -> String {
-    escape(s).replace('\n', "\\u{a}")
 }
 
 /// The resolved base and head, one line each (`head` is `worktree` or `index` when no commit).
@@ -203,12 +198,5 @@ pub fn execute(args: &SnapshotArgs, out: &mut dyn Write) -> Result<u8, CliError>
     } else {
         0
     };
-    match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => Ok(code),
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(code),
-        Err(e) => Err(CliError::new(
-            ErrorCode::IoError,
-            format!("cannot write snapshot: {e}"),
-        )),
-    }
+    write_report(out, &body, "snapshot", code)
 }

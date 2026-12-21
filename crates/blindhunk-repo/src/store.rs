@@ -469,24 +469,28 @@ fn list_roots(base: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
     Ok(out)
 }
 
+/// Names the database in a store error; a busy error passes through.
+pub(crate) fn db_err(db: &Path, e: rusqlite::Error) -> StoreError {
+    match StoreError::from(e) {
+        StoreError::Store(m) => StoreError::Store(format!("{}: {m}", db.display())),
+        busy => busy,
+    }
+}
+
 /// Opens a database file read-only without following a symlink; `None` for anything but a regular file.
 pub(crate) fn open_readonly(db: &Path) -> Result<Option<Connection>, StoreError> {
     if !std::fs::symlink_metadata(db).is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
-    let wrap = |e: rusqlite::Error| match StoreError::from(e) {
-        StoreError::Store(m) => StoreError::Store(format!("{}: {m}", db.display())),
-        busy => busy,
-    };
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
-    .map_err(wrap)?;
+    .map_err(|e| db_err(db, e))?;
     conn.busy_timeout(StoreOptions::default().busy_timeout)
-        .map_err(wrap)?;
+        .map_err(|e| db_err(db, e))?;
     Ok(Some(conn))
 }
 

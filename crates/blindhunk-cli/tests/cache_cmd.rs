@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use blindhunk_repo::store::{Location, Store};
 use rusqlite::{Connection, params};
 use serde_json::Value;
-use support::{BIN, GitRepo};
+use support::{BIN, GitRepo, error_of, pairs};
 
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
@@ -177,26 +177,6 @@ fn entry_keys(db: &Connection) -> Vec<String> {
         .collect()
 }
 
-fn listed(report: &Value) -> Vec<(String, String)> {
-    report["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| {
-            (
-                e["key"].as_str().unwrap().to_owned(),
-                e["root_id"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect()
-}
-
-fn error_of(out: &Output) -> Value {
-    let v: Value = serde_json::from_slice(&out.stderr)
-        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
-    v["error"].clone()
-}
-
 #[test]
 fn stats_match_store_contents_per_root() {
     let w = World::new();
@@ -312,7 +292,7 @@ fn prune_preview_lists_exactly_removed_oldest_first() {
     let preview = w.json(&["cache", "prune", "--max-bytes", "250", "--json"]);
     assert_eq!(preview["applied"], false);
     assert_eq!(preview["message"], "nothing deleted");
-    assert_eq!(listed(&preview), expected);
+    assert_eq!(pairs(&preview, "key", "root_id"), expected);
     assert_eq!(preview["entry_count"], 3);
     assert_eq!(preview["bytes"], 300);
     let affected: std::collections::BTreeSet<&String> = expected.iter().map(|e| &e.1).collect();
@@ -356,7 +336,7 @@ fn prune_preview_lists_exactly_removed_oldest_first() {
     assert_eq!(applied["applied"], true);
     assert_eq!(applied["message"], "deleted");
     assert_eq!(applied["deleted"], 3);
-    assert_eq!(listed(&applied), expected);
+    assert_eq!(pairs(&applied, "key", "root_id"), expected);
     let (left_a, left_b) = (entry_keys(&w.cache_db(&a)), entry_keys(&w.cache_db(&b)));
     // the tied `k-a` goes from the root with the smaller ID.
     let (survivor_a, survivor_b): (&[&str], &[&str]) = if a < b {
@@ -403,12 +383,12 @@ fn prune_retain_days_removes_aged_entries() {
         ("aged-a".to_owned(), a.clone()),
         ("aged-b".to_owned(), a.clone()),
     ];
-    assert_eq!(listed(&preview), expected);
+    assert_eq!(pairs(&preview, "key", "root_id"), expected);
     assert_eq!(entry_keys(&w.cache_db(&a)).len(), 3);
 
     let applied = w.json(&["cache", "prune", "--retain-days", "1", "--yes", "--json"]);
     assert_eq!(applied["applied"], true);
-    assert_eq!(listed(&applied), expected);
+    assert_eq!(pairs(&applied, "key", "root_id"), expected);
     assert_eq!(entry_keys(&w.cache_db(&a)), ["fresh"]);
 }
 
@@ -801,7 +781,10 @@ fn cache_commands_accept_root_filter() {
         "1",
         "--json",
     ]);
-    assert_eq!(listed(&preview), [("k-one".to_owned(), one.clone())]);
+    assert_eq!(
+        pairs(&preview, "key", "root_id"),
+        [("k-one".to_owned(), one.clone())]
+    );
     let applied = w.json(&[
         "cache",
         "prune",
@@ -814,7 +797,10 @@ fn cache_commands_accept_root_filter() {
         "json",
         "--no-color",
     ]);
-    assert_eq!(listed(&applied), [("k-one".to_owned(), one.clone())]);
+    assert_eq!(
+        pairs(&applied, "key", "root_id"),
+        [("k-one".to_owned(), one.clone())]
+    );
     assert!(entry_keys(&w.cache_db(&one)).is_empty());
     assert_eq!(
         entry_keys(&w.cache_db(&two)),

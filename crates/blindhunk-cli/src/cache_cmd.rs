@@ -2,7 +2,7 @@
 //! `blindhunk_repo::cache::maintenance`.
 
 use std::fmt::Write as _;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 
 use blindhunk_repo::cache::maintenance::{
     self, PrunePolicy, PruneReport, RepairReport, RootRef, Stats,
@@ -10,16 +10,11 @@ use blindhunk_repo::cache::maintenance::{
 use blindhunk_repo::store::{Location, RootError, Unmarked};
 use serde::Serialize;
 
-use crate::cli::{CacheArgs, CacheCommand, CliError, ErrorCode, Format};
-use crate::render::escape;
+use crate::cli::{CacheArgs, CacheCommand, CliError, Format};
+use crate::render::{cell, write_report};
 
 fn root_err(e: RootError) -> CliError {
     CliError::from_root(e, "cache root")
-}
-
-/// Escapes control and bidi characters, newlines included, so one record stays one line.
-fn cell(s: &str) -> String {
-    escape(s).replace('\n', "\\u{a}")
 }
 
 fn label(r: &RootRef) -> String {
@@ -167,12 +162,5 @@ pub fn execute(args: &CacheArgs, out: &mut dyn Write) -> Result<u8, CliError> {
             repair_text,
         ),
     };
-    match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => Ok(0),
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(0),
-        Err(e) => Err(CliError::new(
-            ErrorCode::IoError,
-            format!("cannot write cache report: {e}"),
-        )),
-    }
+    write_report(out, &body, "cache report", 0)
 }

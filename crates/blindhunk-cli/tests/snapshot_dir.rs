@@ -1,18 +1,19 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Output;
+use std::time::Duration;
 
 use blindhunk_cli::cli::{CliError, ErrorCode};
 use blindhunk_repo::record::SnapshotRecord;
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 const MIB16: u64 = 16 * 1024 * 1024;
 const CLASSES: [&str; 9] = [
     "policy",
@@ -45,25 +46,7 @@ fn mkfifo(path: &Path) {
 
 /// Runs the binary and fails the test when it does not finish within five seconds.
 fn run(args: &[&str], cwd: Option<&Path>) -> Output {
-    let mut cmd = Command::new(BIN);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
-    let mut child = cmd.spawn().expect("spawn blindhunk");
-    let start = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > Duration::from_secs(5) {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("blindhunk {args:?} did not finish within 5 s");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child.wait_with_output().unwrap()
+    support::run_with_timeout(args, cwd, &[], Duration::from_secs(5))
 }
 
 fn snapshot_json(dir: &Path) -> Value {

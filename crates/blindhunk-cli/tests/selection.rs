@@ -7,7 +7,9 @@ use std::path::Path;
 use std::process::Output;
 
 use serde_json::Value;
-use support::{GitRepo, armed_dirty_repo, run_blindhunk_env, tree_manifest};
+use support::{
+    GitRepo, armed_dirty_repo, ok_json_env, pairs, rows, run_blindhunk_env, tree_manifest,
+};
 
 /// `BH-TASK-` followed by 16 lowercase hex digits.
 fn is_task_id(id: &str) -> bool {
@@ -17,14 +19,6 @@ fn is_task_id(id: &str) -> bool {
 
 fn run(args: &[&str], dir: &Path, home: &Path) -> Output {
     run_blindhunk_env(args, dir, &[("BLINDHUNK_HOME", home)])
-}
-
-fn ok_json(args: &[&str], dir: &Path, home: &Path) -> Value {
-    let mut full = vec!["snapshot", "--format", "json"];
-    full.extend_from_slice(args);
-    let out = run(&full, dir, home);
-    assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
 }
 
 /// A refusal: exit 3, nothing on stdout, one JSON error object on stderr.
@@ -37,26 +31,6 @@ fn refused(args: &[&str], dir: &Path, home: &Path) -> Value {
     let v: Value = serde_json::from_slice(&out.stderr)
         .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
     v["error"].clone()
-}
-
-fn paths(v: &Value) -> Vec<(String, String)> {
-    v["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| {
-            (
-                e["path"].as_str().unwrap().to_owned(),
-                e["status"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect()
-}
-
-fn expect(rows: &[(&str, &str)]) -> Vec<(String, String)> {
-    rows.iter()
-        .map(|(p, s)| ((*p).to_owned(), (*s).to_owned()))
-        .collect()
 }
 
 /// A root commit `a`, `b` after it on main, `c` after `a` on `feature`; HEAD is `b` with dirty edits
@@ -137,7 +111,7 @@ fn selection_modes_table() {
         base: base.map(Into::into),
         head: head.map(Into::into),
         head_relative,
-        entries: expect(entries),
+        entries: rows(entries),
     };
     let mut untracked: Vec<(&str, &str)> = dirty.to_vec();
     untracked.insert(0, ("scratch.txt", "added"));
@@ -254,13 +228,13 @@ fn selection_modes_table() {
     ];
     for r in &rows {
         let args: Vec<&str> = r.args.iter().map(String::as_str).collect();
-        let v = ok_json(&args, &f.repo.dir, f.home.path());
+        let v = ok_json_env(&args, &f.repo.dir, f.home.path());
         let ctx = format!("{args:?}");
         assert_eq!(v["selection"]["mode"], r.mode, "{ctx}");
         let commit = |side: &str| v["selection"][side]["commit"].as_str().map(String::from);
         assert_eq!(commit("base"), r.base, "{ctx} base");
         assert_eq!(commit("head"), r.head, "{ctx} head");
-        assert_eq!(paths(&v), r.entries, "{ctx} entries");
+        assert_eq!(pairs(&v, "path", "status"), r.entries, "{ctx} entries");
         assert_eq!(
             v["identities"]["staged"].is_null(),
             !r.head_relative,
@@ -280,24 +254,28 @@ fn selection_modes_table() {
         }
     }
     // Specs are what the user typed; the commits are what they resolved to.
-    let v = ok_json(
+    let v = ok_json_env(
         &["--base", "main", "--head", "feature"],
         &f.repo.dir,
         f.home.path(),
     );
     assert_eq!(v["selection"]["base"]["spec"], "main");
     assert_eq!(v["selection"]["head"]["spec"], "feature");
-    let v = ok_json(&["--commit", "feature"], &f.repo.dir, f.home.path());
+    let v = ok_json_env(&["--commit", "feature"], &f.repo.dir, f.home.path());
     assert_eq!(v["selection"]["base"]["spec"], "feature^");
     assert_eq!(v["selection"]["head"]["spec"], "feature");
     // The untracked file is not part of the default comparison, and says so.
-    let plain = ok_json(&[], &f.repo.dir, f.home.path());
+    let plain = ok_json_env(&[], &f.repo.dir, f.home.path());
     assert_eq!(plain["inclusion"]["untracked"], false);
-    assert!(!paths(&plain).iter().any(|(p, _)| p == "scratch.txt"));
-    let with = ok_json(&["--include-untracked"], &f.repo.dir, f.home.path());
+    assert!(
+        !pairs(&plain, "path", "status")
+            .iter()
+            .any(|(p, _)| p == "scratch.txt")
+    );
+    let with = ok_json_env(&["--include-untracked"], &f.repo.dir, f.home.path());
     assert_eq!(with["inclusion"]["untracked"], true);
     // Paths are normalized prefixes; `src` must not match `srcx/`.
-    let scoped = ok_json(
+    let scoped = ok_json_env(
         &["--paths", "src/", "--paths", "./src"],
         &f.repo.dir,
         f.home.path(),
@@ -323,9 +301,9 @@ fn selection_modes_table() {
 fn selection_without_capture_never_creates_the_store() {
     let f = fixture();
     let home = f.home.path().join("never");
-    let v = ok_json(&["--base", &f.a, "--include-untracked"], &f.repo.dir, &home);
+    let v = ok_json_env(&["--base", &f.a, "--include-untracked"], &f.repo.dir, &home);
     assert_eq!(v["selection"]["base"]["commit"], f.a);
-    assert_eq!(paths(&v).len(), 6);
+    assert_eq!(pairs(&v, "path", "status").len(), 6);
     assert!(!home.exists());
 }
 
@@ -437,7 +415,7 @@ fn refusals_exit_three_with_remedy_and_no_snapshot() {
     );
     assert_refusal(&e, "shallow_history", "git fetch --unshallow");
     // The same revision in a full repository is not a shallow-history problem.
-    assert!(ok_json(&["--base", &f.a], &f.repo.dir, &home)["entries"].is_array());
+    assert!(ok_json_env(&["--base", &f.a], &f.repo.dir, &home)["entries"].is_array());
 
     // Text mode: the error and its remedy, nothing on stdout.
     let out = run(&["snapshot", "--base", "no-such-rev"], &f.repo.dir, &home);
@@ -547,12 +525,15 @@ fn invalid_paths_rejected() {
     // Dots inside a name are fine.
     fs::create_dir_all(f.repo.path("v1..2")).unwrap();
     f.repo.write("v1..2/f.txt", "x\n");
-    let v = ok_json(
+    let v = ok_json_env(
         &["--paths", "v1..2", "--include-untracked"],
         &f.repo.dir,
         &home,
     );
-    assert_eq!(paths(&v), expect(&[("v1..2/f.txt", "added")]));
+    assert_eq!(
+        pairs(&v, "path", "status"),
+        rows(&[("v1..2/f.txt", "added")])
+    );
 }
 
 /// Revisions that look like options never reach Git as options: they are unknown revisions.
@@ -595,7 +576,7 @@ fn option_looking_revisions_are_refused_as_unknown_revisions() {
     }
     assert!(!planted.exists());
     // Control: the first-parent and merge-base wrappers only ever see commits Git resolved.
-    let v = ok_json(
+    let v = ok_json_env(
         &["--base", "main", "--head", "feature", "--merge-base"],
         &f.repo.dir,
         &home,
@@ -639,11 +620,12 @@ fn selection_modes_leave_repo_byte_identical() {
             );
         }
         // The task-start modes too, now that an ID exists.
-        let id = ok_json(&["--capture-task-start"], &repo.dir, &home)["selection"]["task_start_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        ok_json(&["--task-start", &id], &repo.dir, &home);
+        let id =
+            ok_json_env(&["--capture-task-start"], &repo.dir, &home)["selection"]["task_start_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        ok_json_env(&["--task-start", &id], &repo.dir, &home);
         assert_eq!(
             tree_manifest(&repo.dir),
             before,
@@ -659,10 +641,13 @@ fn plain_directory_scopes_paths_and_refuses_revisions() {
     fs::create_dir(dir.path().join("src")).unwrap();
     fs::write(dir.path().join("src/a.txt"), "a").unwrap();
     fs::write(dir.path().join("b.txt"), "b").unwrap();
-    let v = ok_json(&["--paths", "src"], dir.path(), home.path());
+    let v = ok_json_env(&["--paths", "src"], dir.path(), home.path());
     assert_eq!(v["comparison"]["reason"], "not a git repository");
     assert_eq!(v["inclusion"]["paths"], serde_json::json!(["src"]));
-    assert_eq!(paths(&v), expect(&[("src/a.txt", "present")]));
+    assert_eq!(
+        pairs(&v, "path", "status"),
+        rows(&[("src/a.txt", "present")])
+    );
     // No Git work tree, no revisions: never a silent directory snapshot instead.
     for args in [
         &["--base", "HEAD"][..],
@@ -721,7 +706,7 @@ fn unborn_head_cannot_be_the_merge_base_partner() {
         "{e}"
     );
     // With an explicit head the merge base is well defined.
-    let v = ok_json(
+    let v = ok_json_env(
         &["--base", "main", "--head", "main", "--merge-base"],
         &r.dir,
         home.path(),

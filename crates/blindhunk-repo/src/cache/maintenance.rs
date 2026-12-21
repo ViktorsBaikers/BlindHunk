@@ -5,7 +5,9 @@
 
 use super::{Row, now};
 use crate::store::migrate::{CACHE_MIGRATIONS, open_db};
-use crate::store::{Location, RootError, StoreError, StoreOptions, Unmarked, discover_in, select};
+use crate::store::{
+    Location, RootError, StoreError, StoreOptions, Unmarked, db_err, discover_in, select,
+};
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, params};
 use serde::Serialize;
@@ -185,10 +187,7 @@ fn unreadable(db: &Path, e: rusqlite::Error) -> StoreError {
             db.display()
         ))
     } else {
-        match StoreError::from(e) {
-            StoreError::Store(m) => StoreError::Store(format!("{}: {m}", db.display())),
-            busy => busy,
-        }
+        db_err(db, e)
     }
 }
 

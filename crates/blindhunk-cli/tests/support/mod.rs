@@ -77,28 +77,43 @@ impl GitRepo {
     }
 }
 
-/// Runs the binary and fails the test when it does not finish within a minute.
-pub fn run_blindhunk_env(args: &[&str], cwd: &Path, env: &[(&str, &Path)]) -> Output {
+/// Runs the binary and fails the test when it does not finish within `limit`.
+pub fn run_with_timeout(
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(&str, &Path)],
+    limit: Duration,
+) -> Output {
     let mut cmd = Command::new(BIN);
     cmd.args(args)
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn blindhunk");
     let start = std::time::Instant::now();
     while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > Duration::from_secs(60) {
+        if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("blindhunk {args:?} did not finish within 60 s");
+            panic!(
+                "blindhunk {args:?} did not finish within {} s",
+                limit.as_secs()
+            );
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     child.wait_with_output().unwrap()
+}
+
+/// Runs the binary and fails the test when it does not finish within a minute.
+pub fn run_blindhunk_env(args: &[&str], cwd: &Path, env: &[(&str, &Path)]) -> Output {
+    run_with_timeout(args, Some(cwd), env, Duration::from_secs(60))
 }
 
 pub fn run_blindhunk(args: &[&str], cwd: &Path) -> Output {
@@ -112,6 +127,43 @@ pub fn snapshot_json(dir: &Path, extra: &[&str]) -> Value {
     let out = run_blindhunk(&args, dir);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+/// `snapshot --format json` of `dir` with `BLINDHUNK_HOME` set to `home`; exit 0 and valid JSON are asserted.
+pub fn ok_json_env(args: &[&str], dir: &Path, home: &Path) -> Value {
+    let mut full = vec!["snapshot", "--format", "json"];
+    full.extend_from_slice(args);
+    let out = run_blindhunk_env(&full, dir, &[("BLINDHUNK_HOME", home)]);
+    assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+/// The one JSON error object on stderr.
+pub fn error_of(out: &Output) -> Value {
+    let v: Value = serde_json::from_slice(&out.stderr)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    v["error"].clone()
+}
+
+/// `(a, b)` string fields of every element of `v["entries"]`.
+pub fn pairs(v: &Value, a: &str, b: &str) -> Vec<(String, String)> {
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e[a].as_str().unwrap().to_owned(),
+                e[b].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+pub fn rows(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(p, s)| ((*p).into(), (*s).into()))
+        .collect()
 }
 
 pub fn entry<'a>(v: &'a Value, path: &str) -> &'a Value {

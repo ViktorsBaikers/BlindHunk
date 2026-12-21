@@ -6,8 +6,8 @@
 //! Every database is write-locked before anything is unlinked.
 
 use super::{
-    Found, Location, MARKER, RootError, StoreError, StoreOptions, Unmarked, discover, marked,
-    open_readonly, select,
+    Found, Location, MARKER, RootError, StoreError, StoreOptions, Unmarked, db_err, discover,
+    marked, open_readonly, select,
 };
 use crate::cache::maintenance::RootRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
@@ -219,10 +219,7 @@ fn lock(db: &Path) -> Result<Option<Connection>, StoreError> {
         {
             Ok(None)
         }
-        Err(e) => Err(match StoreError::from(e) {
-            StoreError::Store(m) => StoreError::Store(format!("{}: {m}", db.display())),
-            busy => busy,
-        }),
+        Err(e) => Err(db_err(db, e)),
     }
 }
 

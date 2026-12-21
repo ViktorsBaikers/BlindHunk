@@ -1,8 +1,11 @@
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
+use std::io::{ErrorKind, Write};
 
 use blindhunk_core::report::{CheckStatus, Finding, Report};
 use serde::Serialize;
+
+use crate::cli::{CliError, ErrorCode};
 
 fn name(v: &impl Serialize) -> String {
     serde_json::to_value(v)
@@ -34,6 +37,23 @@ pub fn escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Escapes control and bidi characters, newlines included, so one record stays one line.
+pub fn cell(s: &str) -> String {
+    escape(s).replace('\n', "\\u{a}")
+}
+
+/// Writes `body` to `out`, treating a closed pipe as delivered.
+pub fn write_report(out: &mut dyn Write, body: &str, what: &str, code: u8) -> Result<u8, CliError> {
+    match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(code),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(code),
+        Err(e) => Err(CliError::new(
+            ErrorCode::IoError,
+            format!("cannot write {what}: {e}"),
+        )),
+    }
 }
 
 struct Out(String);

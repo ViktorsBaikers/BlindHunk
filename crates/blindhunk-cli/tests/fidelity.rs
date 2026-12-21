@@ -13,7 +13,7 @@ use blindhunk_repo::git::Git;
 use blindhunk_repo::record::{EntryStatus, IncompleteReason};
 use blindhunk_repo::snapshot::{changes, side};
 use serde_json::Value;
-use support::{GitRepo, digest, entry, run_blindhunk, snapshot_json};
+use support::{GitRepo, digest, entry, pairs, run_blindhunk, snapshot_json};
 
 const LFS_POINTER: &str = "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n";
 
@@ -89,17 +89,7 @@ fn fidelity_repo() -> Fixture {
 }
 
 fn statuses(v: &Value) -> BTreeMap<String, String> {
-    v["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| {
-            (
-                e["path"].as_str().unwrap().to_owned(),
-                e["status"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect()
+    pairs(v, "path", "status").into_iter().collect()
 }
 
 #[test]

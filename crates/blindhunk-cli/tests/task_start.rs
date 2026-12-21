@@ -9,46 +9,18 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use serde_json::Value;
-use support::{GitRepo, run_blindhunk_env, tree_manifest};
+use support::{GitRepo, ok_json_env, pairs, rows, run_blindhunk_env, tree_manifest};
 
 fn run(args: &[&str], dir: &Path, home: &Path) -> Output {
     run_blindhunk_env(args, dir, &[("BLINDHUNK_HOME", home)])
 }
 
-fn ok_json(args: &[&str], dir: &Path, home: &Path) -> Value {
-    let mut full = vec!["snapshot", "--format", "json"];
-    full.extend_from_slice(args);
-    let out = run(&full, dir, home);
-    assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
-}
-
 fn capture(dir: &Path, home: &Path) -> (String, Value) {
-    let v = ok_json(&["--capture-task-start"], dir, home);
+    let v = ok_json_env(&["--capture-task-start"], dir, home);
     (
         v["selection"]["task_start_id"].as_str().unwrap().to_owned(),
         v,
     )
-}
-
-fn changed(v: &Value) -> Vec<(String, String)> {
-    v["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| {
-            (
-                e["path"].as_str().unwrap().to_owned(),
-                e["status"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect()
-}
-
-fn rows(list: &[(&str, &str)]) -> Vec<(String, String)> {
-    list.iter()
-        .map(|(p, s)| ((*p).into(), (*s).into()))
-        .collect()
 }
 
 fn base_repo() -> GitRepo {
@@ -71,18 +43,18 @@ fn task_start_reports_only_changes_since_capture() {
     let before = tree_manifest(&r.dir);
 
     // Nothing changed since: nothing to report.
-    let same = ok_json(&["--task-start", &id], &r.dir, home.path());
-    assert_eq!(changed(&same), rows(&[]));
+    let same = ok_json_env(&["--task-start", &id], &r.dir, home.path());
+    assert_eq!(pairs(&same, "path", "status"), rows(&[]));
     // Comparing changes nothing in the repository (capture writes to the store only).
     assert_eq!(tree_manifest(&r.dir), before);
 
     r.write("b.txt", "b-after\n");
     r.write("new.txt", "n\n");
-    let v = ok_json(&["--task-start", &id], &r.dir, home.path());
+    let v = ok_json_env(&["--task-start", &id], &r.dir, home.path());
     assert_eq!(v["selection"]["mode"], "task_start");
     assert_eq!(v["selection"]["task_start_id"], id);
     assert_eq!(
-        changed(&v),
+        pairs(&v, "path", "status"),
         rows(&[("b.txt", "modified"), ("new.txt", "added")])
     );
     // The base is exactly the captured worktree, pre-existing edit and untracked file included.
@@ -99,21 +71,21 @@ fn task_start_reports_only_changes_since_capture() {
     r.write("b.txt", "b\n");
     fs::remove_file(r.path("pre-existing.txt")).unwrap();
     r.write("a.txt", "a-before\n");
-    let v = ok_json(&["--task-start", &id], &r.dir, home.path());
+    let v = ok_json_env(&["--task-start", &id], &r.dir, home.path());
     assert_eq!(
-        changed(&v),
+        pairs(&v, "path", "status"),
         rows(&[("new.txt", "added"), ("pre-existing.txt", "deleted")])
     );
     // Contents that are no longer known are not claimed to be binary.
     assert!(v["entries"][1]["binary"].is_null());
 
     // `--paths` scopes both sides.
-    let v = ok_json(
+    let v = ok_json_env(
         &["--task-start", &id, "--paths", "new.txt"],
         &r.dir,
         home.path(),
     );
-    assert_eq!(changed(&v), rows(&[("new.txt", "added")]));
+    assert_eq!(pairs(&v, "path", "status"), rows(&[("new.txt", "added")]));
 }
 
 /// Entries whose bytes were not readable at capture time are never reported unchanged.
@@ -149,8 +121,8 @@ fn task_start_opaque_entries_are_never_unchanged() {
         "{captured}"
     );
 
-    let v = ok_json(&["--task-start", &id], &r.dir, home.path());
-    let got = changed(&v);
+    let v = ok_json_env(&["--task-start", &id], &r.dir, home.path());
+    let got = pairs(&v, "path", "status");
     assert_eq!(
         got,
         rows(&[("big.bin", "modified"), ("vendor/lib", "modified")]),
@@ -351,7 +323,7 @@ fn unknown_task_start_exit_three() {
             .to_string()
             .contains(&foreign)
     );
-    assert!(ok_json(&["--task-start", &foreign], &other, home.path())["entries"].is_array());
+    assert!(ok_json_env(&["--task-start", &foreign], &other, home.path())["entries"].is_array());
 
     // Outside a Git work tree there is nothing to compare with.
     let plain = tempfile::tempdir().unwrap();
@@ -443,9 +415,9 @@ fn tampered_task_start_records_are_refused_or_modified() {
         list[a]["incomplete"] = "unreadable".into();
         list[b]["digest"] = Value::Null;
     });
-    let v = ok_json(&["--task-start", &id], &r.dir, home.path());
+    let v = ok_json_env(&["--task-start", &id], &r.dir, home.path());
     assert_eq!(
-        changed(&v),
+        pairs(&v, "path", "status"),
         rows(&[("a.txt", "modified"), ("b.txt", "modified")])
     );
 }

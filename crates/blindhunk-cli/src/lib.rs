@@ -21,6 +21,7 @@ use clap::Parser;
 
 use cli::{Cli, CliError, Command, DemoArgs, EXIT_INVALID, ErrorCode, Format, RuntimeArg};
 use fixture::FixtureSource;
+use render::write_report;
 
 fn cancelled(skipped: usize, err: &mut dyn Write) {
     let _ = writeln!(err, "cancelled; {skipped} cells not run");
@@ -138,14 +139,7 @@ pub fn deliver(
         }
         return Ok(code);
     }
-    match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => Ok(code),
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(code),
-        Err(e) => Err(CliError::new(
-            ErrorCode::IoError,
-            format!("cannot write report: {e}"),
-        )),
-    }
+    write_report(out, &body, "report", code)
 }
 
 fn source(args: &DemoArgs) -> Result<FixtureSource, CliError> {
