@@ -54,10 +54,41 @@ pub struct Options {
     pub variant: String,
 }
 
-pub fn run(opts: &Options) -> Result<Report, FixtureError> {
-    let fixture = fixture::load(opts.runtime, &opts.variant, &FixtureSource::Embedded)?;
-    let expected = fixture::load_expected(opts.runtime, &FixtureSource::Embedded)?;
+pub fn run_in(opts: &Options, source: &FixtureSource) -> Result<Report, FixtureError> {
+    let fixture = fixture::load(opts.runtime, &opts.variant, source)?;
+    let expected = fixture::load_expected(opts.runtime, source)?;
     run_with(&*runtime::registry(opts.runtime), &fixture, &expected, opts)
+}
+
+/// Total rollback units x probe inputs one run may evaluate (each probe is bounded by the step budget).
+const MAX_PROBE_WORK: usize = 8_192;
+/// Total bytes of reverted-source copies one run may hold.
+const MAX_UNIT_BYTES: usize = 64 << 20;
+
+/// Refuses a fixture whose rollback units would exceed the unit, work or memory bounds, counting
+/// them from the diff before any unit text is built or any cell is evaluated.
+fn check_rollback_work(fixture: &Fixture) -> Result<(), FixtureError> {
+    let (mut units, mut bytes) = (0, 0);
+    for name in ["candidate", "corrected"] {
+        let changed = fixture.production(name);
+        let count = diff::unit_count(fixture.production("base"), changed);
+        if count > fixture::MAX_ENTRIES {
+            return Err(FixtureError(format!(
+                "more than {} rollback units between base and {name}",
+                fixture::MAX_ENTRIES
+            )));
+        }
+        units += count;
+        bytes += count * changed.text.len();
+    }
+    if units * fixture.probe_args.len() > MAX_PROBE_WORK || bytes > MAX_UNIT_BYTES {
+        return Err(FixtureError(format!(
+            "rollback units ({units}) x probe inputs ({}) exceed the {MAX_PROBE_WORK} work or {} MiB copy limit",
+            fixture.probe_args.len(),
+            MAX_UNIT_BYTES >> 20
+        )));
+    }
+    Ok(())
 }
 
 pub fn run_with(
@@ -66,6 +97,7 @@ pub fn run_with(
     expected: &Source,
     opts: &Options,
 ) -> Result<Report, FixtureError> {
+    check_rollback_work(fixture)?;
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -147,7 +179,14 @@ pub fn run_with(
         .map(|s| analyze::stage(*s, &evidence))
         .collect();
 
-    let comparison = expect::compare(expected, &fixture.variant, &cells, &observations, &stages)?;
+    let comparison = expect::compare(
+        expected,
+        &fixture.variant,
+        &fixture.variants,
+        &cells,
+        &observations,
+        &stages,
+    )?;
     let demo_verdict = verdict::evaluate(&EvaluationInput {
         scope: "demo".into(),
         checks: comparison.checks,

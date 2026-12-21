@@ -9,6 +9,22 @@ pub struct Unit {
     pub reverted: Source,
 }
 
+/// How many units `rollback_units` would build, counted from the diff alone (no text is copied).
+pub fn unit_count(base: &Source, changed: &Source) -> usize {
+    TextDiff::from_lines(&base.text, &changed.text)
+        .ops()
+        .iter()
+        .filter(|op| op.tag() != DiffTag::Equal)
+        .map(|op| {
+            if op.old_range().len() == op.new_range().len() {
+                op.old_range().len()
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
 /// ASM-003: a hunk with equal removed and added line counts splits into positional line pairs;
 /// any other hunk is one unit. Each unit carries `changed` with only that unit put back to base.
 pub fn rollback_units(base: &Source, changed: &Source, path: &str) -> Vec<Unit> {

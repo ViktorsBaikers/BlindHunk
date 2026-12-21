@@ -12,7 +12,8 @@ use std::process::ExitCode;
 use blindhunk_core::report::{CheckStatus, Report, State};
 use clap::Parser;
 
-use cli::{Cli, Command, Format};
+use cli::{Cli, Command, DemoArgs, Format, RuntimeArg};
+use fixture::{FixtureError, FixtureSource};
 
 const EXIT_INVALID: u8 = 3;
 
@@ -42,6 +43,16 @@ pub fn emit(report: &Report, format: Format, out: &mut dyn Write, err: &mut dyn 
     }
 }
 
+fn source(args: &DemoArgs) -> Result<FixtureSource, FixtureError> {
+    match &args.fixture_dir {
+        None => Ok(FixtureSource::Embedded),
+        Some(_) if args.runtime != RuntimeArg::Native => Err(FixtureError(
+            "--fixture-dir is native-only: python and typescript run only the bundled controlled fixtures".into(),
+        )),
+        Some(path) => FixtureSource::directory(path),
+    }
+}
+
 pub fn run() -> ExitCode {
     runtime::cancel_install();
     let cli = match Cli::try_parse() {
@@ -54,11 +65,13 @@ pub fn run() -> ExitCode {
     };
     let Command::Demo(args) = cli.command;
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
-    ExitCode::from(match demo::run(&args.options()) {
-        Ok(report) => emit(&report, args.format(), &mut out, &mut err),
-        Err(e) => {
-            let _ = writeln!(err, "error: {e}");
-            EXIT_INVALID
-        }
-    })
+    ExitCode::from(
+        match source(&args).and_then(|s| demo::run_in(&args.options(), &s)) {
+            Ok(report) => emit(&report, args.format(), &mut out, &mut err),
+            Err(e) => {
+                let _ = writeln!(err, "error: {e}");
+                EXIT_INVALID
+            }
+        },
+    )
 }

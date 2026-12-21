@@ -1,6 +1,9 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use blindhunk_core::report::{ContractDigest, Digest, IdentityKind, Inputs, RuntimeKind};
 use serde::Deserialize;
@@ -14,6 +17,11 @@ pub const PRODUCTIONS: [&str; 3] = ["base", "candidate", "corrected"];
 pub const SUITES: [&str; 3] = ["old", "candidate", "restored"];
 const STANDARD: &str = "standard";
 const ROOT: &str = "fixtures/retry";
+const MAX_FILE_BYTES: u64 = 1 << 20;
+/// Cap on every manifest- or file-supplied list that drives evaluation work (and on tree entries).
+pub const MAX_ENTRIES: usize = 256;
+/// Total bytes a directory source may hold or read: 8 MiB.
+const MAX_TOTAL_BYTES: u64 = 8 << 20;
 
 pub fn embedded() -> &'static [(&'static str, &'static [u8])] {
     embedded::FILES
@@ -36,13 +44,79 @@ fn err<T>(msg: impl fmt::Display) -> Result<T, FixtureError> {
 
 pub enum FixtureSource {
     Embedded,
+    /// A canonical, guarded tree on disk; build it with `FixtureSource::directory`.
+    Directory(DirectoryRoot),
+}
+
+/// A canonical UTF-8 root plus the bytes still readable from it; only `directory()` builds one.
+pub struct DirectoryRoot {
+    path: PathBuf,
+    text: String,
+    remaining: Cell<u64>,
+}
+
+fn scan(dir: &Path, entries: &mut usize, bytes: &mut u64) -> Result<(), FixtureError> {
+    let listing =
+        fs::read_dir(dir).or_else(|e| err(format!("cannot list fixture directory: {e}")))?;
+    for entry in listing {
+        let path = entry
+            .or_else(|e| err(format!("cannot list fixture directory: {e}")))?
+            .path();
+        let meta = fs::symlink_metadata(&path)
+            .or_else(|e| err(format!("cannot inspect fixture entry: {e}")))?;
+        *entries += 1;
+        if *entries > MAX_ENTRIES {
+            return err(format!("fixture tree has more than {MAX_ENTRIES} entries"));
+        }
+        let kind = meta.file_type();
+        let shown = path.file_name().unwrap_or_default().to_string_lossy();
+        if kind.is_symlink() {
+            return err(format!("fixture entry `{shown}` is a symlink"));
+        } else if kind.is_dir() {
+            scan(&path, entries, bytes)?;
+        } else if !kind.is_file() {
+            return err(format!("fixture entry `{shown}` is not a regular file"));
+        } else if meta.len() > MAX_FILE_BYTES {
+            return err(format!("fixture file `{shown}` is larger than 1 MiB"));
+        } else {
+            *bytes += meta.len();
+            if *bytes > MAX_TOTAL_BYTES {
+                return err("fixture tree totals more than 8 MiB");
+            }
+        }
+    }
+    Ok(())
 }
 
 impl FixtureSource {
+    /// Canonicalizes `path` and refuses a non-UTF-8 root and a tree holding symlinks, special
+    /// files, files over 1 MiB, more than 256 entries or more than 8 MiB in total. The tree is
+    /// only ever read.
+    pub fn directory(path: &Path) -> Result<Self, FixtureError> {
+        let root = fs::canonicalize(path)
+            .or_else(|e| err(format!("fixture directory `{}`: {e}", path.display())))?;
+        if !root.is_dir() {
+            return err(format!(
+                "fixture directory `{}` is not a directory",
+                path.display()
+            ));
+        }
+        let Some(text) = root.to_str().map(str::to_owned) else {
+            return err("fixture directory path is not UTF-8");
+        };
+        scan(&root, &mut 0, &mut 0)?;
+        Ok(Self::Directory(DirectoryRoot {
+            path: root,
+            text,
+            remaining: Cell::new(MAX_TOTAL_BYTES),
+        }))
+    }
+
     /// Arguments that make a reproduction command select this same source.
     pub fn reproduce_args(&self) -> Vec<String> {
         match self {
             Self::Embedded => Vec::new(),
+            Self::Directory(root) => vec!["--fixture-dir".into(), root.text.clone()],
         }
     }
 
@@ -62,7 +136,91 @@ impl FixtureSource {
                     Err(_) => err(format!("fixture file {ROOT}/{key} is not UTF-8")),
                 }
             }
+            Self::Directory(root) => read_guarded(root, rel),
         }
+    }
+}
+
+fn open_no_follow(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    true
+}
+
+/// Reads `rel` below the root, refusing absolute or `..` paths, symlinks, special files, oversize
+/// files and any read past the total byte budget.
+fn read_guarded(root: &DirectoryRoot, rel: &str) -> Result<Source, FixtureError> {
+    let rel_path = Path::new(rel);
+    if rel.is_empty()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return err(format!(
+            "fixture path `{rel}` must be relative and stay inside the fixture directory"
+        ));
+    }
+    let mut path = root.path.clone();
+    let mut checked = None;
+    for part in rel_path.components() {
+        path.push(part);
+        let m = fs::symlink_metadata(&path)
+            .or_else(|e| err(format!("cannot read fixture file `{rel}`: {e}")))?;
+        if m.file_type().is_symlink() {
+            return err(format!("fixture path `{rel}` passes through a symlink"));
+        }
+        checked = Some(m);
+    }
+    let not_regular = || err(format!("fixture path `{rel}` is not a regular file"));
+    let Some(checked) = checked.filter(fs::Metadata::is_file) else {
+        return not_regular();
+    };
+    let file =
+        open_no_follow(&path).or_else(|e| err(format!("cannot read fixture file `{rel}`: {e}")))?;
+    let opened = file
+        .metadata()
+        .or_else(|e| err(format!("cannot read fixture file `{rel}`: {e}")))?;
+    if !opened.is_file() || !same_file(&checked, &opened) {
+        return not_regular();
+    }
+    if opened.len() > MAX_FILE_BYTES {
+        return err(format!("fixture file `{rel}` is larger than 1 MiB"));
+    }
+    let allowed = MAX_FILE_BYTES.min(root.remaining.get());
+    let mut bytes = Vec::new();
+    file.take(allowed + 1)
+        .read_to_end(&mut bytes)
+        .or_else(|e| err(format!("cannot read fixture file `{rel}`: {e}")))?;
+    if bytes.len() as u64 > allowed {
+        return err(format!(
+            "fixture file `{rel}` exceeds the 1 MiB file or 8 MiB total read limit"
+        ));
+    }
+    root.remaining
+        .set(root.remaining.get() - bytes.len() as u64);
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Source {
+            name: String::new(),
+            path: format!("fixture-dir/{rel}"),
+            text,
+        }),
+        Err(_) => err(format!("fixture file `{rel}` is not UTF-8")),
     }
 }
 
@@ -114,6 +272,10 @@ pub struct Requirements {
 pub struct Fixture {
     pub runtime: RuntimeKind,
     pub variant: String,
+    /// `standard` plus every variant the manifest declares.
+    pub variants: Vec<String>,
+    /// Arguments that make a reproduction command select the source this fixture came from.
+    pub reproduce_args: Vec<String>,
     pub function: String,
     pub source_path: String,
     pub suite_path: String,
@@ -263,10 +425,31 @@ pub fn load(
     let contract_paths = spec
         .and_then(|s| s.contracts.as_ref())
         .unwrap_or(&manifest.contracts);
-    let mut contracts = Vec::new();
+    if contract_paths.len() > MAX_ENTRIES {
+        return err(format!(
+            "{}: more than {MAX_ENTRIES} contracts",
+            manifest_file.path
+        ));
+    }
+    let mut contracts: Vec<Contract> = Vec::new();
+    let mut seen = Vec::new();
     for rel in contract_paths {
+        let normal: PathBuf = Path::new(rel).components().collect();
+        if seen.contains(&normal) {
+            return err(format!(
+                "{}: duplicate contract path `{rel}`",
+                manifest_file.path
+            ));
+        }
+        seen.push(normal);
         let file = source.read(dir, rel)?;
         let parsed: ContractFile = parse(&file)?;
+        if contracts.iter().any(|c| c.id == parsed.id) {
+            return err(format!(
+                "{}: duplicate contract id `{}`",
+                file.path, parsed.id
+            ));
+        }
         contracts.push(Contract {
             id: parsed.id,
             text: parsed.text,
@@ -276,6 +459,15 @@ pub fn load(
     }
     let req_file = source.read(dir, "requirements.toml")?;
     let req: RequirementsFile = parse(&req_file)?;
+    let case_lists = contracts
+        .iter()
+        .map(|c| (&c.file.path, c.cases.len()))
+        .chain([(&req_file.path, req.cases.len())]);
+    for (path, count) in case_lists {
+        if count > MAX_ENTRIES {
+            return err(format!("{path}: more than {MAX_ENTRIES} cases"));
+        }
+    }
     let requirements = Requirements {
         id: req.id,
         quote: req.quote,
@@ -283,10 +475,21 @@ pub fn load(
         file: req_file,
     };
 
-    let mut probe_args = Vec::new();
+    if manifest.probe_inputs.len() > MAX_ENTRIES {
+        return err(format!(
+            "{}: more than {MAX_ENTRIES} probe inputs",
+            manifest_file.path
+        ));
+    }
+    let mut probe_args: Vec<Vec<Value>> = Vec::new();
     for text in &manifest.probe_inputs {
         match serde_json::from_str(text) {
-            Ok(v) => probe_args.push(vec![v]),
+            Ok(v) => {
+                let args = vec![v];
+                if !probe_args.contains(&args) {
+                    probe_args.push(args);
+                }
+            }
             Err(e) => return err(format!("{}: probe input `{text}`: {e}", manifest_file.path)),
         }
     }
@@ -297,12 +500,29 @@ pub fn load(
     for case in oracle {
         if !probe_args.contains(&case.args) {
             probe_args.push(case.args.clone());
+            if probe_args.len() > MAX_ENTRIES {
+                return err(format!(
+                    "{}: more than {MAX_ENTRIES} probe inputs once oracle case arguments are added",
+                    manifest_file.path
+                ));
+            }
         }
     }
-
+    let variants = std::iter::once(STANDARD)
+        .chain(
+            manifest
+                .variants
+                .keys()
+                .map(String::as_str)
+                .filter(|v| *v != STANDARD),
+        )
+        .map(str::to_owned)
+        .collect();
     Ok(Fixture {
         runtime,
         variant: variant.to_owned(),
+        variants,
+        reproduce_args: source.reproduce_args(),
         function: manifest.function,
         source_path: manifest.source_path,
         suite_path: manifest.suite_path,
@@ -313,4 +533,23 @@ pub fn load(
         contracts,
         requirements,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_budget_is_enforced_across_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), "12345").unwrap();
+        let Ok(FixtureSource::Directory(root)) = FixtureSource::directory(tmp.path()) else {
+            panic!("directory source");
+        };
+        root.remaining.set(8);
+        assert_eq!(read_guarded(&root, "a.txt").unwrap().text, "12345");
+        assert_eq!(root.remaining.get(), 3);
+        let e = read_guarded(&root, "a.txt").unwrap_err();
+        assert!(e.0.contains("8 MiB total read limit"), "{e}");
+    }
 }

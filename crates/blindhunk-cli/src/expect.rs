@@ -43,8 +43,6 @@ struct ExpectedFinding {
     case_id: String,
 }
 
-const VARIANTS: [&str; 3] = ["standard", "mixed-block", "removed-contract"];
-
 pub struct Comparison {
     pub expectation: Expectation,
     pub checks: Vec<CheckResult>,
@@ -92,10 +90,11 @@ fn stage_status(equal: bool, observed: Option<State>, evidence: &[&CheckResult])
 /// else is a real mismatch. An observed cell with no expectation, or an expected cell that was
 /// not observed, fails. Each selected stage gets a check against its expected state, and its
 /// finding set when one is declared; a selected stage with no expectation fails. Stage
-/// expectations name their variant (default `standard`); only those of `variant` apply.
+/// expectations name their variant (default `standard`); only those of `variant` apply and each must name one of `variants`.
 pub fn compare(
     expected: &Source,
     variant: &str,
+    variants: &[String],
     cells: &[MatrixCell],
     observations: &[Observation],
     stages: &[Stage],
@@ -106,7 +105,7 @@ pub fn compare(
         .stages
         .iter()
         .filter_map(|w| w.variant.as_deref())
-        .find(|v| !VARIANTS.contains(v))
+        .find(|v| !variants.iter().any(|known| known == v))
     {
         return Err(FixtureError(format!(
             "{}: unknown variant `{bad}`",

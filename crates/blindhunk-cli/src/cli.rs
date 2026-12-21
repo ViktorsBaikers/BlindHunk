@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use blindhunk_core::report::RuntimeKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -39,6 +41,9 @@ pub struct DemoArgs {
     pub stage: Vec<StageKind>,
     #[arg(long, default_value = "standard")]
     pub variant: String,
+    /// Run the native fixture tree at PATH instead of the bundled one (native runtime only)
+    #[arg(long, value_name = "PATH")]
+    pub fixture_dir: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "text")]
     pub format: Format,
     /// Same as `--format json`

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::StageKind;
 use super::diff::{self, Unit};
-use crate::fixture::{Fixture, FixtureSource};
+use crate::fixture::Fixture;
 
 const RULE_VERSION: u32 = 1;
 const PRESERVE: &str = "BH.BEHAVIOR.PRESERVE";
@@ -366,7 +366,7 @@ fn reproduce(ev: &Evidence, kind: StageKind) -> Reproduce {
     ]
     .map(String::from)
     .to_vec();
-    argv.extend(FixtureSource::Embedded.reproduce_args());
+    argv.extend(fx.reproduce_args.iter().cloned());
     Reproduce { argv }
 }
 

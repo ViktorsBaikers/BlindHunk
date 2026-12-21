@@ -5,6 +5,7 @@ use serde_json::Value;
 
 const MAX_STEPS: u32 = 10_000;
 const MAX_DEPTH: usize = 64;
+const MAX_TESTS: usize = 256;
 // Bounds Rust recursion: 64 nested `if`/call levels inside each of 64 nested calls would overflow the stack.
 const MAX_NEST: usize = 512;
 
@@ -581,6 +582,9 @@ struct Test {
 }
 
 fn parse_suite(src: &str) -> Result<Vec<Test>, Error> {
+    if logical_lines(src).nth(MAX_TESTS).is_some() {
+        return syntax(1, format_args!("more than {MAX_TESTS} tests"));
+    }
     logical_lines(src)
         .map(|(n, text)| {
             let mut p = Parser::new(text, n)?;
