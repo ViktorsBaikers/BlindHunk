@@ -31,10 +31,19 @@ pub struct Digested {
 }
 
 /// What reading one path produced; `mode` is `None` when the path is not a file, symlink or gitlink.
+/// `lfs`: the bytes are a Git LFS pointer (the digest is the pointer's; the object is never fetched).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadOutcome {
     pub mode: Option<Mode>,
     pub content: Result<Digested, IncompleteReason>,
+    pub lfs: bool,
+}
+
+const LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/v1";
+
+/// Whether `bytes` open with the Git LFS pointer version line.
+pub fn is_lfs_pointer(bytes: &[u8]) -> bool {
+    bytes.starts_with(LFS_POINTER_PREFIX)
 }
 
 impl ReadOutcome {
@@ -42,6 +51,7 @@ impl ReadOutcome {
         Self {
             mode,
             content: Err(reason),
+            lfs: false,
         }
     }
 
@@ -149,6 +159,7 @@ fn read_regular(dir: &OwnedFd, name: &CStr, st: &libc::stat) -> ReadOutcome {
             digest: file_digest(&bytes),
             binary: bytes.iter().take(BINARY_SCAN_BYTES).any(|b| *b == 0),
         }),
+        lfs: is_lfs_pointer(&bytes),
     }
 }
 
@@ -163,6 +174,7 @@ fn read_at(dir: &OwnedFd, name: &CStr) -> io::Result<ReadOutcome> {
                     digest: file_digest(&text),
                     binary: false,
                 }),
+                lfs: false,
             },
             Err(_) => ReadOutcome::unreadable(),
         },

@@ -3,7 +3,7 @@
 //! Tree and index bytes come from `cat-file --batch` (no filters); worktree bytes come straight
 //! from disk through the no-follow reader in `walk.rs`.
 
-use crate::git::{Git, GitError, IndexEntry, MAX_BLOB_BYTES};
+use crate::git::{AttrSource, Git, GitError, IndexEntry, MAX_BLOB_BYTES};
 use crate::identity::{self, Content, FileEntry, file_digest};
 use crate::record::{ClassIdentities, IncompleteReason, Mode};
 use crate::walk::{self, Digested, ReadOutcome};
@@ -24,8 +24,14 @@ pub struct SideEntry {
     pub non_utf8: bool,
 }
 
+/// Entries by path, plus what only some readers can tell: which paths hold an LFS pointer (the
+/// digest is the pointer's) and which carry `linguist-generated`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Side(BTreeMap<String, SideEntry>);
+pub struct Side {
+    entries: BTreeMap<String, SideEntry>,
+    lfs: HashSet<String>,
+    generated: HashSet<String>,
+}
 
 impl Side {
     /// A later entry replaces an earlier one with the same path, except that a non-UTF-8 path whose
@@ -42,23 +48,45 @@ impl Side {
             }
             map.insert(entry.path.clone(), entry);
         }
-        Self(map)
+        Self {
+            entries: map,
+            ..Self::default()
+        }
+    }
+
+    /// Records the paths (record-ready text) that hold an LFS pointer or are generated.
+    pub fn with_marks(
+        mut self,
+        lfs: impl IntoIterator<Item = String>,
+        generated: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.lfs.extend(lfs);
+        self.generated.extend(generated);
+        self
+    }
+
+    pub fn is_lfs_pointer(&self, path: &str) -> bool {
+        self.lfs.contains(path)
+    }
+
+    pub fn is_generated(&self, path: &str) -> bool {
+        self.generated.contains(path)
     }
 
     pub fn get(&self, path: &str) -> Option<&SideEntry> {
-        self.0.get(path)
+        self.entries.get(path)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &SideEntry> {
-        self.0.values()
+        self.entries.values()
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 
     pub fn identities(&self) -> ClassIdentities {
@@ -78,12 +106,13 @@ impl Side {
 
     /// What `walk::read_file` would have observed, for the staleness check.
     pub fn observed(&self) -> BTreeMap<String, ReadOutcome> {
-        self.0
+        self.entries
             .iter()
             .map(|(path, e)| {
                 let outcome = ReadOutcome {
                     mode: Some(e.mode),
                     content: e.content.clone(),
+                    lfs: self.is_lfs_pointer(path),
                 };
                 (path.clone(), outcome)
             })
@@ -116,9 +145,15 @@ type Item = (Vec<u8>, Mode, String);
 
 type Contents = HashMap<String, Result<Digested, IncompleteReason>>;
 
-/// Digest or incomplete reason per object id: a size check first (absent → `missing_object`,
-/// above 16 MiB → `too_large`), then the raw bytes of the rest.
-fn blob_contents(git: &Git, oids: impl IntoIterator<Item = String>) -> Result<Contents, GitError> {
+/// Per object id: digest or incomplete reason, and which blobs are LFS pointers.
+struct Blobs {
+    contents: Contents,
+    lfs: HashSet<String>,
+}
+
+/// A size check first (absent → `missing_object`, above 16 MiB → `too_large`), then the raw bytes
+/// of the rest.
+fn blob_contents(git: &Git, oids: impl IntoIterator<Item = String>) -> Result<Blobs, GitError> {
     let mut unique: Vec<String> = oids.into_iter().collect();
     unique.sort();
     unique.dedup();
@@ -136,30 +171,60 @@ fn blob_contents(git: &Git, oids: impl IntoIterator<Item = String>) -> Result<Co
             Some(_) => readable.push(oid),
         }
     }
-    let read = git.read_objects(&readable, |bytes| Digested {
-        digest: file_digest(bytes),
-        binary: bytes.iter().take(BINARY_SCAN_BYTES).any(|b| *b == 0),
+    let read = git.read_objects(&readable, |bytes| {
+        let digested = Digested {
+            digest: file_digest(bytes),
+            binary: bytes.iter().take(BINARY_SCAN_BYTES).any(|b| *b == 0),
+        };
+        (digested, walk::is_lfs_pointer(bytes))
     })?;
-    for (oid, digested) in readable.into_iter().zip(read) {
-        contents.insert(oid, digested.ok_or(IncompleteReason::MissingObject));
+    let mut lfs = HashSet::new();
+    for (oid, found) in readable.into_iter().zip(read) {
+        let content = match found {
+            Some((digested, pointer)) => {
+                if pointer {
+                    lfs.insert(oid.clone());
+                }
+                Ok(digested)
+            }
+            None => Err(IncompleteReason::MissingObject),
+        };
+        contents.insert(oid, content);
     }
-    Ok(contents)
+    Ok(Blobs { contents, lfs })
 }
 
-/// Blob-backed entries `(path, mode, oid)`; a gitlink needs no object and is `submodule`.
+/// Paths (record-ready text) with `linguist-generated` in the attributes `source` names.
+fn generated_paths(
+    git: &Git,
+    source: AttrSource<'_>,
+    paths: &[Vec<u8>],
+) -> Result<HashSet<String>, GitError> {
+    let flags = git.check_attr(source, paths)?;
+    Ok(paths
+        .iter()
+        .zip(flags)
+        .filter(|(_, generated)| *generated)
+        .map(|(path, _)| display_path(path))
+        .collect())
+}
+
+/// Blob-backed entries `(path, mode, oid)` and the paths among them that hold an LFS pointer; a
+/// gitlink needs no object and is `submodule`.
 fn blob_entries(
     git: &Git,
     items: Vec<Item>,
     unmerged: &HashSet<Vec<u8>>,
-) -> Result<Vec<SideEntry>, GitError> {
-    let contents = blob_contents(
+) -> Result<(Vec<SideEntry>, Vec<String>), GitError> {
+    let blobs = blob_contents(
         git,
         items
             .iter()
             .filter(|(path, mode, _)| *mode != Mode::Gitlink && !unmerged.contains(path))
             .map(|(_, _, oid)| oid.clone()),
     )?;
-    Ok(items
+    let mut lfs = Vec::new();
+    let entries = items
         .into_iter()
         .map(|(path, mode, oid)| {
             if unmerged.contains(&path) {
@@ -168,25 +233,36 @@ fn blob_entries(
             let content = if mode == Mode::Gitlink {
                 Err(IncompleteReason::Submodule)
             } else {
-                contents[&oid].clone()
+                blobs.contents[&oid].clone()
             };
+            if mode != Mode::Gitlink && mode != Mode::Symlink && blobs.lfs.contains(&oid) {
+                lfs.push(display_path(&path));
+            }
             entry(&path, mode, content, Some(oid))
         })
-        .collect())
+        .collect();
+    Ok((entries, lfs))
+}
+
+/// Paths that can carry attributes: everything but gitlinks.
+fn attr_paths(items: &[Item]) -> Vec<Vec<u8>> {
+    items
+        .iter()
+        .filter(|(_, mode, _)| *mode != Mode::Gitlink)
+        .map(|(path, _, _)| path.clone())
+        .collect()
 }
 
 /// Every file of the tree `tree_ish` names (a commit works too).
 pub fn read_tree(git: &Git, tree_ish: &str) -> Result<Side, GitError> {
-    let items = git
+    let items: Vec<Item> = git
         .ls_tree(tree_ish)?
         .into_iter()
         .map(|e| (e.path, e.mode, e.oid))
         .collect();
-    Ok(Side::from_entries(blob_entries(
-        git,
-        items,
-        &HashSet::new(),
-    )?))
+    let generated = generated_paths(git, AttrSource::Tree(tree_ish), &attr_paths(&items))?;
+    let (entries, lfs) = blob_entries(git, items, &HashSet::new())?;
+    Ok(Side::from_entries(entries).with_marks(lfs, generated))
 }
 
 /// Index entries by path: the stage-0 entry, or for a conflicted path the first stage seen,
@@ -217,32 +293,32 @@ pub fn read_index(git: &Git) -> Result<Side, GitError> {
 /// `read_index` over an `ls-files -s` listing the caller already holds.
 pub fn read_index_from(git: &Git, stages: Vec<IndexEntry>) -> Result<Side, GitError> {
     let (items, unmerged) = index_items(stages);
-    Ok(Side::from_entries(blob_entries(git, items, &unmerged)?))
+    let generated = generated_paths(git, AttrSource::Index, &attr_paths(&items))?;
+    let (entries, lfs) = blob_entries(git, items, &unmerged)?;
+    Ok(Side::from_entries(entries).with_marks(lfs, generated))
 }
 
-/// What reading `path` below the work tree yields; `None` when nothing is there.
-fn read_disk(git: &Git, path: &[u8], fallback: Mode) -> Option<SideEntry> {
+/// What reading `path` below the work tree yields (and whether it is an LFS pointer); `None` when
+/// nothing is there.
+fn read_disk(git: &Git, path: &[u8], fallback: Mode) -> Option<(SideEntry, bool)> {
     let Ok(rel) = std::str::from_utf8(path) else {
-        return Some(entry(
-            path,
-            fallback,
-            Err(IncompleteReason::NonUtf8Path),
-            None,
-        ));
+        let opaque = entry(path, fallback, Err(IncompleteReason::NonUtf8Path), None);
+        return Some((opaque, false));
     };
     match walk::read_file(git.dir(), rel) {
-        Ok(o) => Some(entry(path, o.mode.unwrap_or(fallback), o.content, None)),
+        Ok(o) => Some((
+            entry(path, o.mode.unwrap_or(fallback), o.content, None),
+            o.lfs,
+        )),
         Err(e)
             if matches!(e.kind(), io::ErrorKind::NotFound)
                 || e.raw_os_error() == Some(libc::ENOTDIR) =>
         {
             None
         }
-        Err(_) => Some(entry(
-            path,
-            fallback,
-            Err(IncompleteReason::Unreadable),
-            None,
+        Err(_) => Some((
+            entry(path, fallback, Err(IncompleteReason::Unreadable), None),
+            false,
         )),
     }
 }
@@ -262,7 +338,9 @@ pub fn read_worktree_from(
     let (items, _) = index_items(stages);
     let skip: HashSet<Vec<u8>> = git.ls_files_skip_worktree()?.into_iter().collect();
     let mut entries = Vec::new();
+    let mut lfs = Vec::new();
     let mut from_index = Vec::new();
+    let mut attrs = attr_paths(&items);
     for (path, mode, oid) in items {
         if mode == Mode::Gitlink {
             // The submodule's own HEAD or edits are not read, so no oid vouches for it: it is
@@ -270,29 +348,33 @@ pub fn read_worktree_from(
             entries.push(entry(&path, mode, Err(IncompleteReason::Submodule), None));
         } else if skip.contains(&path) {
             from_index.push((path, mode, oid));
-        } else {
-            entries.extend(read_disk(git, &path, mode));
+        } else if let Some((e, pointer)) = read_disk(git, &path, mode) {
+            if pointer {
+                lfs.push(e.path.clone());
+            }
+            entries.push(e);
         }
     }
-    entries.extend(blob_entries(git, from_index, &HashSet::new())?);
+    let (indexed, indexed_lfs) = blob_entries(git, from_index, &HashSet::new())?;
+    entries.extend(indexed);
+    lfs.extend(indexed_lfs);
     if include_untracked {
         for path in git.ls_files_untracked()? {
             // A nested repository is listed as `dir/` and never descended.
-            entries.push(match path.strip_suffix(b"/") {
-                Some(dir) => entry(
-                    dir,
-                    Mode::File,
-                    Err(IncompleteReason::NestedRepository),
-                    None,
-                ),
-                None => match read_disk(git, &path, Mode::File) {
-                    Some(e) => e,
-                    None => continue,
-                },
-            });
+            if let Some(dir) = path.strip_suffix(b"/") {
+                let nested = Err(IncompleteReason::NestedRepository);
+                entries.push(entry(dir, Mode::File, nested, None));
+            } else if let Some((e, pointer)) = read_disk(git, &path, Mode::File) {
+                if pointer {
+                    lfs.push(e.path.clone());
+                }
+                entries.push(e);
+                attrs.push(path);
+            }
         }
     }
-    Ok(Side::from_entries(entries))
+    let generated = generated_paths(git, AttrSource::Worktree, &attrs)?;
+    Ok(Side::from_entries(entries).with_marks(lfs, generated))
 }
 
 #[cfg(test)]

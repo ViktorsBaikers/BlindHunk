@@ -220,6 +220,17 @@ pub struct IndexEntry {
     pub path: Vec<u8>,
 }
 
+/// Where `check-attr` reads `.gitattributes` from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrSource<'a> {
+    /// The work tree's files (the index fills in for paths not on disk).
+    Worktree,
+    /// The index only (`--cached`): what a commit of the index would carry.
+    Index,
+    /// A tree-ish (`--source`).
+    Tree(&'a str),
+}
+
 /// Object header from `cat-file --batch-check`: `None` when the object is absent.
 pub type ObjectSize = Option<u64>;
 
@@ -487,16 +498,20 @@ impl Git {
         self.ls_files_others(&["--ignored", "--directory"])
     }
 
-    /// Whether each path has `linguist-generated` set, read from `source` (a tree) or the worktree.
+    /// Whether each path has `linguist-generated` set, reading attribute files from `source`.
     pub fn check_attr(
         &self,
-        source: Option<&str>,
+        source: AttrSource<'_>,
         paths: &[Vec<u8>],
     ) -> Result<Vec<bool>, GitError> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let source = source.map(|s| format!("--source={s}"));
+        let source = match source {
+            AttrSource::Worktree => None,
+            AttrSource::Index => Some("--cached".to_owned()),
+            AttrSource::Tree(tree) => Some(format!("--source={tree}")),
+        };
         let mut args = vec!["check-attr", "-z", "--stdin"];
         args.extend(source.as_deref());
         args.push("linguist-generated");
@@ -812,7 +827,10 @@ mod tests {
         fs::write(repo.path().join("ignored.txt"), "i").unwrap();
         assert_eq!(git.ls_files_ignored().unwrap(), [b"ignored.txt".to_vec()]);
         let paths = [b"gen.txt".to_vec(), b"other.txt".to_vec()];
-        assert_eq!(git.check_attr(None, &paths).unwrap(), [true, false]);
+        assert_eq!(
+            git.check_attr(AttrSource::Worktree, &paths).unwrap(),
+            [true, false]
+        );
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(Git::new(outside.path()).unwrap().toplevel().unwrap(), None);
     }
