@@ -100,8 +100,11 @@ impl CliError {
             _ => rendered.lines().next().unwrap_or_default(),
         };
         let message = message.strip_prefix("error: ").unwrap_or(message);
-        let message = match (e.kind(), e.get(ContextKind::ValidValue)) {
-            (ErrorKind::InvalidValue, Some(accepted)) => format!("{message}; accepted: {accepted}"),
+        let accepted = e.get(ContextKind::ValidValue).map(ToString::to_string);
+        let message = match accepted.filter(|a| !a.is_empty()) {
+            Some(accepted) if e.kind() == ErrorKind::InvalidValue => {
+                format!("{message}; accepted: {accepted}")
+            }
             _ => message.to_owned(),
         };
         let details: Map<String, Value> = [

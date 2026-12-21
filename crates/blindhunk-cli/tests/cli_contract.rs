@@ -116,6 +116,19 @@ fn invalid_runtime_message_lists_accepted_values() {
 }
 
 #[test]
+fn missing_value_message_has_no_empty_accepted_list() {
+    for flag in ["--output", "--variant", "--fixture-dir", "--replay"] {
+        let e = json_error(&bh(&["demo", flag, "--json"]));
+        let message = e["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("a value is required"),
+            "{flag}: {message}"
+        );
+        assert!(!message.contains("accepted:"), "{flag}: {message}");
+    }
+}
+
+#[test]
 fn every_error_code_has_its_exact_remedy() {
     let dir = tempfile::tempdir().unwrap();
     let junk = dir.path().join("junk.json");
