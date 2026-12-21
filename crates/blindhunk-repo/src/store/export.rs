@@ -1,0 +1,181 @@
+//! `export.v1`: a sanitized JSON archive of private run history.
+//!
+//! Only run manifests and task-start digests leave the store. The per-store key, cache payloads and
+//! canonical root paths never do, and every string passes through the history redaction again.
+
+use super::redact::{redact_argv, redact_json};
+use super::{Location, RootError, StoreError, discover_in, open_readonly, select};
+use rusqlite::Connection;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub const SCHEMA_VERSION: &str = "export.v1";
+
+#[derive(Debug, Serialize)]
+pub struct ExportArchive {
+    pub schema_version: &'static str,
+    pub exported_at: String,
+    pub roots: Vec<ExportRoot>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportRoot {
+    pub root_id: String,
+    pub root_alias: Option<String>,
+    pub runs: Vec<Value>,
+    pub task_starts: Vec<Value>,
+}
+
+/// Archive of every root, or of the one `selector` (root ID or unique alias) names. Looks only at
+/// the data directory and reads only `history.sqlite` files: the cache directory is never listed or
+/// opened, so a damaged cache cannot block an export. It creates no store files, though a read-only
+/// SQLite open may leave empty `-shm`/`-wal` side files next to a WAL database. A data directory
+/// that is a symlink or lacks the marker is a `store_error`, not an empty archive.
+pub fn export(
+    location: &Location,
+    selector: Option<&str>,
+    exported_at: &str,
+) -> Result<ExportArchive, RootError> {
+    let discovered = discover_in(location, true, false)?;
+    discovered.require_marked()?;
+    let mut found = discovered.roots;
+    if let Some(selector) = selector {
+        found = select(found, selector)?;
+    }
+    let mut roots = Vec::with_capacity(found.len());
+    for f in found {
+        let (runs, task_starts) = match &f.data {
+            Some(dir) => read_history(&dir.join("history.sqlite"))?,
+            None => Default::default(),
+        };
+        roots.push(ExportRoot {
+            root_id: f.root.root_id,
+            root_alias: f.root.root_alias,
+            runs,
+            task_starts,
+        });
+    }
+    Ok(ExportArchive {
+        schema_version: SCHEMA_VERSION,
+        exported_at: exported_at.to_owned(),
+        roots,
+    })
+}
+
+fn db_err(db: &Path, e: rusqlite::Error) -> StoreError {
+    match StoreError::from(e) {
+        StoreError::Store(m) => StoreError::Store(format!("{}: {m}", db.display())),
+        busy => busy,
+    }
+}
+
+fn read_history(db: &Path) -> Result<(Vec<Value>, Vec<Value>), StoreError> {
+    let Some(conn) = open_readonly(db)? else {
+        return Ok(Default::default());
+    };
+    Ok((runs(&conn, db)?, task_starts(&conn, db)?))
+}
+
+fn parse(db: &Path, what: &str, id: &str, text: &str) -> Result<Value, StoreError> {
+    serde_json::from_str(text)
+        .map_err(|e| StoreError::Store(format!("{}: corrupt {what} {id}: {e}", db.display())))
+}
+
+/// `{name: string, hash: 64 hex digits}` and nothing else.
+fn is_env_hash(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.len() == 2
+            && o.get("name").is_some_and(Value::is_string)
+            && o.get("hash")
+                .and_then(Value::as_str)
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+fn runs(conn: &Connection, db: &Path) -> Result<Vec<Value>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT run_id, worktree_id, session, command, started_at, manifest FROM runs ORDER BY rowid",
+        )
+        .map_err(|e| db_err(db, e))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(|e| db_err(db, e))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (run_id, worktree_id, session, command, started_at, manifest) =
+            row.map_err(|e| db_err(db, e))?;
+        let mut manifest = parse(db, "run record", &run_id, &manifest)?;
+        // Only `{name, hash}` entries are keyed fingerprints; a legacy `[name, value]` pair or a map
+        // could hold a raw value, so anything else is dropped.
+        match manifest.get_mut("env") {
+            Some(Value::Array(env)) => env.retain(is_env_hash),
+            Some(other) => *other = Value::Array(Vec::new()),
+            None => {}
+        }
+        if let Some(Value::Array(argv)) = manifest.get_mut("argv") {
+            let plain: Vec<String> = argv
+                .iter()
+                .map(|a| a.as_str().unwrap_or_default().to_owned())
+                .collect();
+            *argv = redact_argv(&plain).into_iter().map(Value::from).collect();
+        }
+        let mut run = json!({
+            "run_id": run_id,
+            "worktree_id": worktree_id,
+            "session": session,
+            "command": command,
+            "started_at": started_at,
+            "manifest": manifest,
+        });
+        redact_json(&mut run);
+        out.push(run);
+    }
+    Ok(out)
+}
+
+fn task_starts(conn: &Connection, db: &Path) -> Result<Vec<Value>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT task_start_id, worktree_id, captured_at, classification_version, entries \
+             FROM task_starts ORDER BY rowid",
+        )
+        .map_err(|e| db_err(db, e))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| db_err(db, e))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, worktree_id, captured_at, classification_version, entries) =
+            row.map_err(|e| db_err(db, e))?;
+        let entries = parse(db, "task-start record", &id, &entries)?;
+        let mut ts = json!({
+            "task_start_id": id,
+            "worktree_id": worktree_id,
+            "captured_at": captured_at,
+            "classification_version": classification_version,
+            "entries": entries,
+        });
+        redact_json(&mut ts);
+        out.push(ts);
+    }
+    Ok(out)
+}

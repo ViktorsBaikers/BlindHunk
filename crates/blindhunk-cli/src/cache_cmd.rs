@@ -5,44 +5,16 @@ use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
 
 use blindhunk_repo::cache::maintenance::{
-    self, MaintenanceError, PrunePolicy, PruneReport, RepairReport, RootRef, Stats,
+    self, PrunePolicy, PruneReport, RepairReport, RootRef, Stats,
 };
-use blindhunk_repo::store::Location;
+use blindhunk_repo::store::{Location, RootError, Unmarked};
 use serde::Serialize;
-use serde_json::json;
 
 use crate::cli::{CacheArgs, CacheCommand, CliError, ErrorCode, Format};
 use crate::render::escape;
 
-impl From<MaintenanceError> for CliError {
-    fn from(e: MaintenanceError) -> Self {
-        let ids = |roots: &[RootRef]| roots.iter().map(|r| r.root_id.clone()).collect::<Vec<_>>();
-        match e {
-            MaintenanceError::Store(e) => e.into(),
-            MaintenanceError::NoRoot { selector, known } => Self {
-                details: Some(json!({"root": selector, "root_ids": ids(&known)})),
-                ..Self::new(
-                    ErrorCode::InvalidArgument,
-                    format!("no cache root matches `{}`", cell(&selector)),
-                )
-            },
-            MaintenanceError::Ambiguous { selector, roots } => Self {
-                details: Some(json!({
-                    "root": selector,
-                    "root_ids": ids(&roots),
-                    "paths": roots.iter().map(|r| r.root_path.clone()).collect::<Vec<_>>(),
-                })),
-                ..Self::new(
-                    ErrorCode::AmbiguousRoot,
-                    format!(
-                        "the alias `{}` names {} roots; pass a full root ID",
-                        cell(&selector),
-                        roots.len()
-                    ),
-                )
-            },
-        }
-    }
+fn root_err(e: RootError) -> CliError {
+    CliError::from_root(e, "cache root")
 }
 
 /// Escapes control and bidi characters, newlines included, so one record stays one line.
@@ -59,6 +31,14 @@ fn label(r: &RootRef) -> String {
     )
 }
 
+fn unmarked_line(u: &Unmarked) -> String {
+    format!(
+        "left untouched, not a blindhunk store: {} {}",
+        cell(&u.path),
+        u.reason
+    )
+}
+
 fn stats_text(s: &Stats) -> String {
     let mut out = format!(
         "data dir: {}\ncache dir: {}\nroots: {}, entries: {}, bytes: {}\n",
@@ -69,6 +49,9 @@ fn stats_text(s: &Stats) -> String {
         s.bytes
     );
     let when = |t: Option<i64>| t.map_or_else(|| "-".into(), |t| t.to_string());
+    for u in &s.unmarked {
+        let _ = writeln!(out, "{}", unmarked_line(u));
+    }
     for r in &s.roots {
         let _ = writeln!(
             out,
@@ -109,6 +92,9 @@ fn prune_text(p: &PruneReport) -> String {
     }
     for r in &p.roots {
         let _ = writeln!(out, "affected root {}", label(r));
+    }
+    for u in &p.unmarked {
+        let _ = writeln!(out, "{}", unmarked_line(u));
     }
     let _ = writeln!(out, "export hint: {}", p.export_hint);
     if p.applied {
@@ -158,7 +144,11 @@ pub fn execute(args: &CacheArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     let root = opts.root.as_deref();
     let format = opts.format();
     let body = match &args.command {
-        CacheCommand::Stats(_) => render(format, &maintenance::stats(&location, root)?, stats_text),
+        CacheCommand::Stats(_) => render(
+            format,
+            &maintenance::stats(&location, root).map_err(root_err)?,
+            stats_text,
+        ),
         CacheCommand::Prune(p) => {
             let policy = PrunePolicy {
                 retain_days: p.retain_days,
@@ -167,13 +157,15 @@ pub fn execute(args: &CacheArgs, out: &mut dyn Write) -> Result<u8, CliError> {
             };
             render(
                 format,
-                &maintenance::prune(&location, root, &policy)?,
+                &maintenance::prune(&location, root, &policy).map_err(root_err)?,
                 prune_text,
             )
         }
-        CacheCommand::Repair(_) => {
-            render(format, &maintenance::repair(&location, root)?, repair_text)
-        }
+        CacheCommand::Repair(_) => render(
+            format,
+            &maintenance::repair(&location, root).map_err(root_err)?,
+            repair_text,
+        ),
     };
     match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => Ok(0),

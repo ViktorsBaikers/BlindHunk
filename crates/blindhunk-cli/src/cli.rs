@@ -3,8 +3,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use blindhunk_core::report::RuntimeKind;
+use blindhunk_repo::store::RootError;
 use clap::error::{ContextKind, ErrorKind};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 
 use crate::demo::{Options, StageKind};
@@ -118,6 +119,32 @@ impl ErrorCode {
                 _ => {}
             }
         }
+        if command == Some("data") {
+            match self {
+                Self::InvalidArgument => {
+                    return "`blindhunk cache stats` lists the root IDs and aliases; `blindhunk data --help` lists the flags";
+                }
+                Self::ConflictingArguments => {
+                    return "drop one of the conflicting options; see `blindhunk data --help`";
+                }
+                Self::OutputExists => {
+                    return "choose a path that does not exist; `blindhunk data export` never overwrites files";
+                }
+                Self::IoError => {
+                    return "check that the output directory exists and is writable, then rerun `blindhunk data export`";
+                }
+                Self::AmbiguousRoot => {
+                    return "pass a full root ID from `details.root_ids` as `--root` to `blindhunk data`";
+                }
+                Self::StoreError => {
+                    return "fix the store path or file named in the message, then rerun the `blindhunk data` command";
+                }
+                Self::StoreBusy => {
+                    return "retry the `blindhunk data` command when the other blindhunk process using the store has finished";
+                }
+                _ => {}
+            }
+        }
         match self {
             Self::InvalidArgument => "`blindhunk demo --help` lists the accepted values and flags",
             Self::UnknownArgument => "run `blindhunk --help` for the available flags and commands",
@@ -176,6 +203,39 @@ impl CliError {
     pub fn in_command(mut self, command: &'static str) -> Self {
         self.command = Some(command);
         self
+    }
+
+    /// The one mapping of a root selector failure; `noun` words the message (`cache root`, `root`).
+    pub fn from_root(e: RootError, noun: &str) -> Self {
+        let cell = |s: &str| escape(s).replace('\n', "\\u{a}");
+        let ids = |roots: &[blindhunk_repo::cache::maintenance::RootRef]| {
+            roots.iter().map(|r| r.root_id.clone()).collect::<Vec<_>>()
+        };
+        match e {
+            RootError::Store(e) => e.into(),
+            RootError::NoRoot { selector, known } => Self {
+                details: Some(json!({"root": selector, "root_ids": ids(&known)})),
+                ..Self::new(
+                    ErrorCode::InvalidArgument,
+                    format!("no {noun} matches `{}`", cell(&selector)),
+                )
+            },
+            RootError::Ambiguous { selector, roots } => Self {
+                details: Some(json!({
+                    "root": selector,
+                    "root_ids": ids(&roots),
+                    "paths": roots.iter().map(|r| r.root_path.clone()).collect::<Vec<_>>(),
+                })),
+                ..Self::new(
+                    ErrorCode::AmbiguousRoot,
+                    format!(
+                        "the alias `{}` names {} roots; pass a full root ID",
+                        cell(&selector),
+                        roots.len()
+                    ),
+                )
+            },
+        }
     }
 
     pub fn from_clap(e: &clap::Error) -> Self {
@@ -269,6 +329,8 @@ pub enum Command {
     Snapshot(SnapshotArgs),
     /// Inspect, prune and repair the disposable result cache
     Cache(CacheArgs),
+    /// Export private run history or purge the user-private store
+    Data(DataArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -448,6 +510,75 @@ pub struct PruneArgs {
     /// Delete the listed entries (without it nothing is deleted)
     #[arg(long)]
     pub yes: bool,
+}
+
+const DATA_AFTER_HELP: &str = "\
+Exit codes:
+  0  done, or a purge preview (nothing deleted without --yes)
+  2  inconclusive: store_busy, the only retryable error
+  3  invalid invocation or refusal; stderr carries the error code and its remedy
+
+Error codes:
+  invalid_argument (exit 3)
+  unknown_argument (exit 3)
+  conflicting_arguments (exit 3)
+  output_exists (exit 3)
+  io_error (exit 3)
+  ambiguous_root (exit 3)
+  store_error (exit 3)
+  store_busy (exit 2)
+
+Export never overwrites and writes no secrets, store key or cache payloads. Purge is irreversible:
+export first.";
+
+#[derive(Args, Debug)]
+#[command(after_help = DATA_AFTER_HELP)]
+pub struct DataArgs {
+    #[command(subcommand)]
+    pub command: DataCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DataCommand {
+    /// Write a sanitized JSON archive (export.v1) of run history to a new file
+    Export(ExportArgs),
+    /// Remove one root or the whole store; previews unless --yes is given
+    Purge(PurgeArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    #[command(flatten)]
+    pub opts: CacheOpts,
+    /// New file for the archive; an existing path is refused, never overwritten
+    #[arg(long, value_name = "PATH")]
+    pub output: PathBuf,
+}
+
+#[derive(Args, Debug)]
+#[command(group(ArgGroup::new("scope").required(true).args(["root", "all"])))]
+pub struct PurgeArgs {
+    #[command(flatten)]
+    pub opts: CacheOpts,
+    /// Purge every root and remove the store
+    #[arg(long)]
+    pub all: bool,
+    /// Delete (without it nothing is deleted)
+    #[arg(long)]
+    pub yes: bool,
+}
+
+impl DataArgs {
+    pub fn opts(&self) -> &CacheOpts {
+        match &self.command {
+            DataCommand::Export(e) => &e.opts,
+            DataCommand::Purge(p) => &p.opts,
+        }
+    }
+
+    pub fn format(&self) -> Format {
+        self.opts().format()
+    }
 }
 
 impl CacheArgs {

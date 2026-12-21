@@ -22,6 +22,8 @@ blindhunk demo [--runtime native|python|typescript] [--stage broken|code-only|re
                [--variant NAME] [--fixture-dir PATH] [--format text|json | --json]
                [--output PATH] [--replay FILE] [--no-color] [--offline] [--no-input]
 blindhunk snapshot [PATH] [--format text|json | --json] [--no-color]
+blindhunk data export --output PATH [--root ID|ALIAS] [--format text|json | --json] [--no-color]
+blindhunk data purge (--root ID|ALIAS | --all) [--yes] [--format text|json | --json] [--no-color]
 blindhunk --help | --version
 ```
 
@@ -54,7 +56,7 @@ The JSON record follows `schemas/snapshot.v1.schema.json`; fields are described 
 | --- | --- |
 | 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay |
 | 1 | The demonstration did not match its expectations |
-| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, or `snapshot` found the store busy |
+| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, or `snapshot`, `cache` or `data` found the store busy |
 | 3 | Invalid invocation or refusal (see Errors) |
 | 130 | Cancelled by SIGINT; stdout stays empty, stderr says `cancelled; N cells not run`, and an `--output` file is not left behind |
 
@@ -87,6 +89,46 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait; retryable |
 | `git_failed` | 3 | `snapshot` found `git` but a run timed out (120 s), failed or broke the plumbing output format; a missing `git` is not an error (exit 2, `comparison.reason` `git unavailable`) |
+
+## Local store
+
+blindhunk keeps run history and a disposable result cache in a user-private store outside every repository:
+`$BLINDHUNK_HOME/data` (history and the hash key) and `$BLINDHUNK_HOME/cache`. `BLINDHUNK_HOME` must be an
+absolute path (a relative value is a `store_error` that quotes it). Without it the store lives in
+`${XDG_DATA_HOME:-$HOME/.local/share}/blindhunk` and `${XDG_CACHE_HOME:-$HOME/.cache}/blindhunk` on Linux
+(relative XDG values are ignored) and in `$HOME/Library/Application Support/blindhunk` and
+`$HOME/Library/Caches/blindhunk` on macOS. Directories are 0700 and files 0600; each of `data` and `cache` holds a
+`.blindhunk-store` marker file. Commands read and write the store only, never the checkout or `.git`.
+
+`blindhunk data export --output PATH` writes a sanitized JSON archive (`schema_version` `export.v1`) of every run and
+task start, per root; `--root ID|ALIAS` limits it to one root. The archive holds redacted argv, environment
+variable names with keyed hashes of their values, and file digests. It never holds the hash key, cache payloads,
+the roots' stored canonical paths, secret values or file contents; recorded argv keeps whatever paths the user typed.
+The archive is written to a 0600 temporary file and linked to PATH only when complete, so PATH never holds a partial
+archive, and the command never overwrites: an existing PATH (a symlink too, dangling or not) exits 3 `output_exists`
+and the existing file stays unchanged. Symlinked parent directories of PATH are allowed. On a filesystem without hard
+links (FAT/exFAT, CIFS, some FUSE) the archive is created in place with an exclusive create instead, still never
+replacing a file. Export reads only the `data` directory: a damaged `cache` directory never blocks it. A `data` or `cache`
+directory that is a symlink or lacks a valid `.blindhunk-store` marker is a `store_error` (exit 3) naming the path
+and reason, never an empty archive.
+
+`blindhunk data purge (--root ID|ALIAS | --all)` previews by default: it lists each root's ID, alias, canonical path,
+run, task-start and cache-entry counts and bytes, prints an export hint and `nothing deleted` (JSON `applied: false`;
+`--all` also reports the root count). Nothing is deleted without `--yes`. `--root --yes` removes exactly that root's
+history and cache; `--all --yes` removes the whole store, key included. An alias shared by two roots exits 3
+`ambiguous_root` and removes nothing: pass a root ID. Purge deletes only known store files, and only below a `data` or
+`cache` directory that is a real directory carrying the `.blindhunk-store` marker. With `--yes`, a store directory
+that is a symlink or lacks the marker is a `store_error` (exit 3) and nothing is deleted; the preview lists it.
+Symlinks are never followed and unknown files are kept. Before deleting, purge takes a write lock on each database
+(another blindhunk process holding it exits 2 `store_busy`); afterwards it reports `kept` directories it could not
+remove (reported, exit 0). A root whose directory is still present afterwards (unknown files kept inside it, or a
+concurrent write) is `store_error`, exit 3, listing the roots and the kept directories; a database that cannot be
+locked for a reason other than busy or corruption is `store_error` too, with nothing deleted. A purge interrupted
+after its files were deleted leaves only empty `roots/<id>` directories, which a rerun of `--all --yes` removes. It is
+irreversible: export first.
+
+`blindhunk cache stats` and the `cache prune` preview list a `cache` directory that is a symlink or lacks the marker
+under `unmarked`; `cache prune --yes` and `cache repair` then exit 3 `store_error` naming it.
 
 ## Provisioning the external runners
 

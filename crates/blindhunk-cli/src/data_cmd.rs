@@ -1,0 +1,207 @@
+//! `blindhunk data export|purge`: handlers and text/JSON rendering over `blindhunk_repo::store::{export, purge}`.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use blindhunk_repo::store::purge::{self, Applied, PurgePlan, PurgeScope};
+use blindhunk_repo::store::{Location, RootError, export, publish_new};
+use serde::Serialize;
+
+use crate::cli::{CliError, DataArgs, DataCommand, ErrorCode, ExportArgs, Format, PurgeArgs};
+use crate::render::escape;
+
+fn root_err(e: RootError) -> CliError {
+    CliError::from_root(e, "root")
+}
+
+/// Escapes control and bidi characters, newlines included, so one record stays one line.
+fn cell(s: &str) -> String {
+    escape(s).replace('\n', "\\u{a}")
+}
+
+fn io_err(path: &Path, e: &std::io::Error) -> CliError {
+    crate::io_error(path, e)
+}
+
+/// Refuses an existing output (a symlink counts, dangling or not). Symlinked parent directories are fine.
+fn check_output(path: &Path) -> Result<(), CliError> {
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(io_err(path, &ErrorKind::AlreadyExists.into()));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ExportReport<'a> {
+    output: &'a str,
+    roots: usize,
+    runs: usize,
+    task_starts: usize,
+    bytes: usize,
+}
+
+fn export_cmd(args: &ExportArgs, format: Format) -> Result<String, CliError> {
+    let path = args.output.as_path();
+    check_output(path)?;
+    let location = Location::from_env()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let archive = export::export(
+        &location,
+        args.opts.root.as_deref(),
+        &crate::demo::rfc3339(now),
+    )
+    .map_err(root_err)?;
+    let mut body = serde_json::to_vec_pretty(&archive).expect("archive serializes");
+    body.push(b'\n');
+    // Temp file + hard link: the final name never holds a partial archive and is never replaced.
+    publish_new(path, &body).map_err(|e| io_err(path, &e))?;
+    let shown = path.display().to_string();
+    let report = ExportReport {
+        output: &shown,
+        roots: archive.roots.len(),
+        runs: archive.roots.iter().map(|r| r.runs.len()).sum(),
+        task_starts: archive.roots.iter().map(|r| r.task_starts.len()).sum(),
+        bytes: body.len(),
+    };
+    Ok(match format {
+        Format::Json => format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report).expect("serializes")
+        ),
+        Format::Text => format!(
+            "exported {} roots ({} runs, {} task starts, {} bytes) to {}\n",
+            report.roots,
+            report.runs,
+            report.task_starts,
+            report.bytes,
+            cell(&shown)
+        ),
+    })
+}
+
+#[derive(Serialize)]
+struct PurgeReport<'a> {
+    applied: bool,
+    message: &'static str,
+    #[serde(flatten)]
+    plan: &'a PurgePlan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a Applied>,
+}
+
+fn purge_text(r: &PurgeReport) -> String {
+    let p = r.plan;
+    let verb = if r.applied { "deleted" } else { "would delete" };
+    let noun = if p.root_count == 1 { "root" } else { "roots" };
+    let mut out = format!("{verb} {} {noun}, {} bytes\n", p.root_count, p.bytes);
+    for root in &p.roots {
+        let show = |v: &Option<String>| v.as_deref().map_or_else(|| "-".into(), cell);
+        let _ = writeln!(
+            out,
+            "root {} {} {}\n  runs {}, task starts {}, cache entries {}, bytes {}",
+            cell(&root.root.root_id),
+            show(&root.root.root_alias),
+            show(&root.root.root_path),
+            root.runs,
+            root.task_starts,
+            root.cache_entries,
+            root.bytes
+        );
+    }
+    for u in &p.unmarked {
+        let _ = writeln!(
+            out,
+            "left untouched, not a blindhunk store: {} {}",
+            cell(&u.path),
+            u.reason
+        );
+    }
+    let _ = writeln!(out, "export hint: {}", p.export_hint);
+    match r.result {
+        Some(done) => {
+            let _ = writeln!(out, "{} files deleted", done.files_removed);
+            for kept in &done.kept {
+                let _ = writeln!(out, "kept: {}", cell(kept));
+            }
+            for id in &done.remaining_roots {
+                let _ = writeln!(out, "still present: {}", cell(id));
+            }
+        }
+        None => out.push_str("nothing deleted; rerun with --yes to delete these roots\n"),
+    }
+    out
+}
+
+fn purge_cmd(args: &PurgeArgs, format: Format) -> Result<String, CliError> {
+    let location = Location::from_env()?;
+    let scope = match (&args.opts.root, args.all) {
+        (Some(root), false) => PurgeScope::Root(root),
+        _ => PurgeScope::All,
+    };
+    let plan = purge::plan(&location, scope).map_err(root_err)?;
+    let result = if args.yes {
+        Some(purge::apply(&plan)?)
+    } else {
+        None
+    };
+    if let Some(done) = result.as_ref().filter(|d| !d.remaining_roots.is_empty()) {
+        // Everything deletable is gone, but a root is still there: a rerun must be told.
+        let mut e = CliError::new(
+            ErrorCode::StoreError,
+            format!(
+                "purge incomplete: root(s) {} still present ({} files deleted); kept: {}; remove the unknown files or rerun `blindhunk data purge`",
+                done.remaining_roots.join(", "),
+                done.files_removed,
+                if done.kept.is_empty() {
+                    "-".into()
+                } else {
+                    done.kept.join("; ")
+                }
+            ),
+        );
+        e.details = Some(serde_json::json!({
+            "remaining_roots": done.remaining_roots,
+            "kept": done.kept,
+            "files_removed": done.files_removed,
+        }));
+        return Err(e);
+    }
+    let report = PurgeReport {
+        applied: args.yes,
+        message: if args.yes {
+            "deleted"
+        } else {
+            "nothing deleted"
+        },
+        plan: &plan,
+        result: result.as_ref(),
+    };
+    Ok(match format {
+        Format::Json => format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report).expect("serializes")
+        ),
+        Format::Text => purge_text(&report),
+    })
+}
+
+pub fn execute(args: &DataArgs, out: &mut dyn Write) -> Result<u8, CliError> {
+    let format = args.format();
+    let body = match &args.command {
+        DataCommand::Export(e) => export_cmd(e, format)?,
+        DataCommand::Purge(p) => purge_cmd(p, format)?,
+    };
+    match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(0),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(0),
+        Err(e) => Err(CliError::new(
+            ErrorCode::IoError,
+            format!("cannot write data report: {e}"),
+        )),
+    }
+}

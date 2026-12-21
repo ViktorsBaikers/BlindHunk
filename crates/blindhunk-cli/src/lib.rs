@@ -1,5 +1,6 @@
 pub mod cache_cmd;
 pub mod cli;
+pub mod data_cmd;
 pub mod demo;
 pub mod expect;
 pub mod fixture;
@@ -202,7 +203,7 @@ pub fn run() -> ExitCode {
         }
         Err(e) => {
             let mut error = CliError::from_clap(&e);
-            for command in ["snapshot", "cache"] {
+            for command in ["snapshot", "cache", "data"] {
                 if argv.get(1).is_some_and(|a| a == command) {
                     error = error.in_command(command);
                 }
@@ -219,6 +220,10 @@ pub fn run() -> ExitCode {
         ),
         Command::Cache(args) => (
             cache_cmd::execute(args, &mut out).map_err(|e| e.in_command("cache")),
+            args.format(),
+        ),
+        Command::Data(args) => (
+            data_cmd::execute(args, &mut out).map_err(|e| e.in_command("data")),
             args.format(),
         ),
     };

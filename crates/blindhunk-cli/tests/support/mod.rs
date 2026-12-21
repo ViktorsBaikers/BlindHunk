@@ -133,18 +133,32 @@ fn manifest_walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
             .into_owned();
         let md = fs::symlink_metadata(&path).unwrap();
         if md.is_dir() {
+            // A directory is an entry of its own, so a new empty directory shows up.
+            out.insert(
+                format!("{rel}/"),
+                format!("dir:{:o}:{}.{:09}", md.mode(), md.mtime(), md.mtime_nsec()),
+            );
             manifest_walk(root, &path, out);
         } else if md.is_symlink() {
             let target = fs::read_link(&path).unwrap();
             out.insert(rel, format!("link:{}", target.display()));
         } else {
             let sum = digest(&fs::read(&path).unwrap());
-            out.insert(rel, format!("{:o}:{sum}", md.mode()));
+            out.insert(
+                rel,
+                format!(
+                    "{:o}:{sum}:{}.{:09}",
+                    md.mode(),
+                    md.mtime(),
+                    md.mtime_nsec()
+                ),
+            );
         }
     }
 }
 
-/// BLAKE3 of every file in the worktree and under `.git/` (mode included), plus the `.git/index`
+/// BLAKE3, mode and mtime of every file in the worktree and under `.git/`, mode and mtime of every
+/// directory (so an empty new one, or an entry created and removed, shows up), plus the `.git/index`
 /// mtime in nanoseconds under the key `.git/index mtime`.
 pub fn tree_manifest(root: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();

@@ -1,15 +1,19 @@
 //! User-private store: layout, permissions, migrations, run history and redaction.
+pub mod export;
 pub mod fingerprint;
 pub mod history;
 pub mod location;
 pub mod migrate;
+pub mod purge;
 pub mod redact;
 
 pub use history::{History, RunManifest, TaskEntry, TaskStart};
 pub use location::Location;
 
+use crate::cache::maintenance::RootRef;
 use migrate::{CACHE_MIGRATIONS, MIGRATIONS, Migration, open_db};
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use std::collections::BTreeMap;
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -107,8 +111,64 @@ pub(crate) fn tighten(path: &Path) -> Result<(), StoreError> {
         .map_err(|e| StoreError::io(path, &e))
 }
 
-/// Atomically publishes `content()` at `path` with mode 0600 unless it exists (temp file + hard link);
-/// an existing file is tightened to 0600 instead. `content` runs only once creation is decided.
+/// Creates `path` with `content` at mode 0600 without ever replacing a file: a 0600 temp file in the
+/// same directory, `sync_all`, then `hard_link` to the final name (`AlreadyExists` when it exists, a
+/// dangling symlink included), then the temp is unlinked. A reader never sees a partial file.
+/// Where hard links are unsupported (FAT/exFAT, CIFS, some FUSE) it falls back to an exclusive create
+/// of `path` itself, written in place and removed again if the write fails: still never an overwrite,
+/// but a reader can see a partial file while it is written.
+pub fn publish_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    publish_with(path, content, |from, to| std::fs::hard_link(from, to))
+}
+
+/// `link(2)` failures that mean the filesystem cannot hard-link, not that the name is taken.
+fn link_unsupported(e: &std::io::Error) -> bool {
+    e.kind() == ErrorKind::Unsupported
+        || e.raw_os_error()
+            .is_some_and(|c| c == libc::EPERM || c == libc::ENOTSUP || c == libc::EOPNOTSUPP)
+}
+
+/// `publish_new` with the hard-link step injectable, so a filesystem without links can be simulated.
+fn publish_with(
+    path: &Path,
+    content: &[u8],
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".tmp-{}",
+        random_hex().map_err(std::io::Error::other)?
+    ));
+    let tmp = path.with_file_name(name);
+    let result = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(content).and_then(|()| f.sync_all()))
+        .map(|()| link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    match result {
+        Ok(Err(e)) if link_unsupported(&e) => {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+            let written = f.write_all(content).and_then(|()| f.sync_all());
+            if written.is_err() {
+                drop(f);
+                let _ = std::fs::remove_file(path);
+            }
+            written
+        }
+        Ok(linked) => linked,
+        Err(e) => Err(e),
+    }
+}
+
+/// Publishes `content()` at `path` with mode 0600 unless it exists; an existing file is tightened
+/// to 0600 instead. `content` runs only once creation is decided.
 fn create_once(
     path: &Path,
     content: impl FnOnce() -> Result<Vec<u8>, StoreError>,
@@ -116,23 +176,10 @@ fn create_once(
     if path.exists() {
         return tighten(path);
     }
-    let content = content()?;
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".tmp-{}", random_hex()?));
-    let tmp = path.with_file_name(name);
-    let result = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(&content).and_then(|()| f.sync_all()))
-        .map_err(|e| StoreError::io(path, &e))
-        .and_then(|()| match std::fs::hard_link(&tmp, path) {
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => tighten(path),
-            r => r.map_err(|e| StoreError::io(path, &e)),
-        });
-    let _ = std::fs::remove_file(&tmp);
-    result
+    match publish_new(path, &content()?) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => tighten(path),
+        r => r.map_err(|e| StoreError::io(path, &e)),
+    }
 }
 
 fn valid_root_id(id: &str) -> bool {
@@ -257,4 +304,385 @@ fn ensure_meta(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// A root selector that names no root or several; the roots are listed so the caller can show them.
+#[derive(Debug)]
+pub enum RootError {
+    Store(StoreError),
+    NoRoot {
+        selector: String,
+        known: Vec<RootRef>,
+    },
+    Ambiguous {
+        selector: String,
+        roots: Vec<RootRef>,
+    },
+}
+
+impl std::fmt::Display for RootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(e) => e.fmt(f),
+            Self::NoRoot { selector, .. } => write!(f, "no root matches `{selector}`"),
+            Self::Ambiguous { selector, roots } => write!(
+                f,
+                "the alias `{selector}` names {} roots; pass a full root ID",
+                roots.len()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RootError {}
+
+impl From<StoreError> for RootError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<rusqlite::Error> for RootError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(e.into())
+    }
+}
+
+/// A root with the directories it owns under each marked store directory.
+pub(crate) struct Found {
+    pub root: RootRef,
+    pub data: Option<PathBuf>,
+    pub cache: Option<PathBuf>,
+}
+
+/// A store directory blindhunk will not enter, and why.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Unmarked {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+pub(crate) struct Discovered {
+    pub roots: Vec<Found>,
+    /// Directories an interrupted purge left behind (no marker, only empty `roots/<id>` directories),
+    /// deepest first: a rerun removes them.
+    pub leftovers: Vec<PathBuf>,
+    /// Existing store directories that are not a real directory with a valid marker: never entered.
+    pub unmarked: Vec<Unmarked>,
+}
+
+impl Discovered {
+    /// A `store_error` naming every directory that is not ours: an export or purge on a store it
+    /// cannot read would silently do nothing.
+    pub(crate) fn require_marked(&self) -> Result<(), StoreError> {
+        if self.unmarked.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = self
+            .unmarked
+            .iter()
+            .map(|u| format!("`{}` {}", u.path, u.reason))
+            .collect();
+        Err(StoreError::Store(format!(
+            "cannot read the store: {}; fix BLINDHUNK_HOME or the named path (a symlinked store directory is never followed)",
+            list.join("; ")
+        )))
+    }
+}
+
+/// Why `dir` is not a store directory of ours; `None` for a real directory (not a symlink) holding a
+/// regular, non-symlink marker file with the exact marker content.
+fn unmarked_reason(dir: &Path) -> Option<&'static str> {
+    let kind = |p: &Path| std::fs::symlink_metadata(p).ok();
+    let Some(md) = kind(dir) else {
+        return Some("cannot be read");
+    };
+    if md.is_symlink() {
+        return Some("is a symlink");
+    }
+    if !md.is_dir() {
+        return Some("is not a directory");
+    }
+    let marker = dir.join(MARKER);
+    match kind(&marker) {
+        None => Some("has no .blindhunk-store marker"),
+        Some(m) if !m.is_file() => Some("has a .blindhunk-store marker that is not a regular file"),
+        Some(_) if std::fs::read(&marker).is_ok_and(|c| c == MARKER_CONTENT) => None,
+        Some(_) => Some("has a .blindhunk-store marker with other content"),
+    }
+}
+
+/// `dir` and its empty `roots/<id>` directories when a purge was interrupted after it deleted every
+/// file, marker included; `None` when anything else is there (files, symlinks, other names).
+fn leftover_dirs(dir: &Path) -> Option<Vec<PathBuf>> {
+    let real = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !real(dir) || std::fs::symlink_metadata(dir.join(MARKER)).is_ok() {
+        return None;
+    }
+    let roots = dir.join("roots");
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).ok()? {
+        if e.ok()?.file_name() != "roots" {
+            return None;
+        }
+    }
+    if real(&roots) {
+        for e in std::fs::read_dir(&roots).ok()? {
+            let e = e.ok()?;
+            let id = e.file_name().into_string().ok()?;
+            if !valid_root_id(&id) || !e.file_type().ok()?.is_dir() {
+                return None;
+            }
+            if std::fs::read_dir(e.path()).ok()?.next().is_some() {
+                return None;
+            }
+            out.push(e.path());
+        }
+        out.push(roots);
+    } else if std::fs::symlink_metadata(&roots).is_ok() {
+        return None;
+    }
+    out.push(dir.to_path_buf());
+    Some(out)
+}
+
+pub(crate) fn marked(dir: &Path) -> bool {
+    unmarked_reason(dir).is_none()
+}
+
+/// `roots/<ROOT_ID>` directories of a marked store directory; symlinks and odd names are skipped.
+fn list_roots(base: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
+    let roots = base.join("roots");
+    if !std::fs::symlink_metadata(&roots).is_ok_and(|m| m.is_dir()) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(&roots).map_err(|e| StoreError::io(&roots, &e))? {
+        let e = e.map_err(|e| StoreError::io(&roots, &e))?;
+        let Ok(id) = e.file_name().into_string() else {
+            continue;
+        };
+        if valid_root_id(&id) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            out.push((id, e.path()));
+        }
+    }
+    Ok(out)
+}
+
+/// Opens a database file read-only without following a symlink; `None` for anything but a regular file.
+pub(crate) fn open_readonly(db: &Path) -> Result<Option<Connection>, StoreError> {
+    if !std::fs::symlink_metadata(db).is_ok_and(|m| m.is_file()) {
+        return Ok(None);
+    }
+    let wrap = |e: rusqlite::Error| match StoreError::from(e) {
+        StoreError::Store(m) => StoreError::Store(format!("{}: {m}", db.display())),
+        busy => busy,
+    };
+    let conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(wrap)?;
+    conn.busy_timeout(StoreOptions::default().busy_timeout)
+        .map_err(wrap)?;
+    Ok(Some(conn))
+}
+
+/// `(root_alias, root_path)` from a database `meta` table; unreadable or damaged yields `None`s, busy fails.
+fn read_meta(db: &Path) -> Result<(Option<String>, Option<String>), StoreError> {
+    let tolerate = |e: StoreError| match e {
+        busy @ StoreError::Busy(_) => Err(busy),
+        StoreError::Store(_) => Ok((None, None)),
+    };
+    let conn = match open_readonly(db) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok((None, None)),
+        Err(e) => return tolerate(e),
+    };
+    let rows = conn
+        .prepare("SELECT key, value FROM meta")
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
+    match rows {
+        Ok(rows) => {
+            let get = |k: &str| {
+                rows.iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.clone())
+            };
+            Ok((get("root_alias"), get("root_path")))
+        }
+        Err(e) => tolerate(e.into()),
+    }
+}
+
+/// Every root under a marked data or cache directory, in ID order, without creating anything.
+pub(crate) fn discover(location: &Location) -> Result<Discovered, StoreError> {
+    discover_in(location, true, true)
+}
+
+/// `discover` limited to the data and/or cache directory; the other is never looked at.
+pub(crate) fn discover_in(
+    location: &Location,
+    data: bool,
+    cache: bool,
+) -> Result<Discovered, StoreError> {
+    let mut by_id: BTreeMap<String, Found> = BTreeMap::new();
+    let mut unmarked = Vec::new();
+    let mut leftovers = Vec::new();
+    for (base, is_data) in [(&location.data, true), (&location.cache, false)] {
+        if is_data && !data || !is_data && !cache {
+            continue;
+        }
+        match std::fs::symlink_metadata(base) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(StoreError::io(base, &e)),
+            Ok(_) => {}
+        }
+        if let Some(reason) = unmarked_reason(base) {
+            if let Some(dirs) = leftover_dirs(base) {
+                leftovers.extend(dirs);
+                continue;
+            }
+            unmarked.push(Unmarked {
+                path: base.to_string_lossy().into_owned(),
+                reason,
+            });
+            continue;
+        }
+        for (id, dir) in list_roots(base)? {
+            let found = by_id.entry(id.clone()).or_insert_with(|| Found {
+                root: RootRef {
+                    root_id: id,
+                    root_alias: None,
+                    root_path: None,
+                },
+                data: None,
+                cache: None,
+            });
+            if is_data {
+                found.data = Some(dir);
+            } else {
+                found.cache = Some(dir);
+            }
+        }
+    }
+    for found in by_id.values_mut() {
+        let dbs = [
+            found.data.as_ref().map(|d| d.join("history.sqlite")),
+            found.cache.as_ref().map(|d| d.join("cache.sqlite")),
+        ];
+        for db in dbs.into_iter().flatten() {
+            let (alias, path) = read_meta(&db)?;
+            found.root.root_alias = found.root.root_alias.take().or(alias);
+            found.root.root_path = found.root.root_path.take().or(path);
+        }
+    }
+    Ok(Discovered {
+        roots: by_id.into_values().collect(),
+        leftovers,
+        unmarked,
+    })
+}
+
+/// Keeps the root `selector` names: an exact root ID, else a unique alias.
+pub(crate) fn select(found: Vec<Found>, selector: &str) -> Result<Vec<Found>, RootError> {
+    if found.iter().any(|f| f.root.root_id == selector) {
+        return Ok(found
+            .into_iter()
+            .filter(|f| f.root.root_id == selector)
+            .collect());
+    }
+    let (hit, rest): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|f| f.root.root_alias.as_deref() == Some(selector));
+    let refs = |all: &[Found]| all.iter().map(|f| f.root.clone()).collect::<Vec<_>>();
+    match hit.len() {
+        0 => Err(RootError::NoRoot {
+            selector: selector.to_owned(),
+            known: refs(&rest),
+        }),
+        1 => Ok(hit),
+        _ => Err(RootError::Ambiguous {
+            selector: selector.to_owned(),
+            roots: refs(&hit),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Error;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn publish_falls_back_when_the_filesystem_cannot_hard_link() {
+        for code in [libc::EPERM, libc::ENOTSUP, libc::EOPNOTSUPP] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("out.json");
+            publish_with(&path, b"body", |_, _| Err(Error::from_raw_os_error(code))).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"body", "errno {code}");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(names(dir.path()), ["out.json"], "no temp file is left");
+        }
+    }
+
+    #[test]
+    fn fallback_never_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.json");
+        std::fs::write(&path, b"old").unwrap();
+        let e = publish_with(&path, b"new", |_, _| {
+            Err(Error::from_raw_os_error(libc::EPERM))
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        // A dangling symlink holds the name too.
+        let link = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        let e = publish_with(&link, b"new", |_, _| {
+            Err(Error::from_raw_os_error(libc::EPERM))
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert!(!dir.path().join("gone").exists());
+    }
+
+    #[test]
+    fn other_link_errors_do_not_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.json");
+        let e = publish_with(&path, b"body", |_, _| {
+            Err(Error::from_raw_os_error(libc::EIO))
+        })
+        .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO));
+        assert_eq!(names(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn publish_refuses_an_existing_name_with_real_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.json");
+        publish_new(&path, b"first").unwrap();
+        let e = publish_new(&path, b"second").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(names(dir.path()), ["out.json"]);
+    }
 }

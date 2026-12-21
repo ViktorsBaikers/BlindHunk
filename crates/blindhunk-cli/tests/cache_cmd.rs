@@ -985,3 +985,74 @@ fn demo_unusable_store_exits_three_store_error() {
         "{error}"
     );
 }
+
+/// Every regular file under `dir` with its bytes (symlinks are not followed).
+fn tree_bytes(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            let ty = e.file_type().unwrap();
+            if ty.is_dir() {
+                todo.push(e.path());
+            } else if ty.is_file() {
+                out.insert(e.path(), fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn unreadable_cache_directory_is_reported_and_blocks_changes() {
+    let w = World::new();
+    let real = w.tmp.path().join("real-cache");
+    fs::create_dir_all(&real).unwrap();
+    fs::create_dir_all(&w.home).unwrap();
+    // `Store::open` follows a symlinked cache directory, so the cache lands behind the link.
+    std::os::unix::fs::symlink(&real, w.home.join("cache")).unwrap();
+    w.demo("app");
+    assert!(real.join("roots").is_dir());
+    let link = w.home.join("cache");
+    let link_s = link.to_str().unwrap();
+    let before = tree_bytes(&real);
+
+    // stats and the prune preview say so instead of reporting an empty cache.
+    for args in [
+        &["cache", "stats", "--json"][..],
+        &["cache", "prune", "--json"][..],
+    ] {
+        let v = w.json(args);
+        assert_eq!(v["unmarked"][0]["path"], link_s, "{args:?}: {v}");
+        assert!(
+            v["unmarked"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("is a symlink")
+        );
+    }
+    let text = String::from_utf8(w.run(&["cache", "stats"]).stdout).unwrap();
+    assert!(
+        text.contains("left untouched") && text.contains(link_s),
+        "{text}"
+    );
+
+    // Anything that would change the cache, or select a root in it, is a store_error.
+    for args in [
+        &["cache", "prune", "--yes", "--json"][..],
+        &["cache", "repair", "--json"][..],
+        &["cache", "stats", "--root", "app", "--json"][..],
+    ] {
+        let out = w.run(args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
+        let e = error_of(&out);
+        assert_eq!(e["code"], "store_error", "{args:?}: {e}");
+        assert!(e["message"].as_str().unwrap().contains(link_s), "{e}");
+    }
+    assert_eq!(
+        tree_bytes(&real),
+        before,
+        "a refused command changed the cache"
+    );
+}

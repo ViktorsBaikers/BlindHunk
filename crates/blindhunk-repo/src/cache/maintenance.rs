@@ -5,7 +5,7 @@
 
 use super::{Row, now};
 use crate::store::migrate::{CACHE_MIGRATIONS, open_db};
-use crate::store::{Location, StoreError, StoreOptions};
+use crate::store::{Location, RootError, StoreError, StoreOptions, Unmarked, discover_in, select};
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, params};
 use serde::Serialize;
@@ -14,50 +14,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_RETAIN_DAYS: u64 = 30;
 const EXPORT_HINT: &str = "run history is never pruned; `blindhunk data export --output <PATH>` archives it before any other cleanup";
 
-#[derive(Debug)]
-pub enum MaintenanceError {
-    Store(StoreError),
-    /// `--root` matched no cache root; `known` lists the roots that exist.
-    NoRoot {
-        selector: String,
-        known: Vec<RootRef>,
-    },
-    /// `--root` named an alias shared by several roots.
-    Ambiguous {
-        selector: String,
-        roots: Vec<RootRef>,
-    },
-}
-
-impl std::fmt::Display for MaintenanceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Store(e) => e.fmt(f),
-            Self::NoRoot { selector, .. } => write!(f, "no cache root matches `{selector}`"),
-            Self::Ambiguous { selector, roots } => write!(
-                f,
-                "the alias `{selector}` names {} roots; pass a full root ID",
-                roots.len()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for MaintenanceError {}
-
-impl From<StoreError> for MaintenanceError {
-    fn from(e: StoreError) -> Self {
-        Self::Store(e)
-    }
-}
-
-impl From<rusqlite::Error> for MaintenanceError {
-    fn from(e: rusqlite::Error) -> Self {
-        Self::Store(e.into())
-    }
-}
-
-/// A cache root as recorded in its cache `meta`; alias and path are `None` when unreadable.
+/// A root as recorded in its store `meta`; alias and path are `None` when unreadable.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RootRef {
     pub root_id: String,
@@ -119,87 +76,46 @@ fn damaged(e: &rusqlite::Error) -> bool {
     )
 }
 
-fn meta(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare("SELECT key, value FROM meta")?;
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect()
-}
-
-/// Every `roots/<id>/cache.sqlite` under a marked cache directory, opened read-only, in ID order.
-/// A missing or unmarked directory yields no roots and creates nothing.
-fn scan(location: &Location) -> Result<Vec<Scanned>, StoreError> {
-    let base = location.cache.join("roots");
-    if !location.cache.join(".blindhunk-store").is_file() {
-        return Ok(Vec::new());
+/// The `roots/<id>/cache.sqlite` of the roots `selector` names (all when `None`), opened read-only,
+/// in ID order. Built on `store::discover_in`: marked cache directory, no symlinks, valid root IDs;
+/// history is never read. A missing or unmarked directory yields no roots and creates nothing.
+fn scan(
+    location: &Location,
+    selector: Option<&str>,
+    strict: bool,
+) -> Result<(Vec<Scanned>, Vec<Unmarked>), RootError> {
+    let discovered = discover_in(location, false, true)?;
+    // A cache directory that is a symlink or lacks the marker is reported; a command that would
+    // change the cache refuses instead of silently doing nothing.
+    if strict {
+        discovered.require_marked()?;
     }
-    let dirs = match std::fs::read_dir(&base) {
-        Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io(&base, &e)),
-    };
-    let mut roots = Vec::new();
-    for dir in dirs {
-        let dir = dir.map_err(|e| io(&base, &e))?;
-        let db = dir.path().join("cache.sqlite");
-        let Ok(root_id) = dir.file_name().into_string() else {
-            continue;
+    let blocked = discovered.require_marked().err();
+    let unmarked = discovered.unmarked;
+    let mut found = discovered.roots;
+    found.retain(|f| {
+        f.cache.as_ref().is_some_and(|d| {
+            std::fs::symlink_metadata(d.join("cache.sqlite")).is_ok_and(|m| m.is_file())
+        })
+    });
+    if let Some(selector) = selector {
+        found = match (select(found, selector), blocked) {
+            (Err(RootError::NoRoot { .. }), Some(e)) => return Err(e.into()),
+            (r, _) => r?,
         };
-        if !db.is_file() {
-            continue;
-        }
+    }
+    let mut roots = Vec::with_capacity(found.len());
+    for f in found {
+        let Some(dir) = f.cache else { continue };
+        let db = dir.join("cache.sqlite");
         let conn = open(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let (alias, path) = match meta(&conn) {
-            Ok(rows) => {
-                let get = |k: &str| {
-                    rows.iter()
-                        .find(|(key, _)| key == k)
-                        .map(|(_, v)| v.clone())
-                };
-                (get("root_alias"), get("root_path"))
-            }
-            Err(e) if damaged(&e) || uninitialised(&e) => (None, None),
-            Err(e) => return Err(unreadable(&db, e)),
-        };
         roots.push(Scanned {
-            root: RootRef {
-                root_id,
-                root_alias: alias,
-                root_path: path,
-            },
+            root: f.root,
             db,
             conn,
         });
     }
-    roots.sort_by(|a, b| a.root.root_id.cmp(&b.root.root_id));
-    Ok(roots)
-}
-
-/// Keeps the roots `selector` names: an exact root ID, else a unique alias; `None` keeps all.
-fn select(scanned: Vec<Scanned>, selector: Option<&str>) -> Result<Vec<Scanned>, MaintenanceError> {
-    let Some(sel) = selector else {
-        return Ok(scanned);
-    };
-    let refs = |all: &[Scanned]| all.iter().map(|s| s.root.clone()).collect::<Vec<_>>();
-    if scanned.iter().any(|s| s.root.root_id == sel) {
-        return Ok(scanned
-            .into_iter()
-            .filter(|s| s.root.root_id == sel)
-            .collect());
-    }
-    let (hit, rest): (Vec<_>, Vec<_>) = scanned
-        .into_iter()
-        .partition(|s| s.root.root_alias.as_deref() == Some(sel));
-    match hit.len() {
-        0 => Err(MaintenanceError::NoRoot {
-            selector: sel.to_owned(),
-            known: refs(&rest),
-        }),
-        1 => Ok(hit),
-        _ => Err(MaintenanceError::Ambiguous {
-            selector: sel.to_owned(),
-            roots: refs(&hit),
-        }),
-    }
+    Ok((roots, unmarked))
 }
 
 #[derive(Debug, Serialize)]
@@ -219,17 +135,22 @@ pub struct Stats {
     pub roots: Vec<RootStats>,
     pub entries: i64,
     pub bytes: i64,
+    /// A cache directory that was left alone: a symlink, or without a valid marker.
+    pub unmarked: Vec<Unmarked>,
 }
 
-pub fn stats(location: &Location, selector: Option<&str>) -> Result<Stats, MaintenanceError> {
+pub fn stats(location: &Location, selector: Option<&str>) -> Result<Stats, RootError> {
     let mut report = Stats {
         data_dir: location.data.to_string_lossy().into_owned(),
         cache_dir: location.cache.to_string_lossy().into_owned(),
         roots: Vec::new(),
         entries: 0,
         bytes: 0,
+        unmarked: Vec::new(),
     };
-    for s in select(scan(location)?, selector)? {
+    let (scanned, unmarked) = scan(location, selector, false)?;
+    report.unmarked = unmarked;
+    for s in scanned {
         // A database never initialised holds no entries; `cache repair` creates its tables.
         let table = has_table(&s.conn, "entries").map_err(|e| unreadable(&s.db, e))?;
         let (entries, bytes, oldest, newest) = if table {
@@ -315,6 +236,8 @@ pub struct PruneReport {
     pub deleted: usize,
     pub bytes: i64,
     pub roots: Vec<RootRef>,
+    /// A cache directory that was left alone; with `--yes` it is a `store_error` instead.
+    pub unmarked: Vec<Unmarked>,
     pub export_hint: &'static str,
     pub message: &'static str,
 }
@@ -350,7 +273,7 @@ pub fn prune(
     location: &Location,
     selector: Option<&str>,
     policy: &PrunePolicy,
-) -> Result<PruneReport, MaintenanceError> {
+) -> Result<PruneReport, RootError> {
     prune_at(location, selector, policy, now())
 }
 
@@ -359,8 +282,8 @@ fn prune_at(
     selector: Option<&str>,
     policy: &PrunePolicy,
     now: i64,
-) -> Result<PruneReport, MaintenanceError> {
-    let scanned = select(scan(location)?, selector)?;
+) -> Result<PruneReport, RootError> {
+    let (scanned, unmarked) = scan(location, selector, policy.yes)?;
     let mut all = Vec::new();
     for s in &scanned {
         if !has_table(&s.conn, "entries").map_err(|e| unreadable(&s.db, e))? {
@@ -430,6 +353,7 @@ fn prune_at(
         bytes: chosen.iter().map(|c| c.bytes).sum(),
         entries: chosen,
         roots: affected,
+        unmarked,
         export_hint: EXPORT_HINT,
         message: if policy.yes {
             "deleted"
@@ -467,11 +391,8 @@ pub struct RepairReport {
     pub databases_recreated: usize,
 }
 
-pub fn repair(
-    location: &Location,
-    selector: Option<&str>,
-) -> Result<RepairReport, MaintenanceError> {
-    let scanned = select(scan(location)?, selector)?;
+pub fn repair(location: &Location, selector: Option<&str>) -> Result<RepairReport, RootError> {
+    let (scanned, _) = scan(location, selector, true)?;
     let mut report = RepairReport {
         roots: Vec::new(),
         corrupt: 0,
@@ -520,7 +441,7 @@ pub fn repair(
 }
 
 /// `PRAGMA integrity_check` says `ok`; damage reported as an error counts as not ok.
-fn integrity_ok(db: &Path, conn: &Connection) -> Result<bool, MaintenanceError> {
+fn integrity_ok(db: &Path, conn: &Connection) -> Result<bool, RootError> {
     let rows = conn.prepare("PRAGMA integrity_check").and_then(|mut s| {
         s.query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()
