@@ -1,0 +1,13 @@
+function = "retries"
+source_path = "src/retries.bhx"
+suite_path = "tests/retries.bhxt"
+input_domain = "nonnegative integer or null"
+# JSON literals: TOML has no null.
+probe_inputs = ["null", "0", "1", "2", "4", "5", "9"]
+contracts = ["contracts/retry-preserve-zero.toml"]
+
+[variants.mixed-block]
+candidate = "variants/mixed-block/production/candidate/retries.bhx"
+
+[variants.removed-contract]
+contracts = []

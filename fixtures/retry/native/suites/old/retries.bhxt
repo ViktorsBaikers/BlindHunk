@@ -1,0 +1,6 @@
+test test_none: retries(null) == 3
+test test_zero: retries(0) == 0
+test test_one: retries(1) == 1
+test test_two: retries(2) == 2
+test test_four: retries(4) == 4
+test test_five: retries(5) == 5

@@ -1,0 +1,7 @@
+id = "retry-cap-five"
+quote = "Cap configured retries at five."
+
+[[cases]]
+case_id = "retry-nine"
+args = [9]
+expect = 5
