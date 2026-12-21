@@ -5,7 +5,8 @@ use std::path::Path;
 
 pub enum Content<'a> {
     Digest(&'a str),
-    Incomplete(IncompleteReason),
+    /// The reason and, when Git named one, the object id: a different object is a different input.
+    Incomplete(IncompleteReason, Option<&'a str>),
 }
 
 pub struct FileEntry<'a> {
@@ -39,7 +40,8 @@ pub fn class_identities(files: &[FileEntry<'_>]) -> ClassIdentities {
                     );
                     d.to_string()
                 }
-                Content::Incomplete(r) => format!("incomplete:{}", r.as_str()),
+                Content::Incomplete(r, None) => format!("incomplete:{}", r.as_str()),
+                Content::Incomplete(r, Some(oid)) => format!("incomplete:{}:{oid}", r.as_str()),
             };
             hasher.update(format!("{}\0{}\0{content}\n", file.path, file.mode.as_str()).as_bytes());
         }
@@ -118,12 +120,32 @@ mod tests {
             FileEntry {
                 path: "src/a.rs",
                 mode: Mode::File,
-                content: Content::Incomplete(IncompleteReason::TooLarge),
+                content: Content::Incomplete(IncompleteReason::TooLarge, None),
             },
             file("src/b.rs", Mode::File, &d2),
             file("tests/t.rs", Mode::File, &d1),
         ]);
         assert_ne!(inc.0[&Class::Source], id.0[&Class::Source]);
+
+        let oid_a = "a".repeat(40);
+        let with_oid = |oid: &str| {
+            class_identities(&[FileEntry {
+                path: "src/a.rs",
+                mode: Mode::File,
+                content: Content::Incomplete(IncompleteReason::TooLarge, Some(oid)),
+            }])
+        };
+        assert_ne!(
+            with_oid(&oid_a).0[&Class::Source],
+            with_oid(&"b".repeat(40)).0[&Class::Source]
+        );
+        let mut want = blake3::Hasher::new();
+        want.update(b"blindhunk.class.v1\0source\0");
+        want.update(format!("src/a.rs\x00100644\0incomplete:too_large:{oid_a}\n").as_bytes());
+        assert_eq!(
+            with_oid(&oid_a).0[&Class::Source],
+            want.finalize().to_hex().to_string()
+        );
 
         let hex = |h: blake3::Hasher| h.finalize().to_hex().to_string();
         let mut want = blake3::Hasher::new();

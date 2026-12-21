@@ -73,6 +73,38 @@ pub struct Snapshot {
     pub record: SnapshotRecord,
     root: PathBuf,
     observed: BTreeMap<String, ReadOutcome>,
+    /// Every file of each side after `--paths` scoping; a directory snapshot has only a head.
+    base: Option<Files>,
+    head: Option<Files>,
+}
+
+impl Snapshot {
+    /// All files of one side of the comparison, not only the changed ones.
+    pub fn files(&self, side: Side) -> Option<&Files> {
+        match side {
+            Side::Base => self.base.as_ref(),
+            Side::Head => self.head.as_ref(),
+        }
+    }
+}
+
+/// A directory tree as a side; paths that hold an LFS pointer are marked.
+fn observed_side(observed: &BTreeMap<String, ReadOutcome>) -> Files {
+    let entries = observed
+        .iter()
+        .map(|(path, o)| side::SideEntry {
+            path: path.clone(),
+            mode: o.mode.unwrap_or(Mode::File),
+            content: o.content.clone(),
+            oid: None,
+            non_utf8: o.content == Err(IncompleteReason::NonUtf8Path),
+        })
+        .collect();
+    let lfs = observed
+        .iter()
+        .filter(|(_, o)| o.lfs)
+        .map(|(p, _)| p.clone());
+    Files::from_entries(entries).with_marks(lfs, [])
 }
 
 /// RFC 3339 UTC, whole seconds.
@@ -179,7 +211,7 @@ fn directory(
             mode: o.mode.unwrap_or(Mode::File),
             content: match &o.content {
                 Ok(d) => Content::Digest(&d.digest),
-                Err(reason) => Content::Incomplete(*reason),
+                Err(reason) => Content::Incomplete(*reason, None),
             },
         })
         .collect();
@@ -216,10 +248,13 @@ fn directory(
             })
         })
         .collect();
+    let head = Some(observed_side(&observed));
     Ok(Snapshot {
         record,
         root,
         observed,
+        base: None,
+        head,
     })
 }
 
@@ -596,6 +631,8 @@ fn git_snapshot(
         record,
         root: top,
         observed: worktree.observed(),
+        base: Some(scoped(&plan.base)),
+        head: Some(scoped(&compared)),
     }))
 }
 

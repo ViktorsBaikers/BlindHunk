@@ -97,7 +97,7 @@ impl Side {
                 mode: e.mode,
                 content: match &e.content {
                     Ok(d) => Content::Digest(&d.digest),
-                    Err(reason) => Content::Incomplete(*reason),
+                    Err(reason) => Content::Incomplete(*reason, e.oid.as_deref()),
                 },
             })
             .collect();
