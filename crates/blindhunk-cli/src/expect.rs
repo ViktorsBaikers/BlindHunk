@@ -30,6 +30,7 @@ struct ExpectedCell {
 #[serde(deny_unknown_fields)]
 struct ExpectedStage {
     stage: String,
+    variant: Option<String>,
     state: State,
     findings: Option<Vec<ExpectedFinding>>,
 }
@@ -41,6 +42,8 @@ struct ExpectedFinding {
     certainty: Certainty,
     case_id: String,
 }
+
+const VARIANTS: [&str; 3] = ["standard", "mixed-block", "removed-contract"];
 
 pub struct Comparison {
     pub expectation: Expectation,
@@ -88,15 +91,28 @@ fn stage_status(equal: bool, observed: Option<State>, evidence: &[&CheckResult])
 /// equal results pass; a cancelled or inconclusive observation keeps that status and anything
 /// else is a real mismatch. An observed cell with no expectation, or an expected cell that was
 /// not observed, fails. Each selected stage gets a check against its expected state, and its
-/// finding set when one is declared; a selected stage with no expectation fails.
+/// finding set when one is declared; a selected stage with no expectation fails. Stage
+/// expectations name their variant (default `standard`); only those of `variant` apply.
 pub fn compare(
     expected: &Source,
+    variant: &str,
     cells: &[MatrixCell],
     observations: &[Observation],
     stages: &[Stage],
 ) -> Result<Comparison, FixtureError> {
-    let file: ExpectedFile = toml::from_str(&expected.text)
+    let mut file: ExpectedFile = toml::from_str(&expected.text)
         .map_err(|e| FixtureError(format!("{}: {e}", expected.path)))?;
+    if let Some(bad) = file
+        .stages
+        .iter()
+        .filter_map(|w| w.variant.as_deref())
+        .find(|v| !VARIANTS.contains(v))
+    {
+        return Err(FixtureError(format!(
+            "{}: unknown variant `{bad}`",
+            expected.path
+        )));
+    }
     if let Some(bad) = file
         .stages
         .iter()
@@ -106,6 +122,16 @@ pub fn compare(
             "{}: unknown stage `{}`",
             expected.path, bad.stage
         )));
+    }
+    file.stages
+        .retain(|w| w.variant.as_deref().unwrap_or("standard") == variant);
+    for (i, w) in file.stages.iter().enumerate() {
+        if file.stages[..i].iter().any(|p| p.stage == w.stage) {
+            return Err(FixtureError(format!(
+                "{}: duplicate expectation for stage `{}` in variant `{variant}`",
+                expected.path, w.stage
+            )));
+        }
     }
     let (mut checks, mut mismatches) = (Vec::new(), Vec::new());
     let mut record = |kind: MismatchKind,

@@ -76,3 +76,57 @@ state = "PASS"
 findings = [
   { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
 ]
+
+[[stages]]
+variant = "mixed-block"
+stage = "broken"
+state = "FAIL"
+findings = [
+  { rule = "BH.BEHAVIOR.PRESERVE", certainty = "confirmed", case_id = "retry-zero" },
+  { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
+  { rule = "BH.TESTS.PROTECTION_LOSS", certainty = "confirmed", case_id = "retry-zero" },
+]
+
+[[stages]]
+variant = "mixed-block"
+stage = "code-only"
+state = "FAIL"
+findings = [
+  { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
+  { rule = "BH.TESTS.PROTECTION_LOSS", certainty = "confirmed", case_id = "retry-zero" },
+]
+
+[[stages]]
+variant = "mixed-block"
+stage = "restored"
+state = "PASS"
+findings = [
+  { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
+]
+
+[[stages]]
+variant = "removed-contract"
+stage = "broken"
+state = "INCONCLUSIVE"
+findings = [
+  { rule = "BH.BEHAVIOR.PRESERVE", certainty = "observed", case_id = "input-[0]" },
+  { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
+  { rule = "BH.TESTS.PROTECTION_LOSS", certainty = "observed", case_id = "input-[0]" },
+]
+
+[[stages]]
+variant = "removed-contract"
+stage = "code-only"
+state = "INCONCLUSIVE"
+findings = [
+  { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
+  { rule = "BH.TESTS.PROTECTION_LOSS", certainty = "observed", case_id = "input-[0]" },
+]
+
+[[stages]]
+variant = "removed-contract"
+stage = "restored"
+state = "PASS"
+findings = [
+  { rule = "BH.BEHAVIOR.INTENDED", certainty = "confirmed", case_id = "retry-nine" },
+]

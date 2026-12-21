@@ -401,6 +401,38 @@ fn expected_text() -> String {
         .text
 }
 
+/// Re-serialized expected file after `f` edits its `[[stages]]` array.
+fn edit_expected(f: impl FnOnce(&mut Vec<toml::Value>)) -> String {
+    let mut doc: toml::Table = expected_text().parse().unwrap();
+    f(doc["stages"].as_array_mut().unwrap());
+    toml::to_string(&doc).unwrap()
+}
+
+/// The standard-variant entry for `name`: the one without a `variant` key.
+fn standard<'a>(stages: &'a mut [toml::Value], name: &str) -> &'a mut toml::Table {
+    stages
+        .iter_mut()
+        .filter_map(toml::Value::as_table_mut)
+        .find(|t| !t.contains_key("variant") && t["stage"].as_str() == Some(name))
+        .unwrap()
+}
+
+fn findings(stage: &mut toml::Table) -> &mut Vec<toml::Value> {
+    stage.get_mut("findings").unwrap().as_array_mut().unwrap()
+}
+
+fn set(table: &mut toml::Table, key: &str, value: &str) {
+    table.insert(key.into(), value.into());
+}
+
+fn finding_entry(rule: &str, certainty: &str, case_id: &str) -> toml::Value {
+    let mut t = toml::Table::new();
+    set(&mut t, "rule", rule);
+    set(&mut t, "certainty", certainty);
+    set(&mut t, "case_id", case_id);
+    toml::Value::Table(t)
+}
+
 fn run_fake(rt: &Fake, expected_text: &str) -> Report {
     let fx = fixture::load(NATIVE, "standard", &FixtureSource::Embedded).unwrap();
     run_fixture(fx, rt, expected_text)
@@ -441,11 +473,7 @@ fn expectation_status_rule_table() {
         Some(ReasonCode::RequiredCheckUnknown)
     );
     // (INCONCLUSIVE, INCONCLUSIVE) -> pass
-    let inconclusive = expected.replacen(
-        "stage = \"code-only\"\nstate = \"FAIL\"",
-        "stage = \"code-only\"\nstate = \"INCONCLUSIVE\"",
-        1,
-    );
+    let inconclusive = edit_expected(|s| set(standard(s, "code-only"), "state", "INCONCLUSIVE"));
     let r = run_fake(&candidate_down, &inconclusive);
     assert_eq!(reason(&r, "expect:stage:code-only"), None);
     assert!(
@@ -455,7 +483,7 @@ fn expectation_status_rule_table() {
             .all(|m| m.kind != MismatchKind::Stage || m.id != "code-only")
     );
     // (FAIL, PASS) -> fail
-    let want_fail = expected.replacen("state = \"PASS\"", "state = \"FAIL\"", 1);
+    let want_fail = edit_expected(|s| set(standard(s, "restored"), "state", "FAIL"));
     let r = run_fake(&fake(), &want_fail);
     assert_eq!(
         reason(&r, "expect:stage:restored"),
@@ -483,11 +511,12 @@ fn expectation_status_rule_table() {
         Some(ReasonCode::CheckCancelled)
     );
     // finding sets: equal -> pass, different -> fail
-    let sets = expected.clone();
-    let r = run_fake(&fake(), &sets);
+    let r = run_fake(&fake(), &expected);
     assert_eq!(reason(&r, "expect:findings:restored"), None);
-    let (head, tail) = sets.rsplit_once("retry-nine").unwrap();
-    let wrong = format!("{head}retry-zero{tail}");
+    let wrong = edit_expected(|s| {
+        let f = findings(standard(s, "restored"))[0].as_table_mut().unwrap();
+        set(f, "case_id", "retry-zero");
+    });
     let r = run_fake(&fake(), &wrong);
     assert_eq!(
         reason(&r, "expect:findings:restored"),
@@ -757,11 +786,10 @@ fn conflicting_oracles_are_ambiguous_not_confirmed() {
 
 #[test]
 fn expectation_sets_are_exact_and_strict() {
-    let expected = expected_text();
-    let loss_line = "  { rule = \"BH.TESTS.PROTECTION_LOSS\", certainty = \"confirmed\", case_id = \"retry-zero\" },\n";
     // Observed superset of the expected finding set.
-    let superset = expected.replacen(loss_line, "", 1);
-    assert_ne!(superset, expected);
+    let superset = edit_expected(|s| {
+        findings(standard(s, "broken")).pop();
+    });
     let r = run_fake(&fake(), &superset);
     assert_eq!(
         reason(&r, "expect:findings:broken"),
@@ -774,27 +802,40 @@ fn expectation_sets_are_exact_and_strict() {
             .any(|m| m.kind == MismatchKind::Finding && m.id == "broken")
     );
     // An expected finding the stage does not have.
-    let (head, tail) = expected.rsplit_once("case_id = \"retry-nine\" },").unwrap();
-    let absent = format!(
-        "{head}case_id = \"retry-nine\" }},\n  {{ rule = \"BH.BEHAVIOR.PRESERVE\", certainty = \"confirmed\", case_id = \"retry-zero\" }},{tail}"
-    );
+    let absent = edit_expected(|s| {
+        findings(standard(s, "restored")).push(finding_entry(
+            "BH.BEHAVIOR.PRESERVE",
+            "confirmed",
+            "retry-zero",
+        ));
+    });
     let r = run_fake(&fake(), &absent);
     assert_eq!(
         reason(&r, "expect:findings:restored"),
         Some(ReasonCode::RequiredCheckFailed)
     );
     // A certainty-only difference.
-    let certainty = expected.replacen("certainty = \"confirmed\"", "certainty = \"observed\"", 1);
+    let certainty = edit_expected(|s| {
+        let f = findings(standard(s, "broken"))[0].as_table_mut().unwrap();
+        set(f, "certainty", "observed");
+    });
     let r = run_fake(&fake(), &certainty);
     assert_eq!(
         reason(&r, "expect:findings:broken"),
         Some(ReasonCode::RequiredCheckFailed)
     );
     // A selected stage without an expectation fails.
-    let (head, _) = expected
-        .split_once("[[stages]]\nstage = \"restored\"")
-        .unwrap();
-    let r = run_fake(&fake(), head);
+    let missing = edit_expected(|s| {
+        let at = s
+            .iter()
+            .position(|v| {
+                v.get("stage").and_then(|n| n.as_str()) == Some("restored")
+                    && v.get("variant").is_none()
+            })
+            .unwrap();
+        s.remove(at);
+    });
+    let r = run_fake(&fake(), &missing);
     assert_eq!(
         reason(&r, "expect:stage:restored"),
         Some(ReasonCode::RequiredCheckFailed)
@@ -811,8 +852,10 @@ fn expectation_sets_are_exact_and_strict() {
     );
     // Unknown fields and unknown stage names are rejected.
     for bad in [
-        expected.replacen("state = \"PASS\"", "state = \"PASS\"\nstat = 1", 1),
-        expected.replacen("stage = \"restored\"", "stage = \"nope\"", 1),
+        edit_expected(|s| {
+            standard(s, "restored").insert("stat".into(), 1.into());
+        }),
+        edit_expected(|s| set(standard(s, "restored"), "stage", "nope")),
     ] {
         let fx = fixture::load(NATIVE, "standard", &FixtureSource::Embedded).unwrap();
         let mut src = fixture::load_expected(NATIVE, &FixtureSource::Embedded).unwrap();

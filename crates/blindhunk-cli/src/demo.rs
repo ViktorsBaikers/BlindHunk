@@ -147,7 +147,7 @@ pub fn run_with(
         .map(|s| analyze::stage(*s, &evidence))
         .collect();
 
-    let comparison = expect::compare(expected, &cells, &observations, &stages)?;
+    let comparison = expect::compare(expected, &fixture.variant, &cells, &observations, &stages)?;
     let demo_verdict = verdict::evaluate(&EvaluationInput {
         scope: "demo".into(),
         checks: comparison.checks,
