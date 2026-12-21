@@ -282,13 +282,14 @@ const MAX_GITDIR_FILE: u64 = 4096;
 
 /// The bytes of a small regular file, `None` when it does not exist. A FIFO, a device, a file over
 /// 4 KiB or any other failure is an error: the repository is refused rather than read unbounded or
-/// waited on (`O_NONBLOCK` keeps even the open of a FIFO from blocking).
+/// waited on (`O_NONBLOCK` keeps even the open of a FIFO from blocking). A symlink is never
+/// followed (`O_NOFOLLOW`): the file must be the one at that name.
 fn read_gitdir_file(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
     use std::os::unix::fs::OpenOptionsExt;
     let refuse = |why: &str| protocol(format!("{} is {why}", path.display()));
     let file = match fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
     {
         Ok(file) => file,

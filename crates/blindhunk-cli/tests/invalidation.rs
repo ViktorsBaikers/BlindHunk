@@ -941,3 +941,91 @@ fn untracked_nested_repo_dependencies_refuse_reuse() {
         Outcome::Reused(_)
     ));
 }
+
+fn glob_component(class: Class, glob: &str) -> Component {
+    Component {
+        kind: format!("glob:{glob}"),
+        version: 1,
+        deps: Deps::Declared(vec![Dep::Class {
+            class,
+            glob: glob.into(),
+        }]),
+    }
+}
+
+#[test]
+fn dependencies_below_a_gitlink_refuse_reuse() {
+    let r = fixture_repo();
+    let oid = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    for sub in ["vendor/sub", "tests/sub"] {
+        r.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{oid},{sub}"),
+        ]);
+    }
+    r.git(&["commit", "-q", "-m", "submodules"]);
+    let mut h = Harness::new(&r.dir);
+    // Tree sides keep the gitlink oid, so only the dependency decides the outcome.
+    let s = snap_with(
+        &r,
+        Query {
+            commit: Some("HEAD".into()),
+            ..Query::default()
+        },
+    );
+    for (c, name) in [
+        (
+            path_component("vendor/sub/src/lib.rs"),
+            "vendor/sub/src/lib.rs",
+        ),
+        (glob_component(Class::Source, "/vendor/**"), "/vendor/**"),
+        (
+            glob_component(Class::Source, "/vendor/sub/**"),
+            "/vendor/sub/**",
+        ),
+        (glob_component(Class::Tests, "/tests/**"), "/tests/**"),
+        (glob_component(Class::Tests, "/**"), "/**"),
+        (class_component(Class::Source), "/**"),
+    ] {
+        assert_eq!(refusal_paths(&mut h, &c, &s), [name], "{name}");
+    }
+    // Not reaching the gitlink: still keyed and reusable.
+    for c in [
+        path_component("src/other.rs"),
+        glob_component(Class::Source, "/src/**"),
+    ] {
+        let k = key(&c, &inputs(), &s);
+        assert!(k.is_ok(), "{}: {:?}", c.kind, k.err());
+    }
+}
+
+#[test]
+fn dependencies_below_an_included_nested_repo_refuse_reuse() {
+    let r = fixture_repo();
+    r.write("nest/x.rs", "fn x() {}\n");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(r.path("nest"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut h = Harness::new(&r.dir);
+    let s = snap_with(
+        &r,
+        Query {
+            include_untracked: true,
+            ..Query::default()
+        },
+    );
+    for (c, name) in [
+        (path_component("nest/x.rs"), "nest/x.rs"),
+        (glob_component(Class::Source, "/nest/**"), "/nest/**"),
+        (class_component(Class::Source), "/**"),
+    ] {
+        assert_eq!(refusal_paths(&mut h, &c, &s), [name], "{name}");
+    }
+}

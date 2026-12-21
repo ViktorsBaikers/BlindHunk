@@ -689,4 +689,23 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
         assert_eq!(names(dir.path()), ["out.json"]);
     }
+
+    #[test]
+    fn publish_new_refuses_an_existing_file_and_a_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.json");
+        std::fs::write(&file, b"keep").unwrap();
+        let e = publish_new(&file, b"new").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+
+        let target = dir.path().join("target.json");
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let e = publish_new(&link, b"new").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert!(!target.exists(), "a symlink is never written through");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(names(dir.path()), ["file.json", "link.json"]);
+    }
 }

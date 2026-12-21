@@ -6,7 +6,9 @@
 pub mod maintenance;
 
 use crate::classify::{Class, Pattern, classify};
-use crate::record::{ComparisonStatus, IncompleteReason, SelectionMode, Side, SnapshotRecord};
+use crate::record::{
+    ComparisonStatus, IncompleteReason, Mode, SelectionMode, Side, SnapshotRecord,
+};
 use crate::snapshot::Snapshot;
 use crate::snapshot::select::in_scope;
 use crate::store::{Store, StoreError};
@@ -227,8 +229,10 @@ fn uncovered(deps: &[Dep], scope: &[String]) -> Vec<String> {
 
 /// Declared dependencies that match a file the snapshot lists but never reads: ignored files and
 /// directories (listed with `--directory`, so a trailing `/` marks a whole subtree) and, unless they
-/// are included, untracked files. Named by the dependency (path or glob).
-fn unseen(deps: &[Dep], record: &SnapshotRecord) -> Vec<String> {
+/// are included, untracked files. `opaque` lists the gitlinks and nested repositories of both sides
+/// (no trailing `/`): their contents are never read, so a dependency reaching below one is unseen
+/// too, a prefix-less glob included. Named by the dependency (path or glob).
+fn unseen(deps: &[Dep], record: &SnapshotRecord, opaque: &[String]) -> Vec<String> {
     let untracked: &[String] = if record.inclusion.untracked {
         &[]
     } else {
@@ -243,7 +247,7 @@ fn unseen(deps: &[Dep], record: &SnapshotRecord) -> Vec<String> {
     let mut out = vec![];
     for d in deps {
         let one = std::slice::from_ref(d);
-        let (name, hit) = match d {
+        let (name, mut hit) = match d {
             Dep::Path(p) => (
                 p,
                 record
@@ -273,6 +277,13 @@ fn unseen(deps: &[Dep], record: &SnapshotRecord) -> Vec<String> {
                 (glob, ignored || untracked_hit)
             }
         };
+        hit |= opaque.iter().any(|dir| match d {
+            Dep::Path(p) => p.starts_with(&format!("{dir}/")),
+            Dep::Class { glob, .. } => {
+                let prefix = glob_prefix(glob).unwrap_or_default();
+                prefix.is_empty() || overlaps(&prefix, dir)
+            }
+        });
         if hit {
             out.push(name.clone());
         }
@@ -303,7 +314,22 @@ pub fn key(
     }
     let record = &snapshot.record;
     let mut missed = uncovered(deps, &record.inclusion.paths);
-    missed.extend(unseen(deps, record));
+    let mut opaque: Vec<String> = [Side::Base, Side::Head]
+        .into_iter()
+        .filter_map(|side| snapshot.files(side))
+        .flat_map(|files| files.iter())
+        .filter(|e| {
+            e.mode == Mode::Gitlink
+                || matches!(
+                    e.content,
+                    Err(IncompleteReason::Submodule | IncompleteReason::NestedRepository)
+                )
+        })
+        .map(|e| e.path.clone())
+        .collect();
+    opaque.sort();
+    opaque.dedup();
+    missed.extend(unseen(deps, record, &opaque));
     if !record.inclusion.paths.is_empty() {
         missed.push(UNSCOPED_UNKNOWN.to_owned());
     }

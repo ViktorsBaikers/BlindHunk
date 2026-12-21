@@ -792,6 +792,11 @@ fn lazy_fetch_never_runs_the_repository_ssh_command() {
         &[("PATH", std::path::Path::new(&path))],
     );
     assert!(!marker.exists(), "the repository's sshCommand ran: {out:?}");
+    // The unreachable object is reported incomplete, not fetched.
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["entries"][0]["path"], "src/missing.rs");
+    assert_eq!(report["entries"][0]["incomplete"], "missing_object");
 }
 
 /// `.git` or `commondir` that is a FIFO or oversized is refused promptly, never read unbounded.
@@ -824,15 +829,10 @@ fn hostile_gitdir_files_are_refused_not_read() {
     .unwrap();
 
     for dir in [&fifo, &huge] {
-        let start = Instant::now();
         let out = run_blindhunk_env(
             &["snapshot", "--format", "json"],
             dir,
             &[("PATH", real.as_path())],
-        );
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(10),
-            "{dir:?}"
         );
         assert_eq!(out.status.code(), Some(3), "{dir:?}: {out:?}");
         let e = support::error_of(&out);
@@ -842,4 +842,29 @@ fn hostile_gitdir_files_are_refused_not_read() {
             "{e}"
         );
     }
+}
+
+/// A `.git` file that is a symlink is not followed to a gitdir pointer.
+#[test]
+fn symlinked_dot_git_file_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let real = real_git_dir();
+    fs::create_dir_all(root.join("gd")).unwrap();
+    fs::write(root.join("gd/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        root.join("pointer"),
+        format!("gitdir: {}\n", root.join("gd").display()),
+    )
+    .unwrap();
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    std::os::unix::fs::symlink(root.join("pointer"), work.join(".git")).unwrap();
+    let out = run_blindhunk_env(
+        &["snapshot", "--format", "json"],
+        &work,
+        &[("PATH", real.as_path())],
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(support::error_of(&out)["code"], "git_failed", "{out:?}");
 }

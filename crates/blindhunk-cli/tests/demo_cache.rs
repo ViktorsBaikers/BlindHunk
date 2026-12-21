@@ -328,6 +328,47 @@ fn demo_runs_when_store_unavailable() {
     assert_eq!(judgments(raw), judgments(healthy.1));
 }
 
+/// A cache database another process holds locked degrades the cache like an unreadable one: every
+/// cell executes, the reason says `store_busy`, and the history row is still written.
+#[test]
+fn demo_runs_when_cache_db_is_busy() {
+    let s = scratch();
+    let healthy = report_of(&demo_in(&s.copy, &s.home, &[])).0;
+    let dir = fs::read_dir(s.home.join("cache/roots"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let lock = rusqlite::Connection::open(dir.join("cache.sqlite")).unwrap();
+    lock.execute_batch(
+        "PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; CREATE TABLE busy_probe(x);",
+    )
+    .unwrap();
+    let out = demo_in(&s.copy, &s.home, &[]);
+    let (busy, _) = report_of(&out);
+    let cache = busy.run.cache.as_ref().unwrap();
+    assert_eq!(cache.store, CacheStore::Unavailable);
+    assert!(
+        cache
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("store_busy")),
+        "{cache:?}"
+    );
+    assert_eq!(executed(&busy).len(), 9);
+    assert_eq!(busy.demo_verdict, healthy.demo_verdict);
+    let runs: i64 = history_db(&s.home, &s.copy)
+        .query_row(
+            "SELECT count(*) FROM runs WHERE run_id = ?1",
+            [&busy.run.run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(runs, 1, "history is recorded: {out:?}");
+    drop(lock);
+}
+
 /// A store that cannot open cannot take the run-history row either, so the run fails with
 /// `store_error` and prints no report.
 #[test]

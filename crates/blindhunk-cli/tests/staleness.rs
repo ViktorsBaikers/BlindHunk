@@ -356,3 +356,45 @@ fn edit_of_the_manifest_between_snapshot_and_load_is_stale() {
     assert_eq!(stale_cells(&report), all, "every cell reads the manifest");
     assert_stale_everywhere(&report, &after, &all, path);
 }
+
+/// Controls: an unedited run, and one whose input is rewritten with the same bytes (new mtime),
+/// have nothing stale and cache every cell.
+fn assert_all_fresh(run: Paused) {
+    let (code, stderr, report, after) = run.finish();
+    assert!(!stderr.contains("input changed during run"), "{stderr}");
+    assert_eq!(stale_cells(&report), Vec::<&str>::new(), "{stderr}");
+    assert!(
+        report
+            .observations
+            .iter()
+            .all(|o| o.status != CheckStatus::Stale && o.freshness != Freshness::Stale)
+    );
+    assert_ne!(report.demo_verdict.state, State::Inconclusive, "{stderr}");
+    assert_ne!(code, 2, "{stderr}");
+    assert_eq!(after.cached().len(), 9, "{:?}", after.cached());
+}
+
+#[test]
+fn run_without_an_edit_has_nothing_stale() {
+    let run = start(|_| {}, true);
+    run.wait_for("loading");
+    run.resume("loading");
+    run.wait_for("paused");
+    run.resume("paused");
+    assert_all_fresh(run);
+}
+
+#[test]
+fn rewriting_the_same_bytes_stays_fresh() {
+    let run = start(|_| {}, true);
+    run.wait_for("loading");
+    run.resume("loading");
+    run.wait_for("paused");
+    let path = run.copy.join(OLD_SUITE);
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&path, fs::read(&path).unwrap()).unwrap();
+    assert_ne!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    run.resume("paused");
+    assert_all_fresh(run);
+}
