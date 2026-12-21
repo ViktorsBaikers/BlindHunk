@@ -138,6 +138,22 @@ pub fn unavailable_probe(
     }
 }
 
+#[cfg(not(unix))]
+pub fn unsupported(production: &str, suite: Option<&str>) -> Observation {
+    let mut obs = blank(production, suite, "not run: unsupported platform".into());
+    obs.remedy = Some("external runtimes need a unix platform in M01".into());
+    finish(obs, Some(ErrorClass::UnsupportedPlatform))
+}
+
+#[cfg(not(unix))]
+pub fn unsupported_probe(production: &str, inputs: usize) -> ProbeResult {
+    ProbeResult {
+        observation: unsupported(production, None),
+        outputs: vec![None; inputs],
+        coverage: unmeasured(production, "unsupported platform"),
+    }
+}
+
 /// The text of an embedded fixture file `<dir>/<name>`, if present and UTF-8.
 #[cfg(unix)]
 pub fn asset(dir: &str, name: &str) -> Option<&'static str> {

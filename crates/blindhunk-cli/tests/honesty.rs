@@ -468,7 +468,10 @@ fn unknown_variant_is_a_typed_fixture_error() {
     )
     .unwrap_err();
     assert_eq!(e.kind, FixtureErrorKind::UnknownVariant);
-    assert!(e.message.contains("unknown variant `ghost`"), "{e}");
+    assert_eq!(
+        e.message,
+        "unknown variant `ghost`; accepted: standard, mixed-block, removed-contract"
+    );
 }
 
 #[test]

@@ -50,7 +50,9 @@ impl ErrorCode {
 
     fn remedy(self) -> &'static str {
         match self {
-            Self::InvalidArgument => "run `blindhunk demo --help` for the accepted values",
+            Self::InvalidArgument => {
+                "the message names the accepted values; `blindhunk demo --help` lists the flags"
+            }
             Self::UnknownArgument => "run `blindhunk --help` for the available flags and commands",
             Self::ConflictingArguments => {
                 "drop one of the conflicting options; see `blindhunk demo --help`"

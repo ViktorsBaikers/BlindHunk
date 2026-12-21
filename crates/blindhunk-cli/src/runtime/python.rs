@@ -43,7 +43,7 @@ impl Runtime for Python {
         #[cfg(not(unix))]
         {
             let _ = fixture;
-            unsupported(&production.name, Some(&suite.name))
+            super::unsupported(&production.name, Some(&suite.name))
         }
     }
 
@@ -55,23 +55,9 @@ impl Runtime for Python {
         #[cfg(not(unix))]
         {
             let _ = fixture;
-            ProbeResult {
-                observation: unsupported(&production.name, None),
-                outputs: vec![None; inputs.len()],
-                coverage: super::unmeasured(&production.name, "unsupported platform"),
-            }
+            super::unsupported_probe(&production.name, inputs.len())
         }
     }
-}
-
-#[cfg(not(unix))]
-fn unsupported(production: &str, suite: Option<&str>) -> Observation {
-    let mut obs = super::blank(production, suite, "not run: unsupported platform".into());
-    obs.remedy = Some("external runtimes need a unix platform in M01".into());
-    super::finish(
-        obs,
-        Some(blindhunk_core::report::ErrorClass::UnsupportedPlatform),
-    )
 }
 
 #[cfg(unix)]
@@ -204,9 +190,7 @@ mod imp {
         })
         .map_err(|e| format!("cannot start {}: {e}", interp.python.display()))?;
         outcome.argv[0] = "{python}".into();
-        obs.argv = outcome.argv.clone();
-        obs.exit_state = outcome.exit.clone();
-        obs.duration_ms = outcome.duration_ms;
+        runner::record(&outcome, obs);
         Ok(outcome)
     }
 
@@ -449,23 +433,10 @@ mod imp {
                 format!("probe ended early ({class:?})"),
             );
         }
-        let parsed: Option<Value> = (outcome.exit.code == Some(0))
-            .then(|| serde_json::from_str(&outcome.stdout).ok())
-            .flatten();
-        let Some(report) = parsed else {
-            return broken(
-                obs,
-                &production.name,
-                count,
-                ErrorClass::Protocol,
-                "probe printed no valid JSON".into(),
-            );
+        let report = match runner::probe_report(&outcome, work.path()) {
+            Ok(report) => report,
+            Err((class, why)) => return broken(obs, &production.name, count, class, why),
         };
-        if let Some(why) = report["load_error"].as_str() {
-            let why = runner::rewrite(why, work.path());
-            let remedy = format!("fix the fixture source: {why}");
-            return broken(obs, &production.name, count, ErrorClass::Collection, remedy);
-        }
         let results = report["outputs"].as_array().filter(|o| o.len() == count);
         let (Some(results), Some(executed), Some(total)) = (
             results,

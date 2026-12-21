@@ -404,6 +404,19 @@ fn file_name(path: &str) -> Result<&str, FixtureError> {
     }
 }
 
+/// `standard` first, then the manifest's variants in key order.
+fn variant_names(variants: &BTreeMap<String, VariantSpec>) -> Vec<String> {
+    std::iter::once(STANDARD)
+        .chain(
+            variants
+                .keys()
+                .map(String::as_str)
+                .filter(|v| *v != STANDARD),
+        )
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The expectation file, kept out of `Fixture` so only `expect::compare` ever sees it.
 pub fn load_expected(runtime: RuntimeKind, source: &FixtureSource) -> Result<Source, FixtureError> {
     Ok(source
@@ -425,7 +438,10 @@ pub fn load(
         _ => {
             return Err(FixtureError {
                 kind: FixtureErrorKind::UnknownVariant,
-                message: format!("unknown variant `{variant}`"),
+                message: format!(
+                    "unknown variant `{variant}`; accepted: {}",
+                    variant_names(&manifest.variants).join(", ")
+                ),
             });
         }
     };
@@ -537,16 +553,7 @@ pub fn load(
             }
         }
     }
-    let variants = std::iter::once(STANDARD)
-        .chain(
-            manifest
-                .variants
-                .keys()
-                .map(String::as_str)
-                .filter(|v| *v != STANDARD),
-        )
-        .map(str::to_owned)
-        .collect();
+    let variants = variant_names(&manifest.variants);
     Ok(Fixture {
         runtime,
         variant: variant.to_owned(),

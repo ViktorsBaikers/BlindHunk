@@ -28,7 +28,7 @@ blindhunk --help | --version
 | --- | --- |
 | `--runtime` | `native` (default, built in), `python` (pytest) or `typescript` (Vitest) |
 | `--stage` | Report only this stage; repeatable. Default: all three |
-| `--variant` | Fixture variant; default `standard`. The bundled native fixture also has `mixed-block` and `removed-contract` |
+| `--variant` | Fixture variant; default `standard`. Every bundled fixture (native, python, typescript) also has `mixed-block` and `removed-contract` |
 | `--fixture-dir PATH` | Run the native fixture tree at PATH instead of the bundled one (native only; layout in [docs/fixture-format.md](docs/fixture-format.md)) |
 | `--format text\|json`, `--json` | Output format; `--json` is `--format json` |
 | `--output PATH` | Write the report to a new file instead of stdout. Refuses an existing path and never overwrites |
@@ -56,7 +56,7 @@ Every invalid invocation exits 3. With `--format json` or `--json`, stderr is on
 plain `error:` line followed by a `remedy:` line.
 
 ```json
-{"error":{"code":"invalid_argument","message":"invalid value 'ruby' for '--runtime <RUNTIME>'","exit_code":3,"remedy":"run `blindhunk demo --help` for the accepted values","details":{"argument":"--runtime <RUNTIME>","value":"ruby"}}}
+{"error":{"code":"invalid_argument","message":"invalid value 'ruby' for '--runtime <RUNTIME>'","exit_code":3,"remedy":"the message names the accepted values; `blindhunk demo --help` lists the flags","details":{"argument":"--runtime <RUNTIME>","value":"ruby"}}}
 ```
 
 `remedy` is a string and `details` an object or `null`. `code` is one of this closed set:

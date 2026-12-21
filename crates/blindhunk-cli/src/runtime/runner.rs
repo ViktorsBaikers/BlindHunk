@@ -6,7 +6,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use blindhunk_core::report::{ErrorClass, ExitKind, ExitState};
+use blindhunk_core::report::{ErrorClass, ExitKind, ExitState, Observation};
+use serde_json::Value;
 use tempfile::TempDir;
 
 use super::cancel;
@@ -85,6 +86,28 @@ pub fn forced(outcome: &RunOutcome) -> Option<ErrorClass> {
         ExitKind::Signaled => Some(ErrorClass::NonAssertionFailure),
         _ => None,
     }
+}
+
+/// Copies a finished run's argv, exit state and duration onto `obs`.
+pub fn record(outcome: &RunOutcome, obs: &mut Observation) {
+    obs.argv = outcome.argv.clone();
+    obs.exit_state = outcome.exit.clone();
+    obs.duration_ms = outcome.duration_ms;
+}
+
+/// The probe's JSON report, or the class and remedy for exit != 0, non-JSON stdout or a `load_error`.
+pub fn probe_report(outcome: &RunOutcome, work: &Path) -> Result<Value, (ErrorClass, String)> {
+    let report: Option<Value> = (outcome.exit.code == Some(0))
+        .then(|| serde_json::from_str(&outcome.stdout).ok())
+        .flatten();
+    let Some(report) = report else {
+        return Err((ErrorClass::Protocol, "probe printed no valid JSON".into()));
+    };
+    if let Some(why) = report["load_error"].as_str() {
+        let remedy = format!("fix the fixture source: {}", rewrite(why, work));
+        return Err((ErrorClass::Collection, remedy));
+    }
+    Ok(report)
 }
 
 /// The only environment a child sees; `-I` makes `PYTHON*` variables irrelevant.
