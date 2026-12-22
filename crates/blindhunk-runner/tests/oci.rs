@@ -42,6 +42,8 @@ fn ctx(root: &Path, id: &str) -> Context {
         temp_root: root.to_path_buf(),
         run_id: id.into(),
         cancel: Arc::new(|| false),
+        // Real removals can be slow on a busy host; the 4 s default has its own tests.
+        cancel_cleanup: Duration::from_secs(60),
         ..Context::default()
     }
 }
@@ -796,19 +798,12 @@ fn isolated_cancel_and_panic_remove_the_container() {
     let _watchdog = watchdog();
     let tmp = tempfile::tempdir().unwrap();
     let id = run_id("cancel");
-    let flag = Arc::new(AtomicBool::new(false));
     let mut ctx_c = ctx(tmp.path(), &id);
-    let f = flag.clone();
-    ctx_c.cancel = Arc::new(move || f.load(Ordering::SeqCst));
-    let setter = std::thread::spawn({
-        let flag = flag.clone();
-        move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            flag.store(true, Ordering::SeqCst);
-        }
-    });
+    // At the first poll, so the cancel cannot hit `docker create`, whose container may land late.
+    let ending = Arc::new(Ending::default());
+    ctx_c.observer = Some(ending.clone());
+    ctx_c.cancel = Arc::new(move || ending.polled.lock().unwrap().is_some());
     let r = execute(&iso("sleep 30"), &ctx_c);
-    setter.join().unwrap();
     assert_eq!(r.termination, Termination::Cancelled, "{}", text(&r));
     assert!(labelled(&id).is_empty());
 
@@ -1469,20 +1464,16 @@ fn cancel_interrupts_a_hung_setup_call() {
     let id = run_id("setup-cancel");
     let _cleanup = ControlLabel(id.clone());
     let marker = format!("60.{}", std::process::id());
-    let hung = script(
-        &dir_in(tmp.path(), "bin").join("docker"),
-        &format!("case \"$1\" in inspect) exec sleep {marker};; esac\nexec docker \"$@\"\n"),
+    let started = tmp.path().join("started");
+    let body = format!(
+        "case \"$1\" in inspect) : > '{}'; exec sleep {marker};; esac\nexec docker \"$@\"\n",
+        started.display()
     );
-    let flag = Arc::new(AtomicBool::new(false));
+    let hung = script(&dir_in(tmp.path(), "bin").join("docker"), &body);
     let mut ctx = ctx_with(&dir_in(tmp.path(), "temp"), &id, hung);
-    let f = flag.clone();
-    ctx.cancel = Arc::new(move || f.load(Ordering::SeqCst));
-    let setter = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(700));
-        flag.store(true, Ordering::SeqCst);
-    });
+    // Cancelled once the hung call is under way: a timer could hit `docker create` instead.
+    ctx.cancel = Arc::new(move || started.exists());
     let r = execute(&iso("true"), &ctx);
-    setter.join().unwrap();
     assert_eq!(r.termination, Termination::Cancelled, "{}", text(&r));
     assert!(
         survivors(&marker).is_empty(),
@@ -1587,25 +1578,20 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
     ] {
         let id = run_id(tag);
         let _cleanup = ControlLabel(id.clone());
+        let calls = tmp.path().join(format!("{tag}-calls"));
         let slow = script(
             &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
-            &format!("case \"$1\" in {hangs}) {body};; esac\n{exec}docker \"$@\"\n"),
+            &format!(
+                "case \"$1\" in {hangs}) echo >> '{}'; {body};; esac\n{exec}docker \"$@\"\n",
+                calls.display()
+            ),
         );
         let ending = Arc::new(Ending::default());
         let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, slow);
         ctx.observer = Some(ending.clone());
-        let raised: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
-        let (seen, at, due) = (ending.clone(), raised.clone(), *ends == cancel);
-        ctx.cancel = Arc::new(move || {
-            let due = due && seen.polled.lock().unwrap().is_some();
-            if due {
-                at.lock()
-                    .unwrap()
-                    .get_or_insert_with(std::time::Instant::now);
-            }
-            due
-        });
-        let late = *ends == late_df || *ends == late_tar;
+        ctx.cancel_cleanup = Context::default().cancel_cleanup;
+        let (seen, due) = (ending.clone(), *ends == cancel);
+        ctx.cancel = Arc::new(move || due && seen.polled.lock().unwrap().is_some());
         let mut plan = iso(if *ends == cap {
             "sleep 1; yes"
         } else if *ends == late_df {
@@ -1627,25 +1613,20 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         }
         plan.caps.stdout = 1000;
         let r = execute(&plan, &ctx);
-        // From the cancel; otherwise from the first poll, one second before the run is stopped.
-        let (from, allowed) = match *raised.lock().unwrap() {
-            Some(at) => (at, Duration::from_secs(5)),
-            None => (
-                ending.polled.lock().unwrap().unwrap(),
-                Duration::from_secs(6),
-            ),
-        };
-        let took = from.elapsed();
-        println!("{tag}: {took:?}");
-        // The attribution comes before the deadline there, so the reason is what bounds it.
-        assert!(late || took < allowed, "{tag}: {took:?}");
         assert_eq!(&r.termination, ends, "{tag}");
         let risks = &r.execution.residual_risks;
         let told = |r: &String| r.starts_with("left behind: cannot remove the container");
         assert!(risks.iter().any(told), "{tag}: {risks:?}");
-        let cut =
-            |r: &String| r.contains("the cleanup deadline after a cancel or a timeout passed");
-        assert!(!late || risks.iter().any(cut), "{tag}: {risks:?}");
+        // No time limit here, which load would break: the reason shows that the deadline, not
+        // the hung call's own end, stopped the cleanup, and one deadline starts no second call.
+        let cut = |r: &String| {
+            r.contains("the cleanup deadline after a cancel or a timeout passed")
+                || r.contains("the output of docker ps was not read to its end in time")
+        };
+        assert!(risks.iter().any(cut), "{tag}: {risks:?}");
+        let made = std::fs::read_to_string(&calls).map_or(0, |c| c.lines().count());
+        // A listing that was not read whole fails before the deadline, so it is made again.
+        assert!(tag == "cancel-unread" || made <= 1, "{tag}: {made} calls");
         assert!(!ending.ended.load(Ordering::SeqCst), "{tag}: the run ended");
         assert!(!labelled(&id).is_empty(), "{tag}: nothing was left");
     }

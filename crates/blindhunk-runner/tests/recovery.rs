@@ -50,6 +50,8 @@ fn dir_in(root: &Path, name: &str) -> PathBuf {
 fn ctx(temp_root: &Path) -> Context {
     Context {
         temp_root: temp_root.to_path_buf(),
+        // Real removals can be slow on a busy host; the 4 s default has its own tests.
+        cancel_cleanup: Duration::from_secs(60),
         ..Context::default()
     }
 }
@@ -1524,6 +1526,7 @@ fn a_cancel_ends_every_hung_docker_call() {
             _ => String::new(),
         };
         let mut context = ctx(&tmp);
+        context.cancel_cleanup = Context::default().cancel_cleanup;
         context.run_id = run.clone();
         context.observer = Some(Arc::new(Journal::new(journal.clone())));
         context.docker.program = script(

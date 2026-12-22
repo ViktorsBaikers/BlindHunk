@@ -137,9 +137,6 @@ fn pipes(child: &mut Child, out_cap: u64, err_cap: u64) -> io::Result<(Drain, Dr
     ))
 }
 
-/// How long the cleanup calls of a cancelled or timed-out run have, together (REQ-007).
-const CANCEL_CLEANUP: Duration = Duration::from_secs(4);
-
 /// What may end a docker call before its own limit.
 #[derive(Clone, Copy)]
 enum Watch<'a> {
@@ -158,7 +155,7 @@ impl Watch<'_> {
             }
             Watch::Cleanup(cut) => {
                 if cut.get().is_none() && (ctx.cancel)() {
-                    cut.set(Some(Instant::now() + CANCEL_CLEANUP));
+                    cut.set(Some(Instant::now() + ctx.cancel_cleanup));
                 }
                 match cut.get() {
                     Some(at) if Instant::now() >= at => Err(io::Error::new(
@@ -1328,7 +1325,7 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
         std::thread::sleep(SLICE);
     };
     if !matches!(stop, Stop::Exit(_)) {
-        container.cut.set(Some(Instant::now() + CANCEL_CLEANUP));
+        container.cut.set(Some(Instant::now() + ctx.cancel_cleanup));
         // Removing the container kills everything in it at once, whatever it ignores.
         let _ = container.remove();
     }
@@ -1424,7 +1421,7 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
     }
     // A cap found only now starts the same deadline as one that stopped the plan.
     if matches!(done.termination, Termination::CapExceeded(_)) && container.cut.get().is_none() {
-        container.cut.set(Some(Instant::now() + CANCEL_CLEANUP));
+        container.cut.set(Some(Instant::now() + ctx.cancel_cleanup));
     }
     finish(done, &mut container)
 }

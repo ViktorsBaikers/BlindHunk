@@ -80,11 +80,11 @@ fn refusal(plan: &Plan, ctx: &Context) -> Option<Refusal> {
 ///
 /// The tiers are not reachable past the refusal checks:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0603
 /// use blindhunk_runner::local::run;
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0603
 /// use blindhunk_runner::oci::run;
 /// ```
 pub fn execute(plan: &Plan, ctx: &Context) -> RunResult {

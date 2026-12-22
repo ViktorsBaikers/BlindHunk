@@ -556,7 +556,7 @@ fn an_early_stop_of_pytest_is_never_conclusive() {
         (obs.status, obs.error_class)
     };
     let early = |class| (CheckStatus::Inconclusive, Some(class));
-    // pytest shows captured output before its summary heading; only its own lines come after.
+    // A test that prints pytest's summary heading does not hide the banner of an early stop.
     let heading = "print(\"=== short test summary info ===\")";
     for stop in [
         "pytest.exit(\"x\", returncode=1)",
@@ -591,7 +591,7 @@ fn an_early_stop_of_pytest_is_never_conclusive() {
     assert_eq!(long, early(ErrorClass::Protocol));
     for honest in [
         "print(\"!!! warning\")\n    assert 0",
-        // On CI pytest repeats the whole message after its summary heading.
+        // On CI pytest would repeat the whole message in its summary, which `--no-summary` drops.
         "import os\n    os.environ[\"CI\"] = \"1\"\n    raise AssertionError(\"diff:\\n! changed\\nend!\")",
     ] {
         assert_eq!(run("0 == 1", honest), (CheckStatus::Fail, None), "{honest}");

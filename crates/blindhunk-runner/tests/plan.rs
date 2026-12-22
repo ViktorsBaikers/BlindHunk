@@ -375,6 +375,11 @@ fn platform_support_table() {
 }
 
 #[test]
+fn a_cancelled_run_has_four_seconds_to_clean_up_by_default() {
+    assert_eq!(Context::default().cancel_cleanup, Duration::from_secs(4));
+}
+
+#[test]
 fn default_caps_match_dec003() {
     let caps = Caps::default();
     assert_eq!(caps.wall_time, Duration::from_secs(60));

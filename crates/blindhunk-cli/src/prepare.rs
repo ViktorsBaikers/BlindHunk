@@ -283,6 +283,8 @@ mod unix {
             || why.to_ascii_lowercase().contains("no space left on device")
         {
             "free disk space for Docker and the cache directory"
+        } else if has(&["cap of an installation step"]) {
+            "restore the reviewed lockfile of the checkout, or report the cap if the lockfile is unchanged (no option raises it)"
         } else if has(&["nothing was installed"]) {
             "restore the reviewed lockfile of the checkout"
         } else if has(&["checkout this binary was built from is gone"]) {
@@ -554,6 +556,10 @@ mod unix {
                 "`{program}` reached its time limit of {} s: the network or the registry is slow",
                 BUILD_LIMIT.as_secs()
             )),
+            Termination::CapExceeded(cap) => Err(format!(
+                "`{program}` was stopped at the {} cap of an installation step",
+                exec::cap_of(*cap).1
+            )),
             other => Err(exec::ending(result)
                 .remedy
                 .unwrap_or_else(|| format!("`{program}` ended early: {other:?}"))),
@@ -804,10 +810,9 @@ mod tests {
         }
     }
 
+    /// The result of a step that started nothing, for `judge` to read once it is altered.
     #[cfg(unix)]
-    #[test]
-    fn a_time_limit_in_preparation_speaks_of_the_network() {
-        use blindhunk_runner::outcome::Termination;
+    fn refused_step() -> blindhunk_runner::outcome::RunResult {
         let mut ctx = crate::runtime::context();
         ctx.os = "windows".into();
         let mapping = unix::mapping(Runtime::Python, Path::new("/nonexistent")).unwrap();
@@ -823,7 +828,43 @@ mod tests {
             artifacts: Vec::new(),
             untrusted_candidate: false,
         };
-        let mut result = crate::runtime::exec::run_plan(plan, &ctx);
+        crate::runtime::exec::run_plan(plan, &ctx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cap_and_a_skipped_input_in_preparation_are_named() {
+        use blindhunk_runner::outcome::{Cap, Skipped, Termination};
+        let mut result = refused_step();
+        result.termination = Termination::CapExceeded(Cap::Memory);
+        let why = unix::judge("npm", &result).unwrap_err();
+        assert_eq!(
+            why,
+            "`npm` was stopped at the memory cap of an installation step"
+        );
+        let todo = unix::advice(&why);
+        assert!(
+            todo.contains("lockfile") && todo.contains("report"),
+            "{todo}"
+        );
+
+        result.termination = Termination::Exited(0);
+        result.skipped_inputs = vec![Skipped {
+            rel: "requirements-dev.txt".into(),
+            reason: "a symlink".into(),
+        }];
+        let why = unix::judge("pip", &result).unwrap_err();
+        assert_eq!(
+            why,
+            "input `requirements-dev.txt` was not copied: a symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_time_limit_in_preparation_speaks_of_the_network() {
+        use blindhunk_runner::outcome::Termination;
+        let mut result = refused_step();
         result.termination = Termination::Timeout;
         let why = unix::judge("npm", &result).unwrap_err();
         assert!(

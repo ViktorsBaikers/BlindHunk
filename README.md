@@ -28,9 +28,9 @@ target/release/blindhunk demo --runtime python --tier isolated
 ```
 
 `prepare` downloads the pinned image and packages; without `--apply` it only prints what it would do. The last command
-exits 0. `demo prepare` prints its next commands with the program as you called it; other messages say
-`blindhunk ...`: run `target/release/blindhunk ...` after `cargo build`, or
-`blindhunk ...` after `cargo install --path crates/blindhunk-cli --locked`. See
+exits 0. `demo prepare` prints its next commands with the program as you called it. The `refused:` line on stderr also
+names the program that way. Other messages say `blindhunk ...`: run `target/release/blindhunk ...` after
+`cargo build`, or `blindhunk ...` after `cargo install --path crates/blindhunk-cli --locked`. See
 [docs/execution.md](docs/execution.md#first-isolated-run).
 
 ## Usage
@@ -85,7 +85,8 @@ There are two error shapes. A refused execution of `--runtime python` or `typesc
 its observations are inconclusive, `run.execution.refusals[]` carries each refusal's `code`, `remedy` and
 `diagnostics`, and the text format also prints one `refused: <code>: <remedy>` line per distinct refusal on stderr and
 lists every unfinished check with its class and remedy (see [docs/execution.md](docs/execution.md)). A capped run also
-has a normal report, and exits 1 or 2. Everything else below is the `error` object.
+has a normal report. It exits 1 if another expected result differs, else 2, and 0 only if no expected result needed the
+capped call, which `--stage` allows. Everything else below is the `error` object.
 
 Every invalid invocation exits 3, except `store_busy`, which exits 2. With `--format json` or `--json`, stderr is
 one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.

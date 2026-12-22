@@ -27,7 +27,7 @@ pub fn run_plan(plan: Plan, ctx: &Context) -> RunResult {
     blindhunk_runner::execute(&plan, ctx)
 }
 
-fn cap_of(cap: Cap) -> (report::Cap, &'static str) {
+pub(crate) fn cap_of(cap: Cap) -> (report::Cap, &'static str) {
     match cap {
         Cap::WallTime => (report::Cap::WallTime, "wall_time"),
         Cap::Stdout => (report::Cap::Stdout, "stdout"),

@@ -1,10 +1,13 @@
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -488,6 +491,275 @@ fn assert_modes(dir: &Path) {
     }
 }
 
+const WHEELS: [&str; 2] = [
+    "bhone-1.0.0-py3-none-any.whl",
+    "bhtwo-1.0.0-py3-none-any.whl",
+];
+const TARBALL: &str = "bh-dep-1.0.0.tgz";
+
+/// Writes the wheels and the npm tarball of these tests to `argv[1]` and prints their hashes.
+const PACKAGES: &str = r#"
+import base64, hashlib, io, json, pathlib, sys, tarfile, zipfile
+out, hashes = pathlib.Path(sys.argv[1]), {}
+for name in ("bhone", "bhtwo"):
+    data, info = io.BytesIO(), name + "-1.0.0.dist-info/"
+    with zipfile.ZipFile(data, "w") as z:
+        z.writestr(name + ".py", "")
+        z.writestr(info + "METADATA", "Metadata-Version: 2.1\nName: " + name + "\nVersion: 1.0.0\n")
+        z.writestr(info + "WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        z.writestr(info + "RECORD", "")
+    file = name + "-1.0.0-py3-none-any.whl"
+    (out / file).write_bytes(data.getvalue())
+    hashes[file] = "sha256:" + hashlib.sha256(data.getvalue()).hexdigest()
+data = io.BytesIO()
+package = {"name": "bh-dep", "version": "1.0.0", "scripts": {"install": "touch install-ran"}}
+with tarfile.open(fileobj=data, mode="w:gz") as tar:
+    for name, body in (("package.json", json.dumps(package).encode()), ("index.js", b"")):
+        entry = tarfile.TarInfo("package/" + name)
+        entry.size = len(body)
+        tar.addfile(entry, io.BytesIO(body))
+(out / "bh-dep-1.0.0.tgz").write_bytes(data.getvalue())
+hashes["bh-dep-1.0.0.tgz"] = "sha512-" + base64.b64encode(hashlib.sha512(data.getvalue()).digest()).decode()
+print(json.dumps(hashes))
+"#;
+
+struct Packages {
+    files: BTreeMap<String, Vec<u8>>,
+    hashes: BTreeMap<String, String>,
+}
+
+fn packages() -> Packages {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new("python3")
+        .args(["-I", "-c", PACKAGES])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let hashes: BTreeMap<String, String> = serde_json::from_slice(&out.stdout).unwrap();
+    let files = hashes
+        .keys()
+        .map(|name| (format!("/{name}"), fs::read(dir.path().join(name)).unwrap()))
+        .collect();
+    Packages { files, hashes }
+}
+
+/// The only registry these preparations know: an HTTP server on the Docker bridge gateway, which
+/// their containers reach by address. Returns its URL and the paths asked of it.
+fn registry(files: BTreeMap<String, Vec<u8>>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let format = "{{(index .IPAM.Config 0).Gateway}}";
+    let out = Command::new("docker")
+        .args(["network", "inspect", "bridge", "--format", format])
+        .output()
+        .unwrap();
+    let socket = TcpListener::bind((text(&out.stdout).trim(), 0)).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (files, seen) = (Arc::new(files), asked.clone());
+    std::thread::spawn(move || {
+        for mut stream in socket.incoming().flatten() {
+            let (files, seen) = (files.clone(), seen.clone());
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(&stream).lines().map_while(io::Result::ok);
+                let request = lines.next().unwrap_or_default();
+                let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+                lines.find(String::is_empty);
+                let (status, body) = files
+                    .get(&path)
+                    .map_or(("404 Not Found", &[][..]), |body| ("200 OK", &body[..]));
+                seen.lock().unwrap().push(path);
+                let length = body.len();
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream
+                    .write_all(head.as_bytes())
+                    .and_then(|()| stream.write_all(body));
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// The same packages, each served with one byte more than its pinned hash covers.
+fn tampered(packages: &Packages) -> BTreeMap<String, Vec<u8>> {
+    let mut files = packages.files.clone();
+    files.values_mut().for_each(|body| body.push(0));
+    files
+}
+
+fn requirements(source: &Path, url: &str, packages: &Packages) {
+    let lines: String = WHEELS
+        .iter()
+        .map(|file| {
+            let name = file.split('-').next().unwrap();
+            format!("{name} @ {url}/{file} --hash={}\n", packages.hashes[*file])
+        })
+        .collect();
+    fs::write(source.join("requirements-dev.txt"), lines).unwrap();
+}
+
+/// A root package with a `postinstall`, depending on one with an `install` script of its own.
+fn npm_project(source: &Path, url: &str, packages: &Packages) {
+    let dependencies = serde_json::json!({"bh-dep": "1.0.0"});
+    let package = serde_json::json!({
+        "name": "bh-root", "version": "1.0.0", "dependencies": dependencies,
+        "scripts": {"postinstall": "touch postinstall-ran"},
+    });
+    let lock = serde_json::json!({
+        "name": "bh-root", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {"name": "bh-root", "version": "1.0.0", "dependencies": dependencies},
+            "node_modules/bh-dep": {
+                "version": "1.0.0",
+                "resolved": format!("{url}/{TARBALL}"),
+                "integrity": packages.hashes[TARBALL],
+                "hasInstallScript": true,
+            },
+        },
+    });
+    fs::write(source.join("package.json"), package.to_string()).unwrap();
+    fs::write(source.join("package-lock.json"), lock.to_string()).unwrap();
+}
+
+/// The pinned image is here already, so a preparation has nothing to pull.
+fn assert_pulled(image: &str) {
+    let out = Command::new("docker")
+        .args(["image", "inspect", "--format", "{{.Id}}", image])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run pull-pinned-images first: {image}"
+    );
+}
+
+const CHILD_SOURCE: &str = "BLINDHUNK_TEST_PREPARE_SOURCE";
+const CHILD_RUNTIME: &str = "BLINDHUNK_TEST_PREPARE_RUNTIME";
+
+/// `prepare --apply` of a test's own lockfile as a process of its own: the CLI reads only the
+/// checkout's. Does nothing unless `applying` started it.
+#[test]
+fn prepare_apply_child_process() {
+    let Some(source) = std::env::var_os(CHILD_SOURCE) else {
+        return;
+    };
+    let runtime = match std::env::var(CHILD_RUNTIME).as_deref() {
+        Ok("python") => prepare::Runtime::Python,
+        _ => prepare::Runtime::Typescript,
+    };
+    let location = Location::from_env().unwrap();
+    let (mut out, mut err) = (io::stdout(), io::stderr());
+    let code = prepare::apply(runtime, Path::new(&source), &location, &mut out, &mut err);
+    std::process::exit(code.into());
+}
+
+fn applying(tmp: &Path, home: &Path, runtime: &str, source: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "prepare_apply_child_process", "--nocapture"])
+        .env("TMPDIR", tmp)
+        .env("BLINDHUNK_HOME", home)
+        .env(CHILD_SOURCE, source)
+        .env(CHILD_RUNTIME, runtime)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Whether process `pid` has `path` open.
+fn has_open(pid: u32, path: &Path) -> bool {
+    fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+        fds.flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == path))
+    })
+}
+
+/// The names `pip list` shows in the venv of `deps`, without pip itself.
+fn pip_list(deps: &Path) -> BTreeSet<String> {
+    let mount = format!("type=bind,src={},dst=/deps,readonly", deps.display());
+    let out = Command::new("docker")
+        .args(["run", "--rm", "--network", "none", "--pull", "never"])
+        .args(["--label", "blindhunk.test=slice007", "--mount", &mount])
+        .arg(images::PYTHON.reference)
+        .args(["/deps/venv/bin/python", "-I", "-m", "pip", "list"])
+        .args(["--format=freeze", "--disable-pip-version-check"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    println!("pip list:\n{}", text(&out.stdout));
+    text(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once("=="))
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .filter(|name| name != "pip")
+        .collect()
+}
+
+/// The `node_modules/...` path of every package installed under `dir`.
+fn node_packages(dir: &Path) -> BTreeSet<String> {
+    let modules = dir.join("node_modules");
+    let mut found = BTreeSet::new();
+    for name in entries(&modules) {
+        if name.starts_with('.') {
+            continue;
+        }
+        let names = if name.starts_with('@') {
+            let scoped = entries(&modules.join(&name));
+            scoped.iter().map(|n| format!("{name}/{n}")).collect()
+        } else {
+            vec![name]
+        };
+        for name in names {
+            let path = format!("node_modules/{name}");
+            let nested = node_packages(&dir.join(&path));
+            found.extend(nested.into_iter().map(|n| format!("{path}/{n}")));
+            found.insert(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn prepared_home_holds_exactly_the_locked_packages() {
+    if !docker_gate() {
+        return;
+    }
+    let cache = prepared_home().join("cache");
+    let want = ["iniconfig", "packaging", "pluggy", "pygments", "pytest"];
+    let python = pip_list(&deps_of(&cache, "python"));
+    assert_eq!(python, want.map(String::from).into());
+
+    let lock: serde_json::Value =
+        serde_json::from_slice(&fs::read(lockfile("typescript")).unwrap()).unwrap();
+    let cpu = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    // What this platform takes of the lockfile: the image is glibc Linux.
+    let takes = |entry: &serde_json::Value| {
+        [("os", "linux"), ("cpu", cpu), ("libc", "glibc")]
+            .iter()
+            .all(|(key, ours)| {
+                let listed = entry[*key].as_array();
+                listed.is_none_or(|values| values.iter().any(|v| v == ours))
+            })
+    };
+    let want: BTreeSet<String> = lock["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(path, entry)| !path.is_empty() && takes(entry))
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert!(want.contains("node_modules/vitest"), "{want:?}");
+    let deps = deps_of(&cache, "typescript");
+    assert!(deps.join("node_modules/vitest/vitest.mjs").is_file());
+    assert_eq!(node_packages(&deps), want);
+}
+
 #[test]
 fn prepare_apply_installs_only_hash_pinned_entries() {
     if !docker_gate() {
@@ -539,26 +811,42 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
     assert_eq!(entries(&failing.join("cache/deps/python")), [".lock"]);
     assert_eq!(bh_work(tmp.path()), Vec::<String>::new());
 
-    // The real lockfile, over a crashed prepare's leftovers and a wrong stamp, twice at once.
+    // A lockfile over a crashed prepare's leftovers and a wrong stamp, twice at once.
+    assert_pulled(images::PYTHON.reference);
+    let packages = packages();
+    let (url, asked) = registry(packages.files.clone());
+    let source = tempfile::tempdir().unwrap();
+    requirements(source.path(), &url, &packages);
+    let lock = fs::read(source.path().join("requirements-dev.txt")).unwrap();
     let home = tmp.path().join("home");
     let cache = home.join("cache");
-    let deps = deps_of(&cache, "python");
-    let stale = deps.parent().unwrap().join(".tmp-crashed");
-    fs::create_dir_all(stale.join("venv")).unwrap();
+    let key = prepare::deps_key(images::PYTHON.reference, &lock);
+    let deps = prepare::deps_dir(&cache, prepare::Runtime::Python, &key);
+    let parent = deps.parent().unwrap();
+    fs::create_dir_all(parent.join(".tmp-crashed/venv")).unwrap();
     fs::create_dir_all(&deps).unwrap();
     fs::write(deps.join(PREPARED_STAMP), "another image\n0000\n").unwrap();
-    let args = ["demo", "prepare", "--runtime", "python", "--apply"];
-    let both: Vec<Output> = [(), ()]
-        .map(|()| {
-            blindhunk(tmp.path(), &home, &args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
-        })
-        .into_iter()
-        .map(|child| child.wait_with_output().unwrap())
-        .collect();
+    // Held until both wait for it, so the second cannot merely start after the first has ended.
+    let held = fs::File::create(parent.join(".lock")).unwrap();
+    held.lock().unwrap();
+    let lock_file = parent.join(".lock").canonicalize().unwrap();
+    let children = [(), ()].map(|()| {
+        applying(tmp.path(), &home, "python", source.path())
+            .spawn()
+            .unwrap()
+    });
+    let end = Instant::now() + Duration::from_secs(60);
+    while !children.iter().all(|c| has_open(c.id(), &lock_file)) {
+        assert!(Instant::now() < end, "a preparation never reached its lock");
+        sleep(Duration::from_millis(20));
+    }
+    drop(held);
+    let both = children.map(|child| {
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(owned_by(pid), Vec::<String>::new(), "{}", text(&out.stderr));
+        out
+    });
     for out in &both {
         assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     }
@@ -572,9 +860,7 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
     for n in 1..=4 {
         assert!(built.contains(&format!("prepare: step {n}/4: ")), "{built}");
     }
-    let key = deps.file_name().unwrap().to_string_lossy().into_owned();
-    assert_eq!(entries(deps.parent().unwrap()), [".lock".to_owned(), key]);
-    let lock = fs::read(lockfile("python")).unwrap();
+    assert_eq!(entries(parent), [".lock".to_owned(), key]);
     assert_eq!(
         fs::read_to_string(deps.join(PREPARED_STAMP)).unwrap(),
         format!(
@@ -585,26 +871,27 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
     );
     assert_modes(&deps);
     assert_eq!(bh_work(tmp.path()), Vec::<String>::new());
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort();
+    assert_eq!(asked, WHEELS.map(|file| format!("/{file}")));
+    assert_eq!(pip_list(&deps), ["bhone", "bhtwo"].map(String::from).into());
 
-    let mount = format!("type=bind,src={},dst=/deps,readonly", deps.display());
-    let out = Command::new("docker")
-        .args(["run", "--rm", "--network", "none", "--pull", "never"])
-        .args(["--label", "blindhunk.test=slice007", "--mount", &mount])
-        .arg(images::PYTHON.reference)
-        .args(["/deps/venv/bin/python", "-I", "-m", "pip", "list"])
-        .args(["--format=freeze", "--disable-pip-version-check"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    println!("pip list:\n{}", text(&out.stdout));
-    let installed: BTreeSet<String> = text(&out.stdout)
-        .lines()
-        .filter_map(|l| l.split_once("=="))
-        .map(|(name, _)| name.to_ascii_lowercase())
-        .filter(|name| name != "pip")
-        .collect();
-    let want = ["iniconfig", "packaging", "pluggy", "pygments", "pytest"];
-    assert_eq!(installed, want.map(String::from).into());
+    // Served bytes that do not match the pinned hash are not installed, and nothing is stamped.
+    let (url, asked) = registry(tampered(&packages));
+    requirements(source.path(), &url, &packages);
+    let home = tmp.path().join("tampered");
+    let out = clean(
+        tmp.path(),
+        &mut applying(tmp.path(), &home, "python", source.path()),
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("prepare failed at step 3/4") && err.contains("sha256"),
+        "{err}"
+    );
+    assert!(!asked.lock().unwrap().is_empty());
+    assert_eq!(entries(&home.join("cache/deps/python")), [".lock"]);
 }
 
 #[test]
@@ -612,37 +899,55 @@ fn prepare_typescript_apply_ignores_scripts() {
     if !docker_gate() {
         return;
     }
-    support::temp_home();
+    assert_pulled(images::NODE.reference);
+    let packages = packages();
+    let (url, asked) = registry(packages.files.clone());
     let source = tempfile::tempdir().unwrap();
-    let real = root().join("fixtures/retry/typescript");
-    fs::copy(
-        real.join("package-lock.json"),
-        source.path().join("package-lock.json"),
-    )
-    .unwrap();
-    let mut package: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(real.join("package.json")).unwrap()).unwrap();
-    package["scripts"] = serde_json::json!({"postinstall": "touch postinstall-ran"});
-    fs::write(source.path().join("package.json"), package.to_string()).unwrap();
+    npm_project(source.path(), &url, &packages);
     let tmp = tempfile::tempdir().unwrap();
-    let location = Location {
-        data: tmp.path().join("data"),
-        cache: tmp.path().join("cache"),
-    };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let runtime = prepare::Runtime::Typescript;
-    let code = prepare::apply(runtime, source.path(), &location, &mut out, &mut err);
-    assert_eq!(code, 0, "{}", text(&err));
-    assert!(
-        text(&err).contains("prepare: step 2/3: npm ci"),
-        "{}",
-        text(&err)
+    let home = tmp.path().join("home");
+    let out = clean(
+        tmp.path(),
+        &mut applying(tmp.path(), &home, "typescript", source.path()),
     );
-    let deps = deps_of(&location.cache, "typescript");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("prepare: step 2/3: npm ci"),
+        "{}",
+        text(&out.stderr)
+    );
+    let lock = fs::read(source.path().join("package-lock.json")).unwrap();
+    let key = prepare::deps_key(images::NODE.reference, &lock);
+    let deps = prepare::deps_dir(&home.join("cache"), prepare::Runtime::Typescript, &key);
     assert!(deps.join(PREPARED_STAMP).is_file());
-    assert!(deps.join("node_modules/vitest/vitest.mjs").is_file());
+    assert!(deps.join("node_modules/bh-dep/index.js").is_file());
+    assert_eq!(
+        node_packages(&deps),
+        ["node_modules/bh-dep".to_owned()].into()
+    );
     assert!(!deps.join("postinstall-ran").exists(), "a script ran");
+    assert!(
+        !deps.join("node_modules/bh-dep/install-ran").exists(),
+        "a dependency's script ran"
+    );
     assert_modes(&deps);
+    assert_eq!(*asked.lock().unwrap(), [format!("/{TARBALL}")]);
+
+    let (url, asked) = registry(tampered(&packages));
+    npm_project(source.path(), &url, &packages);
+    let home = tmp.path().join("tampered");
+    let out = clean(
+        tmp.path(),
+        &mut applying(tmp.path(), &home, "typescript", source.path()),
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("prepare failed at step 2/3") && err.contains("EINTEGRITY"),
+        "{err}"
+    );
+    assert!(!asked.lock().unwrap().is_empty());
+    assert_eq!(entries(&home.join("cache/deps/typescript")), [".lock"]);
 }
 
 #[test]

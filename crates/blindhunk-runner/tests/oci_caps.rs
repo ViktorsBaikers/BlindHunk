@@ -852,8 +852,7 @@ fn a_cancel_during_collection_cancels_the_run() {
     assert_eq!(calls.matches("/bin/tar ").count(), 1, "{calls}");
 }
 
-/// The other cap tests accept a cleanup that overran and said so: here a healthy Docker must
-/// show that cleanup works, for a cap found during the run and for one found after it.
+/// A healthy Docker must show that cleanup works, for a cap found during the run and for one found after it.
 #[test]
 fn isolated_cleanup_after_a_cap_leaves_nothing() {
     if !docker_gate() {
@@ -867,19 +866,15 @@ fn isolated_cleanup_after_a_cap_leaves_nothing() {
     ] {
         let mut plan = iso(script);
         plan.caps.stdout = 1000;
-        // Load can overrun a deadline once; three times in a row is a cleanup that does not work.
-        let clean = (0..3).any(|_| {
-            let ctx = env.ctx();
-            let r = execute(&plan, &ctx);
-            assert_eq!(r.termination, Termination::CapExceeded(cap), "{}", text(&r));
-            let filter = format!("label=blindhunk.run={}", ctx.run_id);
-            let left = docker(&["ps", "-aq", "--filter", &filter]);
-            for id in left.lines() {
-                docker(&["rm", "-f", id]);
-            }
-            let risks = &r.execution.residual_risks;
-            left.is_empty() && !risks.iter().any(|r| r.starts_with("left behind: "))
-        });
-        assert!(clean, "{cap:?}: three cleanups in a row left something");
+        let ctx = env.ctx();
+        let _cleanup = Leftover(ctx.run_id.clone());
+        let r = execute(&plan, &ctx);
+        assert_eq!(r.termination, Termination::CapExceeded(cap), "{}", text(&r));
+        let filter = format!("label=blindhunk.run={}", ctx.run_id);
+        let left = docker(&["ps", "-aq", "--filter", &filter]);
+        assert_eq!(left, "", "{cap:?}");
+        let risks = &r.execution.residual_risks;
+        let told = risks.iter().any(|r| r.starts_with("left behind: "));
+        assert!(!told, "{cap:?}: {risks:?}");
     }
 }

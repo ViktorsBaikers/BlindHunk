@@ -176,6 +176,8 @@ pub struct Context {
     pub cgroup_root: PathBuf,
     pub proc_root: PathBuf,
     pub cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// How long the cleanup calls of a cancelled, timed-out or capped run have, together (REQ-007).
+    pub cancel_cleanup: Duration,
     pub observer: Option<Arc<dyn RunObserver>>,
     pub run_id: String,
 }
@@ -194,6 +196,7 @@ impl Default for Context {
             cgroup_root: "/sys/fs/cgroup".into(),
             proc_root: "/proc".into(),
             cancel: Arc::new(cancel::requested),
+            cancel_cleanup: Duration::from_secs(4),
             observer: None,
             run_id: new_run_id(),
         }

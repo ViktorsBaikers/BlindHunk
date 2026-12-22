@@ -921,6 +921,15 @@ mod tests {
         assert!(cases.iter().all(|c| c.name.as_deref() == Some("t")));
         let long = "n".repeat(RESULT_CAP as usize / 2 + 1);
         assert!(matches!(failed(&long), Err(ErrorClass::MalformedOutput)));
+        // With no other failure, pytest's line about the subtests is the failure.
+        let alone = "<testsuite><testcase name=\"t\"><failure message=\"contains 1 failed subtest\"/></testcase></testsuite>";
+        assert!(matches!(
+            &parse_junit(alone).unwrap()[..],
+            [Case {
+                outcome: CaseOutcome::Failed { .. },
+                ..
+            }]
+        ));
     }
 
     #[test]

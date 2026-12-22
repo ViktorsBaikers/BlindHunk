@@ -25,7 +25,8 @@ target/release/blindhunk demo --runtime python --tier isolated
 
 `--runtime typescript` works the same way. blindhunk's own messages name the commands as `blindhunk ...`: after
 `cargo build` that is `target/release/blindhunk`, after `cargo install --path crates/blindhunk-cli --locked` it is
-`blindhunk`. `demo prepare` prints its next commands with the program as you called it.
+`blindhunk`. `demo prepare` prints its next commands with the program as you called it. The `refused:` line on stderr
+also names the program that way.
 
 When the daemon, the pinned image or the dependencies are missing, the run is refused with `isolation_unavailable` and
 the command that fixes it. It never runs at another tier, pulls an image or installs anything.
@@ -120,7 +121,8 @@ There are two shapes:
    also prints one `refused: <code>: <remedy>` line per distinct refusal on stderr, and with `--output` writes those
    lines into the file; JSON prints nothing there. The CLI
    can reach `isolation_unavailable` and `unsupported_platform`; the other codes are for library callers. A cap is no
-   refusal: the observations it ended carry `cap` and `remedy`, and the exit is 1 or 2 by what could still be compared.
+   refusal: the observations it ended carry `cap` and `remedy`. The exit is 1 if another expected result differs, else
+   2, and 0 only if no expected result needed the capped call, which `--stage` allows.
    The CLI has no option to raise a cap, so the code under test must use less. The `refused:` line names the program as
    you called it; the report says `blindhunk`.
 
@@ -228,7 +230,9 @@ tests and their total; a renamed or moved test counts as lost. The id of a pytes
 test of the suite file, and is qualified by its class, or by its module in another file, otherwise; Vitest uses the
 full name. Tests that share an id are counted: the id is lost when fewer of them fail. Each failed pytest or
 `unittest` subtest counts as one. The `contains N failed subtests` failure that pytest adds to the test counts only
-when the test has no other failure. A test must pass on the old base to count. One that also fails on the corrected code
+when the test has no other failure. Lost tests are counted per id. So a failing check that was swapped for another in
+the same test is not seen. Neither is one behind an earlier failing assert. A test must pass on the old base to count.
+One that also fails on the corrected code
 is left out only when a probe input shows an intended change. So with such an input, a removed test that the corrected
 code breaks too is not listed: it cannot be told from a test that the change made obsolete.
 
