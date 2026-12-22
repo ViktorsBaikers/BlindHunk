@@ -74,10 +74,14 @@ fn wrong(entry: &str) -> Option<&'static str> {
     if !pinned(requirement) && !wheel(requirement) {
         Some(
             "is neither `name==version` nor `name @ http(s)://.../<file>.whl` \
-             (only letters, digits and `._+-/:`, no `.tar.whl`)",
+             (only letters, digits and `._+-/:`, no `.tar.whl`; the last dotted part of a version \
+             starts with a digit or is `dev<n>` or `post<n>`)",
         )
     } else if !only(marker, " _.'\"<>=!()") {
-        Some("has a marker with a character that is not accepted")
+        Some(
+            "has a marker with a character that is not accepted \
+             (only letters, digits, space and `_.'\"<>=!()`)",
+        )
     } else if !hashes.split(' ').filter(|w| !w.is_empty()).all(sha256) {
         Some("has something other than `--hash=sha256:<64 hex>` after it")
     } else {
@@ -105,7 +109,15 @@ fn pinned(requirement: &str) -> bool {
             },
             None => name,
         };
-        word(name, "._-") && word(version, "._+-")
+        // pip reads `x==1.zip` or `x==1.0.tar.gz` as a file.
+        let last = version.rsplit('.').next().unwrap_or_default();
+        let tagged = |tag| {
+            let n = last.strip_prefix(tag);
+            n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        word(name, "._-")
+            && word(version, "._+-")
+            && (last.starts_with(|c: char| c.is_ascii_digit()) || tagged("dev") || tagged("post"))
     })
 }
 
@@ -135,7 +147,8 @@ mod tests {
     const H: &str =
         "--hash=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const NEITHER: &str = "is neither `name==version` nor `name @ http(s)://.../<file>.whl` \
-                           (only letters, digits and `._+-/:`, no `.tar.whl`)";
+                           (only letters, digits and `._+-/:`, no `.tar.whl`; the last dotted \
+                           part of a version starts with a digit or is `dev<n>` or `post<n>`)";
     const AFTER: &str = "has something other than `--hash=sha256:<64 hex>` after it";
     const BYTE: &str = "has a byte that is not printable ASCII or LF";
 
@@ -212,6 +225,12 @@ mod tests {
             "x>=1",
             "x[a,b] (>=1, <2)",
             "x==1.*",
+            "x==1.0.tar.gz",
+            "x==1.zip",
+            "x==1.whl",
+            "x==1.0.tar.bz2",
+            "x[a]==1.0.tar.gz",
+            "x==1.0+a.zip",
         ] {
             let why = format!("`{requirement}` {NEITHER}");
             assert_eq!(said(&format!("{requirement} {H}")), why, "{requirement:?}");
@@ -220,12 +239,18 @@ mod tests {
             "x @ https://h/x-1.0-py3-none-any.whl",
             "x @ http://h:8000/a/x-1.0+local-py3-none-any.whl",
             "x[a,b]==1.0+local",
+            "x==1.0rc1",
+            "x==1.0.dev3",
+            "x==1.0.post1",
+            "x==1.0+local",
             "x==1.0 ; python_version >= '3' and (sys_platform != \"win32\")",
         ] {
             assert_eq!(said(&format!("{requirement} {H}")), "", "{requirement:?}");
         }
         let marker = format!("x==1 ; python_version < '3' or 'a#\\' {H}");
+        let listed = "(only letters, digits, space and `_.'\"<>=!()`)";
         assert!(said(&marker).contains("marker"), "{}", said(&marker));
+        assert!(said(&marker).ends_with(listed), "{}", said(&marker));
     }
 
     #[test]
@@ -247,6 +272,12 @@ mod tests {
                 format!("a==1 {H} # \\\n{sdist}"),
                 "a==1",
                 "has a comment on a line that `\\` joins to the next",
+            ),
+            // No line end after the `\`: the entry is still checked.
+            (
+                format!("a==1 {H}\n{sdist} \\"),
+                "x @ http://h/x.tar.gz",
+                NEITHER,
             ),
         ] {
             assert_eq!(said(&text), format!("`{bad}` {why}"), "{text:?}");

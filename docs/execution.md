@@ -75,8 +75,10 @@ With `--apply` it pulls the pinned image if it is not there, then builds in a co
 - `python`: a venv, then `pip install --require-hashes --only-binary=:all: --no-deps` of
   `fixtures/retry/python/requirements-dev.txt`. That file is printable ASCII with LF line ends and no `coding` comment;
   each entry is `name[extras]==version` or `name @ http(s)://…/<file>.whl`, an optional ` ; marker`, then only
-  `--hash=sha256:<64 hex>`. Anything else, which `pip` might build from source despite `--only-binary`, is refused before
-  anything starts;
+  `--hash=sha256:<64 hex>`. The last dotted part of a version starts with a digit or is `dev<n>` or `post<n>`. A marker
+  holds only letters, digits, spaces and `_.'"<>=!()`. Comment lines and a ` #` comment after an entry are accepted. A
+  `\` at the end of a line joins the next line; such a line must not have a ` #` comment. Anything else, which `pip`
+  might build from source despite `--only-binary`, is refused before anything starts;
 - `typescript`: `npm ci --ignore-scripts` from `fixtures/retry/typescript/package-lock.json`. A registry entry
   whose `integrity` is not one or more well-formed `sha512` hashes is refused before anything starts.
 
@@ -182,7 +184,7 @@ itself:
 - a breach by a background process after the main process has exited may be missed;
 - the scratch caps apply to each of the two writable mounts (`/scratch` and `/dev/shm`), not to their sum;
 - all result files share a 30 s collection deadline; on a slow host one that is not collected in time is a listed
-  refusal.
+  refusal. At `isolated` the first file over a cap ends collection, and the rest are listed as refused too.
 
 On macOS `scratch_bytes`, `scratch_files`, `memory` and `processes` are `not_enforced` and a `setsid` child can
 escape the kill. A result file (JUnit XML, Vitest JSON) over 16777216 bytes is rejected when it is read.
@@ -279,9 +281,9 @@ never fails the command.
 What a warning on stderr or an entry in `run.execution.residual_risks` asks of you:
 
 - a container or a directory that cannot be removed: start Docker or fix the permissions, then run any of the two
-  commands again, or remove it yourself. The journal entry stays until then. A timeout, cancel or cap keeps its cause;
-  a run that would have ended `Exited` or `Signaled` ends in an error instead, and when a container cannot be removed,
-  a refused run and one with an unmeasured cap become `internal` too;
+  commands again, or remove it yourself. The journal entry stays until then. A timeout, cancel, cap or unmeasured cap
+  keeps its cause; a run that would have ended `Exited` or `Signaled` ends in an error instead, and when a container
+  cannot be removed, a refused run becomes `internal` too;
 - a journal file of an unknown version, or one that is not this user's alone to write, is left alone: inspect it and
   delete it yourself;
 - `written on another machine, which has to recover it; left alone`: run one of the two commands on that machine. A
@@ -302,11 +304,14 @@ Limits:
   isolated runs keep their containers, directories and entry until a later start; a warning names each. An isolated
   run that never got a container is kept for 10 minutes, because a failed `docker create` can still land;
 - a run is counted once; when that cannot be recorded, a later start counts it again;
-- after a cancel, a wall-time kill or a cap breach, also one found only after the program ended (memory, processes,
-  scratch, artifacts), the calls that remove the containers and the reading of their output have 4 seconds together,
-  so the run ends within 5 seconds; a process in uninterruptible kernel sleep is the exception, and on a `hidepid`
-  host an unreadable process can take up to 5 s more. When a cut-short `docker create` left no container to remove,
-  the run says that one may still land and keeps its entry;
+- after a cancel, a wall-time kill, a cap breach or a cap that could not be measured (`budget_unobservable`), also
+  one found only after the program ended (memory, processes, scratch, artifacts), the calls that remove the containers
+  and the reading of their output have 4 seconds together, so the run ends within 5 seconds; a process in
+  uninterruptible kernel sleep is the exception, and on a `hidepid` host an unreadable process can take up to 5 s more.
+  Copying the inputs before a container exists and removing the scratch directory are local file work outside those
+  4 seconds; they take as long as the files are large.
+  When the client of `docker create` was killed (a cancel, the 30 s limit of a call), or the watch for a late container
+  was cut short, and no container was seen, the run says that one may still land and keeps its entry;
 - the mount guard and recovery are Linux only. On macOS the entries of crashed runs stay in the journal, with their
   processes, containers, scratch and staging directories;
 - on Linux no removal of a scratch directory, at the end of a run or in recovery, and no removal of a staging

@@ -120,6 +120,28 @@ fn refusal(r: &RunResult) -> &Refusal {
     }
 }
 
+/// How long ago the marker `path` was written.
+fn since(path: &Path) -> Duration {
+    let at = std::fs::metadata(path).unwrap().modified().unwrap();
+    at.elapsed().unwrap_or_default()
+}
+
+/// Nothing is left, or the run names it and gives its deadline as the reason (INV-005): a stalled
+/// daemon can outlast that deadline.
+fn gone_or_told(r: &RunResult, id: &str) {
+    if labelled(id).is_empty() {
+        return;
+    }
+    let named = format!("left behind: cannot remove the container bh-{id}:");
+    let late = [
+        "the cleanup deadline after a cancel or a timeout passed",
+        "the output of docker ps was not read to its end in time",
+    ];
+    let told = |r: &String| r.starts_with(&named) && late.iter().any(|why| r.contains(why));
+    let risks = &r.execution.residual_risks;
+    assert!(risks.iter().any(told), "container left: {risks:?}");
+}
+
 fn empty_dir(path: &Path) -> bool {
     std::fs::read_dir(path).unwrap().next().is_none()
 }
@@ -962,11 +984,31 @@ fn isolated_artifacts_collected_without_following_symlinks() {
         .map(|s| (s.rel.display().to_string(), s.reason.as_str()))
         .collect();
     assert!(r.artifacts.is_empty(), "{refused:?}");
+    let after = "not collected: an artifact cap ended collection";
     assert_eq!(
         refused,
         [
             ("big.txt".to_string(), "artifact bytes cap exceeded"),
-            ("b".to_string(), "artifact count cap exceeded")
+            ("a".to_string(), after),
+            ("b".to_string(), after)
+        ]
+    );
+    assert!(labelled(&id).is_empty());
+
+    let id = run_id("artifact-count");
+    capped.artifacts = ["a", "b", "big.txt"].map(PathBuf::from).to_vec();
+    let r = execute(&capped, &ctx(&root, &id));
+    assert_eq!(r.termination, Termination::CapExceeded(Cap::ArtifactCount));
+    let refused: Vec<(String, &str)> = r
+        .refused_artifacts
+        .iter()
+        .map(|s| (s.rel.display().to_string(), s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            ("b".to_string(), "artifact count cap exceeded"),
+            ("big.txt".to_string(), after)
         ]
     );
     assert!(labelled(&id).is_empty());
@@ -1296,7 +1338,15 @@ fn one_oversize_artifact_ends_the_run_as_artifact_bytes() {
         .iter()
         .map(|s| (s.rel.to_str().unwrap(), s.reason.as_str()))
         .collect();
-    assert_eq!(refused, [("big.bin", "artifact bytes cap exceeded")]);
+    let after = "not collected: an artifact cap ended collection";
+    assert_eq!(
+        refused,
+        [
+            ("big.bin", "artifact bytes cap exceeded"),
+            ("small.txt", after),
+            ("after.txt", after)
+        ]
+    );
     assert!(labelled(&id).is_empty());
 }
 
@@ -1604,11 +1654,15 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         let id = run_id(tag);
         let _cleanup = Labelled(id.clone());
         let calls = tmp.path().join(format!("{tag}-calls"));
+        let collected = tmp.path().join(format!("{tag}-collected"));
         let slow = script(
             &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
             &format!(
-                "case \"$1\" in {hangs}) echo >> '{}'; {body};; esac\n{exec}docker \"$@\"\n",
-                calls.display()
+                "case \"$1\" in {hangs}) echo >> '{}'; {body};; esac\n\
+                 case \"$*\" in *' -cf - '*) docker \"$@\"; rc=$?; : > '{}'; exit $rc;; esac\n\
+                 {exec}docker \"$@\"\n",
+                calls.display(),
+                collected.display()
             ),
         );
         let ending = Arc::new(Ending::default());
@@ -1627,7 +1681,6 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
             }
             due
         });
-        let late = *ends == late_df || *ends == late_tar;
         let mut plan = iso(if *ends == cap {
             "sleep 1; yes"
         } else if *ends == late_df {
@@ -1649,16 +1702,19 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         }
         plan.caps.stdout = 1000;
         let r = execute(&plan, &ctx);
-        // From the cancel; otherwise from the first poll, one second before the run is stopped.
-        // A cap found late also waits for the 5 s that the `df` calls share.
-        let (from, allowed) = match *raised.lock().unwrap() {
-            Some(at) => (at, Duration::from_secs(5)),
+        // From the cancel; a cap that collection found, from the end of that call; otherwise from
+        // the first poll, one second before the run is stopped. A cap that `df` finds also waits
+        // for the 5 s that the `df` calls share.
+        assert_eq!(collected.exists(), *ends == late_tar, "{tag}");
+        let (took, allowed) = match *raised.lock().unwrap() {
+            Some(at) => (at.elapsed(), 5),
+            None if *ends == late_tar => (since(&collected), 5),
             None => (
-                ending.polled.lock().unwrap().unwrap(),
-                Duration::from_secs(if late { 11 } else { 6 }),
+                ending.polled.lock().unwrap().unwrap().elapsed(),
+                if *ends == late_df { 11 } else { 6 },
             ),
         };
-        let took = from.elapsed();
+        let allowed = Duration::from_secs(allowed);
         println!("{tag}: {took:?}");
         assert!(took < allowed, "{tag}: {took:?}");
         assert_eq!(&r.termination, ends, "{tag}");
@@ -1690,7 +1746,7 @@ fn the_cleanup_deadline_starts_outside_the_poll_loop() {
     }
     let _watchdog = watchdog();
     let tmp = tempfile::tempdir().unwrap();
-    // `$4` of an `exec` is the program: only the `df` calls carry the reader's user.
+    // Only the `df` calls carry the reader's user.
     let df = "*65533:65533*";
     for (tag, hangs, then, cancelled) in [
         ("held-start", "start\\ *", "exec sleep 20", true),
@@ -1723,20 +1779,17 @@ fn the_cleanup_deadline_starts_outside_the_poll_loop() {
         });
         let r = execute(&iso("true"), &ctx);
         // From the cancel; otherwise from the failed `df`.
-        let took = raised.lock().unwrap().map_or_else(
-            || {
-                let failed = std::fs::metadata(&reached).unwrap().modified().unwrap();
-                failed.elapsed().unwrap()
-            },
-            |at| at.elapsed(),
-        );
+        let took = raised
+            .lock()
+            .unwrap()
+            .map_or_else(|| since(&reached), |at| at.elapsed());
         println!("{tag}: {took:?}");
         assert!(took < Duration::from_secs(5), "{tag}: {took:?}");
         if cancelled {
             assert_eq!(r.termination, Termination::Cancelled, "{tag}");
         } else {
-            // The leftover takes the run's ending, and the unreadable budget stays beside it.
-            let Termination::Error(why) = &r.termination else {
+            // The leftover is told beside the ending, which stays.
+            let Termination::BudgetUnobservable(why) = &r.termination else {
                 panic!("{tag}: {:?}", r.termination);
             };
             assert!(why.contains("df broke"), "{tag}: {why}");
@@ -1766,7 +1819,7 @@ fn a_cleanup_time_too_large_for_the_clock_is_limited() {
     plan.caps.wall_time = Duration::from_secs(1);
     let r = execute(&plan, &ctx);
     assert_eq!(r.termination, Termination::Timeout, "{}", text(&r));
-    assert!(labelled(&id).is_empty());
+    gone_or_told(&r, &id);
 }
 
 /// DEC-041: a cancel kills the `docker create` client, not the daemon's work.
@@ -1802,11 +1855,175 @@ fn a_cancelled_create_that_may_still_land_is_told() {
         assert_eq!(r.termination, Termination::Cancelled, "{tag}");
         let risks = &r.execution.residual_risks;
         let may = format!(
-            "left behind: a cancelled `docker create` may still land as container bh-{id}, \
+            "left behind: a failed `docker create` may still land as container bh-{id}, \
              and the next start removes it"
         );
         assert_eq!(risks.contains(&may), told, "{tag}: {risks:?}");
         assert!(labelled(&id).is_empty(), "{tag}");
+    }
+}
+
+/// DEC-049 item 13: a `create` whose client was killed may still land, cancelled or not. One that
+/// Docker refused leaves nothing to come, and neither does one that landed and would not go.
+#[test]
+fn a_create_whose_client_was_killed_is_told() {
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let hung = "exec sleep 20";
+    for (tag, create, ps, rm, cancels, told) in [
+        ("killed", hung, "", "", false, true),
+        ("killed-cancel", hung, "", "", true, true),
+        ("refused", "exit 1", "", "", false, false),
+        ("refused-cancel", "exit 1", "", "", true, false),
+        ("stuck", hung, "echo abc123", "exit 1", false, false),
+    ] {
+        let id = run_id(tag);
+        let listed = tmp.path().join(format!("{tag}-listed"));
+        let fake = script(
+            &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
+            &format!(
+                "case \"$1\" in create) {create};; ps) : > '{}'; {ps};; rm) {rm};; \
+                 info) echo 8 x;; *) echo x;; esac\n",
+                listed.display()
+            ),
+        );
+        let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, fake);
+        ctx.docker.limit = Duration::from_secs(5);
+        ctx.cancel = Arc::new(move || cancels && listed.exists());
+        let r = execute(&iso("true"), &ctx);
+        assert_eq!(r.termination == Termination::Cancelled, cancels, "{tag}");
+        let risks = &r.execution.residual_risks;
+        let may = format!(
+            "left behind: a failed `docker create` may still land as container bh-{id}, \
+             and the next start removes it"
+        );
+        assert_eq!(risks.contains(&may), told, "{tag}: {risks:?}");
+    }
+}
+
+/// DEC-049 item 13: the first artifact over a cap ends collection and starts the deadline.
+#[test]
+fn collection_stops_at_the_first_artifact_cap() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let id = run_id("first-cap");
+    let _cleanup = Labelled(id.clone());
+    let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+    let slow = script(
+        &dir_in(tmp.path(), "bin").join("docker"),
+        &format!(
+            "case \"$*\" in\n\
+             *' -cf - ./big') docker \"$@\"; rc=$?; : > '{}'; exit $rc;;\n\
+             *' -cf - ./other') : > '{}'; exec sleep 40;;\n\
+             esac\nexec docker \"$@\"\n",
+            first.display(),
+            second.display()
+        ),
+    );
+    let mut ctx = ctx_with(&dir_in(tmp.path(), "temp"), &id, slow);
+    ctx.cancel_cleanup = Context::default().cancel_cleanup;
+    ctx.docker.limit = Context::default().docker.limit;
+    let mut plan = iso("echo 0123456789 > big; echo 1 > other");
+    plan.caps.artifact_bytes = 8;
+    plan.artifacts = ["big", "other"].map(PathBuf::from).to_vec();
+    let r = execute(&plan, &ctx);
+    let took = since(&first);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(r.termination, Termination::CapExceeded(Cap::ArtifactBytes));
+    let refused: Vec<(&str, &str)> = r
+        .refused_artifacts
+        .iter()
+        .map(|s| (s.rel.to_str().unwrap(), s.reason.as_str()))
+        .collect();
+    let want = [
+        ("big", "artifact bytes cap exceeded"),
+        ("other", "not collected: an artifact cap ended collection"),
+    ];
+    assert_eq!(refused, want);
+    assert!(!second.exists(), "the second file was still collected");
+    gone_or_told(&r, &id);
+}
+
+/// DEC-049 item 13: a client that has ended but left a process holding its pipes is still waited
+/// for, and a cancel or an output cap that shows during that wait starts the deadline then.
+#[test]
+fn a_held_pipe_does_not_delay_the_cleanup_deadline() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    // Holds the pipes of the call for as long as the test's directory is there.
+    let hold = format!(
+        "while [ -d '{}' ]; do sleep 0.1; done",
+        tmp.path().display()
+    );
+    let (cancel, stdout) = (
+        Termination::Cancelled,
+        Termination::CapExceeded(Cap::Stdout),
+    );
+    let artifact = Termination::CapExceeded(Cap::ArtifactBytes);
+    for (tag, call, ends) in [
+        ("piped-setup", "/bin/mkdir ", &cancel),
+        ("piped-exec", "/env -i ", &cancel),
+        // The holder writes past the output cap once the client has ended.
+        ("piped-cap", "/env -i ", &stdout),
+        ("piped-tar", " -cf - ", &artifact),
+    ] {
+        let id = run_id(tag);
+        let _cleanup = Labelled(id.clone());
+        let marker = tmp.path().join(format!("{tag}-marker"));
+        let at = marker.display();
+        let then = match tag {
+            "piped-cap" => format!(
+                "docker \"$@\"; rc=$?\n(sleep 0.3; : > '{at}'; head -c 5000 /dev/zero; {hold}) &\nexit $rc"
+            ),
+            "piped-tar" => format!(": > '{at}'\n{hold} &\nexec docker \"$@\""),
+            _ => format!("docker \"$@\"; rc=$?\n{hold} &\n: > '{at}'; exit $rc"),
+        };
+        let held = script(
+            &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
+            &format!(
+                "case \"$1\" in rm) exec sleep 20;; esac\n\
+                 case \"$*\" in *'{call}'*) {then};; esac\nexec docker \"$@\"\n"
+            ),
+        );
+        let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, held);
+        ctx.cancel_cleanup = Context::default().cancel_cleanup;
+        ctx.docker.limit = Context::default().docker.limit;
+        // True from a time late enough for the client to have been seen to end, and measured from
+        // that time, however late it is first asked.
+        let after = Duration::from_millis(300);
+        let (seen, due) = (marker.clone(), *ends == cancel);
+        ctx.cancel = Arc::new(move || due && seen.exists() && since(&seen) >= after);
+        let mut plan = iso("true");
+        if *ends == stdout {
+            plan.caps.stdout = 1000;
+        }
+        if *ends == artifact {
+            plan = iso("head -c 100000 /dev/zero > big");
+            plan.caps.artifact_bytes = 8;
+            plan.artifacts = vec!["big".into()];
+        }
+        let r = execute(&plan, &ctx);
+        let from = if *ends == cancel {
+            after
+        } else {
+            Duration::ZERO
+        };
+        let took = since(&marker).saturating_sub(from);
+        println!("{tag}: {took:?}");
+        assert!(took < Duration::from_secs(5), "{tag}: {took:?}");
+        assert_eq!(&r.termination, ends, "{tag}");
+        let named = format!("left behind: cannot remove the container bh-{id}:");
+        let risks = &r.execution.residual_risks;
+        assert!(
+            risks.iter().any(|r| r.starts_with(&named)),
+            "{tag}: {risks:?}"
+        );
     }
 }
 

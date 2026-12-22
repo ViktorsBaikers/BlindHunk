@@ -539,6 +539,9 @@ mod tests {
                 assert_eq!(obs.error_class, Some(ErrorClass::BudgetExhausted));
                 assert_eq!(format!("{:?}", obs.cap), format!("Some({cap:?})"));
             }
+            if termination == Termination::Timeout {
+                assert_eq!(format!("{:?}", obs.cap), "Some(WallTime)");
+            }
             // A capped run, the wall time included, says what to do.
             if obs.cap.is_some() {
                 let said = obs.remedy.as_deref().is_some_and(|r| !r.is_empty());

@@ -180,7 +180,8 @@ pub struct Context {
     pub cgroup_root: PathBuf,
     pub proc_root: PathBuf,
     pub cancel: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// How long the cleanup calls of a cancelled, timed-out or capped run have, together (REQ-007).
+    /// How long the cleanup calls have, together, after a cancel, the wall time, a cap or a cap
+    /// that could not be measured (REQ-007).
     /// Only the isolated tier uses it; a longer value gives up the 5 s promise, a shorter one may
     /// leave containers to the next start.
     pub cancel_cleanup: Duration,

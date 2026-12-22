@@ -57,6 +57,11 @@ impl Drain {
         self.exceeded.load(Ordering::SeqCst)
     }
 
+    /// Nothing more will be read.
+    pub(crate) fn finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
     /// Waits until `end` for EOF (what wrote is gone, so it comes at once), then takes what was
     /// read, whether it passed the cap and whether it was read to its end. A pipe something else
     /// still holds keeps the reader alive, never the caller.

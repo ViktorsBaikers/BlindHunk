@@ -907,7 +907,14 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
         // The daemon may still be at an `rm` whose client a deadline cut off, also while the
         // container still shows as running. An `rm` without `-f` leaves a running container as
         // it is and says whether a removal of it is under way.
+        // Only those are probed: `rm` would remove a created or exited leftover itself.
         let under_way = |id: &String| {
+            let ask = ["inspect", "--format", "{{.State.Status}}", id];
+            let state = Command::new("docker").args(ask).output().unwrap();
+            let state = String::from_utf8_lossy(&state.stdout);
+            if !matches!(state.trim(), "running" | "removing") {
+                return false;
+            }
             let out = Command::new("docker").args(["rm", id]).output().unwrap();
             String::from_utf8_lossy(&out.stderr).contains("already in progress")
         };
@@ -1254,7 +1261,9 @@ fn a_removal_still_in_progress_keeps_the_entry() {
     assert_eq!(report.recovered, 0, "{report:?}");
     let said = report.warnings.join("\n");
     assert!(
-        said.contains("still present") && said.contains("already in progress"),
+        said.contains("still present")
+            && said.contains("already in progress")
+            && said.contains("bh-run-removing"),
         "{report:?}"
     );
     assert!(path.exists() && scratch.exists());

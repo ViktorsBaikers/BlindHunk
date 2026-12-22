@@ -629,7 +629,10 @@ fn recover_one(
         match swept {
             Ok(any) => removed |= any,
             Err(Unswept::Containers(e)) => {
-                failed = Some(format!("cannot remove its containers: {e}"));
+                failed = Some(format!(
+                    "cannot remove its containers: {e}; {}",
+                    named(start)
+                ));
             }
             Err(Unswept::Daemon(e)) => {
                 // The other entries would only wait as long for the same answer.

@@ -56,6 +56,7 @@ const ATTRIB_LIMIT: Duration = Duration::from_secs(5);
 /// GNU `tar` pads its output to a multiple of this.
 const RECORD: u64 = 10_240;
 const NOT_IN_TIME: &str = "not collected: artifact collection passed its 30 s limit";
+const AFTER_CAP: &str = "not collected: an artifact cap ended collection";
 // The plan's processes run as `NOBODY` and can outlive its root: another uid keeps them from
 // signalling, or writing into, the `df` that judges them.
 const READER: &str = "65533:65533";
@@ -79,14 +80,6 @@ impl Drop for Proc {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-/// Until when the two output drains of one client are awaited: 2 s together, and not past the
-/// cleanup deadline `by` beyond what reading an already written pipe takes.
-fn drain_end(by: Option<Instant>) -> Instant {
-    let now = Instant::now();
-    let end = now + Duration::from_secs(2);
-    by.map_or(end, |by| end.min(by).max(now + Duration::from_millis(100)))
 }
 
 /// The one place a docker process starts: argv only, the control env and nothing else, its own
@@ -181,6 +174,40 @@ impl Watch<'_> {
     }
 }
 
+/// What one drain read, whether it passed its cap and whether it was read to its end.
+type Taken = (Vec<u8>, bool, bool);
+
+/// Takes the output of a client that is done. Waits at most 2 s for both pipes, and not past the
+/// cleanup deadline beyond what reading an already written pipe takes. A cancel, or output past
+/// its cap, that shows only meanwhile starts that deadline here; a call that a cancel ends, or
+/// whose output passed its cap, stops waiting.
+fn gather(ctx: &Context, out: Drain, err: Drain, watch: Watch) -> (Taken, Taken) {
+    let began = Instant::now();
+    let long = began + Duration::from_secs(2);
+    let short = began + Duration::from_millis(100);
+    while !(out.finished() && err.finished()) {
+        let capped = out.exceeded() || err.exceeded();
+        let end = match watch {
+            Watch::Cancel if capped || (ctx.cancel)() => short,
+            Watch::Cancel => long,
+            Watch::Cleanup(cut) => {
+                if capped && cut.get().is_none() {
+                    cut.set(Some(cleanup_end(ctx)));
+                }
+                // A cancel starts the deadline in here.
+                let _ = watch.check(ctx);
+                cut.get().map_or(long, |by| long.min(by).max(short))
+            }
+        };
+        if Instant::now() >= end {
+            break;
+        }
+        std::thread::sleep(SLICE);
+    }
+    let now = Instant::now();
+    (out.finish(now), err.finish(now))
+}
+
 /// `watch` ends the call early. Output past `cap` stops the client, with no exit code and
 /// `truncated` set.
 fn call(
@@ -191,8 +218,25 @@ fn call(
     watch: Watch,
 ) -> io::Result<Output> {
     watch.check(ctx)?;
-    let mut child = Proc(spawn(ctx, args)?);
+    let child = spawn(ctx, args)?;
+    answer(ctx, args, child, limit, cap, watch)
+}
+
+/// The rest of `call` for a client that has started; it is killed and reaped on every error.
+fn answer(
+    ctx: &Context,
+    args: &[String],
+    child: Child,
+    limit: Duration,
+    cap: u64,
+    watch: Watch,
+) -> io::Result<Output> {
+    let mut child = Proc(child);
     let (out, err) = pipes(&mut child.0, cap, ERR_CAP)?;
+    // A limit too large for the clock is replaced, and the message names the one that applied.
+    let limit = Instant::now()
+        .checked_add(limit)
+        .map_or(CONTROL_LIMIT, |_| limit);
     let end = after(limit);
     let status = loop {
         if let Some(status) = child.0.try_wait()? {
@@ -216,11 +260,7 @@ fn call(
         }
         std::thread::sleep(SLICE);
     };
-    let end = drain_end(match watch {
-        Watch::Cleanup(cut) => cut.get(),
-        Watch::Cancel => None,
-    });
-    let ((stdout, truncated, complete), (stderr, ..)) = (out.finish(end), err.finish(end));
+    let ((stdout, truncated, complete), (stderr, ..)) = gather(ctx, out, err, watch);
     Ok(Output {
         code: status.code(),
         stdout,
@@ -285,7 +325,13 @@ fn describe(out: &Output) -> String {
 
 /// A setup call: it must succeed, and cancellation interrupts it.
 fn control(ctx: &Context, args: &[String]) -> Result<Output, String> {
-    match call(ctx, args, ctx.docker.limit, CONTROL_CAP, Watch::Cancel) {
+    let answered = call(ctx, args, ctx.docker.limit, CONTROL_CAP, Watch::Cancel);
+    succeeded(args, answered)
+}
+
+/// The verdict of a setup call on what came back.
+fn succeeded(args: &[String], answered: io::Result<Output>) -> Result<Output, String> {
+    match answered {
         // Said as the setup call's, so it does not read as the run's own output cap.
         Ok(out) if out.truncated => Err(format!(
             "the setup call `docker {}` printed more than {} MiB",
@@ -296,6 +342,34 @@ fn control(ctx: &Context, args: &[String]) -> Result<Output, String> {
         Ok(out) => Err(describe(&out)),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The id `docker create` printed, or why there is none and whether its client was killed, which
+/// leaves the daemon perhaps still at it. A client that never started, or that ended with a status
+/// of its own, leaves nothing to come.
+fn make(ctx: &Context, create: &[String]) -> Result<String, (String, bool)> {
+    let child = Watch::Cancel
+        .check(ctx)
+        .and_then(|()| spawn(ctx, create))
+        .map_err(|e| (e.to_string(), false))?;
+    let out = answer(
+        ctx,
+        create,
+        child,
+        ctx.docker.limit,
+        CONTROL_CAP,
+        Watch::Cancel,
+    )
+    .map_err(|e| (e.to_string(), true))?;
+    let killed = out.code.is_none();
+    succeeded(create, Ok(out))
+        .and_then(|out| {
+            let id = first_line(&out.stdout);
+            let hex = !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
+            hex.then_some(id)
+                .ok_or_else(|| "docker create printed no container id".to_string())
+        })
+        .map_err(|why| (why, killed))
 }
 
 fn args(parts: &[&str]) -> Vec<String> {
@@ -640,9 +714,10 @@ pub fn pull(ctx: &Context, image: &Image) -> io::Result<()> {
 struct Container<'a> {
     ctx: &'a Context,
     clean: bool,
-    /// The deadline all cleanup calls share once the run is cancelled, timed out or capped.
+    /// The deadline all cleanup calls share once the run is cancelled, timed out or capped, or a
+    /// cap could not be measured.
     cut: Cell<Option<Instant>>,
-    /// A sweep has seen a container of this run and removed it.
+    /// A sweep has seen a container of this run.
     found: Cell<bool>,
 }
 
@@ -659,9 +734,11 @@ impl Container<'_> {
     /// One sweep under the shared deadline; true when it removed something.
     fn sweep(&self) -> io::Result<bool> {
         let watch = Watch::Cleanup(&self.cut);
-        let removed = sweep(self.ctx, &self.ctx.run_id, watch).map_err(Unswept::into_error)?;
-        self.found.set(self.found.get() || removed);
-        Ok(removed)
+        let swept = sweep(self.ctx, &self.ctx.run_id, watch);
+        // One that would not go has landed too.
+        let seen = matches!(swept, Ok(true) | Err(Unswept::Containers(_)));
+        self.found.set(self.found.get() || seen);
+        swept.map_err(Unswept::into_error)
     }
 }
 
@@ -1183,19 +1260,12 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
         done.check = Some(check);
         (done, refused)
     };
-    // A cancel kills the client, not the daemon's work: a `create` that lands anyway is caught by
+    // A killed client does not stop the daemon's work: a `create` that lands anyway is caught by
     // the sweep below or, through the journal entry, at a later start.
-    let created = control(ctx, &create).and_then(|out| {
-        let id = first_line(&out.stdout);
-        let hex = !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
-        hex.then_some(id)
-            .ok_or_else(|| "docker create printed no container id".to_string())
-    });
-    let id = match created {
+    let id = match make(ctx, &create) {
         Ok(id) => id,
-        Err(e) => {
+        Err((e, killed)) => {
             let (done, refused) = refuse(done, check, "create", e);
-            let cancelled = (ctx.cancel)();
             // A failed or killed create may still land in the daemon: watch the label until quiet.
             let quiet = quiesce(&container);
             let mut done = done;
@@ -1208,9 +1278,9 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
             }
             let mut done = settle(ctx, done, &mut container, refused);
             // Nothing seen to remove. The journal keeps the entry of a run that named no container.
-            if (cancelled || cut_short) && !container.found.get() {
+            if (killed || cut_short) && !container.found.get() {
                 done.leftover.push(format!(
-                    "a cancelled `docker create` may still land as container {name}, \
+                    "a failed `docker create` may still land as container {name}, \
                      and the next start removes it"
                 ));
             }
@@ -1343,10 +1413,11 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
     }
     drop(exec);
     let (out_over, err_over);
-    let end = drain_end(container.cut.get());
     let (out_whole, err_whole);
-    (done.stdout, out_over, out_whole) = out.finish(end);
-    (done.stderr, err_over, err_whole) = err.finish(end);
+    (
+        (done.stdout, out_over, out_whole),
+        (done.stderr, err_over, err_whole),
+    ) = gather(ctx, out, err, Watch::Cleanup(&container.cut));
     let exited = matches!(stop, Stop::Exit(_));
     done.termination = match stop {
         Stop::Exit(_) if (ctx.cancel)() => Termination::Cancelled,
@@ -1417,12 +1488,8 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
         let end = Instant::now() + CONTROL_LIMIT;
         (done.artifacts, done.refused_artifacts) = collect(plan, ctx, &name, &user, work, end);
         // As at trusted-local: the first cap hit ends the run, with no partial artifacts.
-        let over = |s: &Skipped| match s.reason.as_str() {
-            tar::OVER_BYTES => Some(Cap::ArtifactBytes),
-            tar::OVER_COUNT => Some(Cap::ArtifactCount),
-            _ => None,
-        };
-        if let Some(cap) = done.refused_artifacts.iter().find_map(over) {
+        let capped = done.refused_artifacts.iter();
+        if let Some(cap) = capped.filter_map(|s| over(&s.reason)).next() {
             done.termination = Termination::CapExceeded(cap);
             done.artifacts.clear();
         }
@@ -1470,15 +1537,18 @@ fn settle(
 }
 
 /// Removes the container. A failed removal is told beside the ending of a run that a cancel, the
-/// wall time or a cap stopped; any other ending becomes the error: a container left behind is never
-/// a clean run, and a refusal that left one is not just a refusal.
+/// wall time, a cap or an unmeasured cap stopped; any other ending becomes the error: a container
+/// left behind is never a clean run, and a refusal that left one is not just a refusal.
 fn finish(mut done: Done, container: &mut Container) -> Done {
     if let Err(e) = container.remove() {
         let name = container_name(&container.ctx.run_id);
         let why = format!("cannot remove the container {name}: {e}");
         if !matches!(
             done.termination,
-            Termination::Timeout | Termination::Cancelled | Termination::CapExceeded(_)
+            Termination::Timeout
+                | Termination::Cancelled
+                | Termination::CapExceeded(_)
+                | Termination::BudgetUnobservable(_)
         ) {
             let earlier = earlier(&done.termination);
             done.termination = Termination::Error(format!("{why}{earlier}"));
@@ -1494,9 +1564,7 @@ fn finish(mut done: Done, container: &mut Container) -> Done {
 fn earlier(termination: &Termination) -> String {
     match termination {
         Termination::Refused(r) => format!("; the run was refused: {}", r.diagnostics.join("; ")),
-        Termination::Error(cause) | Termination::BudgetUnobservable(cause) => {
-            format!("; the run had failed: {cause}")
-        }
+        Termination::Error(cause) => format!("; the run had failed: {cause}"),
         _ => String::new(),
     }
 }
@@ -1614,9 +1682,18 @@ fn archive(
     Ok(items)
 }
 
-/// Collects the named files from the container, each from its own archive, so one oversize or
-/// broken artifact refuses only itself. Every path not collected by `end`, or after a cancel, is
-/// listed as refused.
+/// The artifact cap a refusal reason stands for.
+fn over(reason: &str) -> Option<Cap> {
+    match reason {
+        tar::OVER_BYTES => Some(Cap::ArtifactBytes),
+        tar::OVER_COUNT => Some(Cap::ArtifactCount),
+        _ => None,
+    }
+}
+
+/// Collects the named files from the container, each from its own archive, so one broken artifact
+/// refuses only itself. The first artifact cap ends collection. Every path not collected by then,
+/// by `end`, or after a cancel, is listed as refused.
 fn collect(
     plan: &Plan,
     ctx: &Context,
@@ -1627,7 +1704,8 @@ fn collect(
 ) -> (Vec<Artifact>, Vec<Skipped>) {
     let (mut artifacts, mut refused) = (Vec::new(), Vec::new());
     let mut total = 0u64;
-    for rel in &plan.artifacts {
+    let mut rest = plan.artifacts.iter();
+    for rel in rest.by_ref() {
         let mut refuse = |reason: &str| {
             refused.push(Skipped {
                 rel: rel.clone(),
@@ -1679,7 +1757,14 @@ fn collect(
             }
         }
         refused.extend(unmatched);
+        if refused.iter().any(|s| over(&s.reason).is_some()) {
+            break;
+        }
     }
+    refused.extend(rest.map(|rel| Skipped {
+        rel: rel.clone(),
+        reason: AFTER_CAP.into(),
+    }));
     (artifacts, refused)
 }
 
@@ -1837,6 +1922,29 @@ mod tests {
                 "tool:docker {program} version --format {{{{.Server.Version}}}}\ntool:docker {program} ps -aq\n"
             )
         );
+    }
+
+    /// DEC-049 item 12: `DockerCli::limit` ends a hung call, and a limit the clock cannot hold is
+    /// replaced by 30 s, which the message then names.
+    #[test]
+    fn every_docker_call_ends_at_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::default();
+        let body = "[ \"$1\" = now ] && exit\nexec sleep 40\n";
+        ctx.docker.program = fake_docker(dir.path(), body);
+        ctx.docker.limit = Duration::from_secs(1);
+        let said = |e: io::Error| e.to_string();
+        let asked = docker(&ctx, &["a"]).err().map(said);
+        assert_eq!(asked.as_deref(), Some("docker a ran past 1 s"));
+        let set_up = control(&ctx, &args(&["b"])).err();
+        assert_eq!(set_up.as_deref(), Some("docker b ran past 1 s"));
+        let swept = sweep(&ctx, "x", Watch::Cleanup(&Cell::new(None)));
+        let swept = swept.map_err(Unswept::into_error).err().map(said);
+        assert_eq!(swept.as_deref(), Some("docker ps ran past 1 s"));
+        ctx.docker.limit = Duration::MAX;
+        assert_eq!(docker(&ctx, &["now"]).unwrap().code, Some(0));
+        let hung = control(&ctx, &args(&["c"])).err();
+        assert_eq!(hung.as_deref(), Some("docker c ran past 30 s"));
     }
 
     #[test]
