@@ -56,9 +56,10 @@ or missing entries, never bytes from outside the root.
 
 `head` is `null` when the compared side is the index or the work tree. `task_start_id` is set for `task_start` mode and
 after `--capture-task-start`. `base` is also `null` on a branch with no commit yet: HEAD counts as unborn only when the
-branch it names does not exist, or when a part of its name is already a ref (`main` for `main/x`). A branch ref that is
-damaged, or that names a missing or unreadable commit, is refused with `invalid_revision`. A time-out or a git that
-cannot be run or understood is `git_failed`.
+branch it names does not exist, or when a part of its name is already a ref (`main` for `main/x`) and no ref of its own
+name is listed. A branch ref that is damaged, or that names a missing or unreadable commit, is refused with
+`invalid_revision`, with git's message when it gave one. A time-out, a git killed by a signal, or one that cannot be run
+or understood is `git_failed`.
 
 `entries` lists the changed paths only, with status `added`, `modified`, `deleted`, `renamed`, `copied` or
 `type_changed`. `old_path` is set for `renamed` and `copied`; `old_mode` and `old_digest` describe the base, `new_mode`
@@ -68,8 +69,10 @@ without them still loads.
 
 A file flagged skip-worktree is read from disk when it is there; its index entry counts only when it is absent. Parents
 come from the commit objects only: grafts and the commit graph are ignored, and `--commit` reads the first parent from
-the commit itself. In a shallow clone, a first parent that the repository does not hold, a missing merge base, or a
-merge base with a shallow boundary above it (where a better one could be hidden) is refused with `shallow_history`.
+the commit itself: the line directly after `tree`, as git parses it. In a shallow clone, these are refused with
+`shallow_history`: a first parent that the repository does not hold; a missing merge base; a merge base that is neither
+of the two compared commits and has a shallow boundary above it, where a better one could be hidden (this may refuse an
+answer that is right); and a revision that searches history (`:/text`, `^{/text}`).
 `core.ignoreCase=false` is used when the file system of the work tree tells case apart, whatever the config says.
 
 `identities.base` and `identities.head` cover every file of the base and of the compared side, changed or not, within
@@ -102,10 +105,11 @@ from readable to unreadable changes the identity.
 `root_id` is `BH-ROOT-` and the first 16 hex of BLAKE3 over a canonical path (symlinks resolved); `worktree_id` is
 `BH-WT-` and the same for another. A plain directory uses its own path for both. A Git record uses the Git common
 directory for `root_id`, so linked worktrees share it, and the top level of the work tree for `worktree_id` and
-`root_alias`. The top level is the nearest directory at or above the requested one that has a `.git` entry (an empty
-`.git` directory is skipped, as Git skips it); Git, with its ownership check, must report the same directory, and is
-then told both paths. An entry that Git does not accept as a work tree (a missing or damaged `HEAD` file, no `objects`
-or `refs`, `core.bare`, a `.git` file whose target is gone) and a `core.worktree` that points elsewhere are refused
+`root_alias`. The top level is the nearest directory at or above the requested one, on the same file system, that has a
+`.git` entry (an empty `.git` directory is skipped, as Git skips it); a request inside that `.git` is refused. Git, with
+its ownership check, must report the same directory, and is then told both paths. An entry that Git does not accept as a
+work tree (a missing or damaged `HEAD` file, no `objects` or `refs`, `core.bare`, a `.git` file whose target is gone)
+and a `core.worktree` that points elsewhere are refused
 with `git_failed`. Both IDs are stable across runs.
 **Moving or renaming a directory or repository changes the paths and therefore the IDs**; data stored under the old ID
 stays on disk and remains exportable and purgeable under that ID. Moving only a linked worktree changes its
@@ -116,6 +120,11 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
 - A `.git` file or a `commondir` file may name a repository elsewhere, because linked worktrees and separate git
   directories work that way: the base side and the root ID then come from that repository, while the files still come
   from the requested tree. Alternates supply objects only.
+- Symbolic links inside `.git` or in place of it may name a repository elsewhere, as `.git` files do.
+- A bare hub (`.git` naming a bare repository) is refused at the hub and works in its worktrees.
+- A `.git` that is unreadable, or holds something that is no repository, refuses the plain directories below it.
+- A bare repository inside a work tree is seen as part of that work tree.
+- A URL cut in the middle is not recognised as holding userinfo.
 - An object stored under a false ID is believed, as by Git itself.
 - A branch that Git itself reports as missing after damage (an emptied `packed-refs`, a symbolic branch that points at
   a missing one) reads as unborn.

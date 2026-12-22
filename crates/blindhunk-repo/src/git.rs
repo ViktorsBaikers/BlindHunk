@@ -38,6 +38,7 @@ pub enum GitError {
     /// Git does not accept this `.git` entry as a work tree's repository.
     UnusableDotGit {
         path: PathBuf,
+        fault: DotGitFault,
         why: String,
     },
     TimedOut(String),
@@ -64,7 +65,7 @@ impl fmt::Display for GitError {
                  entry of the requested path; check `core.worktree` in the repository config",
                 top.display()
             ),
-            Self::UnusableDotGit { path, why } => {
+            Self::UnusableDotGit { path, why, .. } => {
                 write!(f, "git does not accept `{}`: {why}", path.display())
             }
             Self::TimedOut(args) => write!(f, "git timed out after 120 s: {args}"),
@@ -79,6 +80,20 @@ impl fmt::Display for GitError {
 }
 
 impl std::error::Error for GitError {}
+
+/// Why a `.git` entry is no work tree's repository, as far as it can be told without reading Git's
+/// wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DotGitFault {
+    Bare,
+    /// `core.worktree` names a directory that does not exist.
+    NoWorkTree,
+    TargetGone,
+    Unreadable,
+    /// The requested directory lies inside the `.git` directory.
+    Inside,
+    Other,
+}
 
 fn protocol(why: impl Into<String>) -> GitError {
     GitError::Protocol(why.into())
@@ -343,18 +358,40 @@ fn holds_dot_git(dir: &Path) -> bool {
     }
 }
 
-/// Whether `.git` and `.GIT` in `work_tree` are different names to its file system.
+/// Whether the file system of `work_tree` takes `.git` and `.GIT` for different names. One inode
+/// behind both proves nothing: they may be hard links.
 fn tells_case_apart(work_tree: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let id = |name: &str| {
-        let meta = work_tree.join(name).symlink_metadata();
-        meta.map(|m| (m.dev(), m.ino()))
-    };
-    match (id(".git"), id(".GIT")) {
-        (Ok(a), Ok(b)) => a != b,
-        (Ok(_), Err(e)) => e.kind() == io::ErrorKind::NotFound,
-        _ => false,
+    match work_tree.join(".GIT").symlink_metadata() {
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        // It answers: the file system ignores case, unless both names are really listed.
+        Ok(_) => fs::read_dir(work_tree).is_ok_and(|entries| {
+            let spellings = entries.flatten().map(|e| e.file_name());
+            spellings.filter(|n| n.eq_ignore_ascii_case(".git")).count() > 1
+        }),
     }
+}
+
+/// What the files alone say about a `.git` that Git does not even take for a repository.
+fn entry_fault(dot_git: &Path) -> Option<(DotGitFault, String)> {
+    let gone = || (DotGitFault::TargetGone, "what it points to is gone".into());
+    let unreadable = || (DotGitFault::Unreadable, "it cannot be read".into());
+    let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+    let meta = match fs::metadata(dot_git) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(gone()),
+        Err(e) => return denied(&e).then(unreadable),
+    };
+    if meta.is_dir() {
+        let head = fs::File::open(dot_git.join("HEAD"));
+        return head.is_err_and(|e| denied(&e)).then(unreadable);
+    }
+    if fs::File::open(dot_git).is_err_and(|e| denied(&e)) {
+        return Some(unreadable());
+    }
+    let text = read_gitdir_file(dot_git).ok()??;
+    let target = text.strip_prefix(b"gitdir:")?.trim_ascii();
+    let target = dot_git.parent()?.join(OsStr::from_bytes(target));
+    (!target.exists()).then(gone)
 }
 
 /// Longest `.git`, `commondir` or `gitdir` file read: real ones hold one path line.
@@ -569,8 +606,12 @@ impl Git {
         }
     }
 
-    /// The same runner rooted at `dir` (the work tree's top level once discovered).
+    /// The same runner rooted at `dir` (the work tree's top level once discovered). The paths
+    /// checked for one work tree are not carried to another directory.
     pub fn with_dir(mut self, dir: PathBuf) -> Self {
+        if self.checked.get().is_some_and(|c| c.work_tree != dir) {
+            self.checked = OnceLock::new();
+        }
         self.cwd = dir;
         self
     }
@@ -629,11 +670,16 @@ impl Git {
     fn run_command(&self, cmd: Command, args: &[String], input: &[u8]) -> Result<Output, GitError> {
         let what = args.join(" ");
         let (stdout, status, stderr) = supervise(cmd, input, self.timeout, read_capped, &what)?;
-        Ok(Output {
+        let out = Output {
             status,
             stdout,
             stderr,
-        })
+        };
+        // A signal cut Git off: it answered nothing, whatever the caller asked.
+        if out.status.code().is_none() {
+            return Err(Self::failed(args, &out));
+        }
+        Ok(out)
     }
 
     fn failed(args: &[String], out: &Output) -> GitError {
@@ -663,16 +709,32 @@ impl Git {
         Ok(PathBuf::from(std::ffi::OsStr::from_bytes(line)))
     }
 
-    /// The work tree's top level, or `None` when no `.git` is at or above the directory. The
-    /// holder of that `.git` is found here, not by Git, and must be a work tree that Git accepts
-    /// under its ownership check, with that directory as the top level. Later commands are told
-    /// both paths, so nothing is discovered twice and `core.worktree` has no effect on them.
+    /// The work tree's top level, or `None` when no `.git` is at or above the directory on its
+    /// file system. The holder of that `.git` is found here, not by Git, and must be a work tree
+    /// that Git accepts under its ownership check, with that directory as the top level. Later
+    /// commands are told both paths, so nothing is discovered twice and `core.worktree` has no
+    /// effect on them.
     pub fn toplevel(&self) -> Result<Option<PathBuf>, GitError> {
+        use std::os::unix::fs::MetadataExt;
         let cwd = self.cwd.canonicalize().map_err(GitError::Io)?;
-        let Some(holder) = cwd.ancestors().find(|dir| holds_dot_git(dir)) else {
+        // Where Git stops searching, so do we.
+        let device = |dir: &Path| fs::metadata(dir).map(|m| m.dev()).ok();
+        let start = device(&cwd);
+        let Some(holder) = cwd
+            .ancestors()
+            .take_while(|dir| device(dir) == start)
+            .find(|dir| holds_dot_git(dir))
+        else {
             return Ok(None);
         };
         let dot_git = holder.join(".git");
+        if cwd.starts_with(&dot_git) {
+            return Err(GitError::UnusableDotGit {
+                path: dot_git,
+                fault: DotGitFault::Inside,
+                why: "the requested directory is inside it, not in the work tree".into(),
+            });
+        }
         // Discovery from the holder, with nothing carried over from an earlier check.
         let ask = |args: &[&str]| -> Result<PathBuf, GitError> {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
@@ -682,20 +744,33 @@ impl Git {
                 .env_remove("GIT_WORK_TREE");
             let out = self.run_command(cmd, &args, b"")?;
             if out.status.success() {
-                return Self::path_line(&out.stdout);
+                Self::path_line(&out.stdout)
+            } else {
+                Err(Self::failed(&args, &out))
             }
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("detected dubious ownership") {
-                return Err(Self::failed(&args, &out));
+        };
+        let unusable = |e: GitError, fault: Option<(DotGitFault, String)>| match e {
+            GitError::Failed {
+                code: Some(_),
+                stderr,
+                ..
+            } if !stderr.contains("detected dubious ownership") => {
+                let (fault, why) =
+                    fault.unwrap_or_else(|| (DotGitFault::Other, stderr.trim().to_owned()));
+                GitError::UnusableDotGit {
+                    path: dot_git.clone(),
+                    fault,
+                    why,
+                }
             }
-            Err(GitError::UnusableDotGit {
-                path: dot_git.clone(),
-                why: stderr.trim().to_owned(),
-            })
+            e => e,
         };
         // What the holder's own `.git` names: Git would skip a broken one for an outer repository.
-        let git_dir = holder.join(ask(&["rev-parse", "--resolve-git-dir", ".git"])?);
-        let top = ask(&["rev-parse", "--show-toplevel"])?;
+        let git_dir = ask(&["rev-parse", "--resolve-git-dir", ".git"])
+            .map_err(|e| unusable(e, entry_fault(&dot_git)))?;
+        let git_dir = holder.join(git_dir);
+        let top = ask(&["rev-parse", "--show-toplevel"])
+            .map_err(|e| unusable(e, self.config_fault(&git_dir)))?;
         if !top.canonicalize().is_ok_and(|real| real == holder) {
             return Err(GitError::ForeignWorkTree(top));
         }
@@ -705,6 +780,48 @@ impl Git {
             case_sensitive: tells_case_apart(holder),
         });
         Ok(Some(holder.to_owned()))
+    }
+
+    /// What the repository's config says about a work tree Git refuses. Each file is read by
+    /// itself: opening the repository fails on the very values looked for.
+    fn config_fault(&self, git_dir: &Path) -> Option<(DotGitFault, String)> {
+        let common = match read_gitdir_file(&git_dir.join("commondir")).ok()? {
+            Some(c) => git_dir.join(OsStr::from_bytes(c.trim_ascii())),
+            None => git_dir.to_owned(),
+        };
+        let files = [common.join("config"), git_dir.join("config.worktree")];
+        let get = |file: &Path, key: &[&str]| -> Option<PathBuf> {
+            let file = file.to_str()?;
+            let args: Vec<String> = ["config", "--file", file, "--includes"]
+                .iter()
+                .chain(key)
+                .map(|a| (*a).to_owned())
+                .collect();
+            let mut cmd = self.command(&args);
+            cmd.env("GIT_DIR", "/dev/null");
+            let out = self.run_command(cmd, &args, b"").ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Self::path_line(&out.stdout).ok()
+        };
+        for file in &files {
+            if get(file, &["--type=bool", "--get", "core.bare"]) == Some("true".into()) {
+                let why = "`core.bare` is set".into();
+                return Some((DotGitFault::Bare, why));
+            }
+            if let Some(tree) = get(file, &["--get", "core.worktree"])
+                && !git_dir.join(&tree).exists()
+            {
+                let why = format!(
+                    "`core.worktree` in `{}` names `{}`, which does not exist",
+                    file.display(),
+                    tree.display()
+                );
+                return Some((DotGitFault::NoWorkTree, why));
+            }
+        }
+        None
     }
 
     pub fn common_dir(&self) -> Result<PathBuf, GitError> {
@@ -746,9 +863,17 @@ impl Git {
         Ok(match exists(branch)? {
             Some(2) => true,
             Some(0) => false,
-            // The lookup failed. A ref in the place of a parent (`a` for `a/b`) explains it, and
-            // then this branch cannot exist.
+            // The lookup failed. A ref in the place of a parent (`a` for `a/b`) explains it,
+            // unless a ref of the branch's own name is there all the same, packed.
             _ => {
+                let own = args_with_revisions(&["for-each-ref", "--format=%(refname)"], &[branch]);
+                let listed = self.ok(&own, b"")?;
+                if listed
+                    .split(|b| *b == b'\n')
+                    .any(|l| l == branch.as_bytes())
+                {
+                    return Ok(false);
+                }
                 for (end, _) in branch.match_indices('/').skip(2) {
                     if exists(&branch[..end])? == Some(0) {
                         return Ok(true);
@@ -770,14 +895,18 @@ impl Git {
     }
 
     /// The first parent the commit object of `commit` names, `None` for a root commit. Read from
-    /// the object, so nothing that rewrites history (grafts, commit-graph, `shallow`) applies.
+    /// the object, so nothing that rewrites history (grafts, commit-graph, `shallow`) applies, and
+    /// as Git parses it: the line directly after `tree`, holding an object ID.
     pub fn first_parent(&self, commit: &str) -> Result<Option<String>, GitError> {
         let out = self.ok(&first_parent_args(commit), b"")?;
-        out.split(|b| *b == b'\n')
-            .take_while(|line| !line.is_empty())
-            .find_map(|line| line.strip_prefix(b"parent "))
-            .map(|parent| text(parent).map(String::from))
-            .transpose()
+        let second = out.split(|b| *b == b'\n').nth(1);
+        let Some(parent) = second.and_then(|line| line.strip_prefix(b"parent ")) else {
+            return Ok(None);
+        };
+        if !matches!(parent.len(), 40 | 64) || !parent.iter().all(u8::is_ascii_hexdigit) {
+            return Err(protocol(format!("commit {commit} has a malformed parent")));
+        }
+        Ok(Some(text(parent)?.to_owned()))
     }
 
     /// The commits reachable from `a` or `b` but not from `base`.
@@ -1032,6 +1161,18 @@ pub(crate) mod tests {
         assert_eq!(top(&dir.join("sub")).unwrap(), Some(real));
         config(&["config", "core.worktree", tmp.path().to_str().unwrap()]);
         assert!(matches!(top(&dir), Err(GitError::ForeignWorkTree(_))));
+    }
+
+    #[test]
+    fn with_dir_keeps_the_checked_paths_for_the_checked_work_tree_only() {
+        let (a, b) = (init_repo(), init_repo());
+        let git = Git::new(a.path()).unwrap();
+        let top = git.toplevel().unwrap().unwrap();
+        let git = git.with_dir(top.clone());
+        assert_eq!(git.common_dir().unwrap(), top.join(".git"));
+        let other = b.path().canonicalize().unwrap();
+        let git = git.with_dir(other.clone());
+        assert_eq!(git.common_dir().unwrap(), other.join(".git"));
     }
 
     /// Plain `git` for test setup, in `dir`. A run started by a git hook inherits `GIT_DIR` and

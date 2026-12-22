@@ -105,10 +105,10 @@ pub fn may_hold_userinfo(v: &serde_json::Value) -> bool {
                 .split(|c: char| c == '/' || c.is_whitespace())
                 .next()
                 .unwrap_or_default();
+            // Cut off, the `@` may be among what is missing.
             authority.rfind('@').is_some_and(|at| at > 0)
-                || authority
-                    .split_once(':')
-                    .is_some_and(|(_, rest)| rest.contains("...") || rest.contains('\u{2026}'))
+                || authority.contains("...")
+                || authority.contains('\u{2026}')
         })
     }
     match v {
@@ -122,6 +122,29 @@ pub fn may_hold_userinfo(v: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn may_hold_userinfo_table() {
+        use serde_json::json;
+        for held in [
+            json!("//user@h"),
+            json!("https:\\/\\/u:p@h"),
+            json!("see https://ghp_TOKEN... there"),
+            json!("https://ghp_TOKEN\u{2026}"),
+            json!("https://u:pa..."),
+            json!([{"//u:p@h": 1}]),
+        ] {
+            assert!(may_hold_userinfo(&held), "{held}");
+        }
+        for clean in [
+            json!("//host:8080/x"),
+            json!("https://h/p?q=a@b"),
+            json!("// see @x"),
+            json!("a//b ... c"),
+        ] {
+            assert!(!may_hold_userinfo(&clean), "{clean}");
+        }
+    }
 
     fn argv(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

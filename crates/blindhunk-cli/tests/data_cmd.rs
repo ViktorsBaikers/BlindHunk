@@ -1392,8 +1392,25 @@ fn export_rekeys_policy_and_requirements_identities() {
         "--json",
     ]);
     let raw = fs::read(&target).unwrap();
-    assert!(contains(&raw, b"BH-RUN-identities"));
     for identity in &identities {
         assert!(!contains(&raw, identity.as_bytes()), "{identity}");
+    }
+    // Both fields are still there, under another value.
+    let archive: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let run = archive["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| r["runs"].as_array().unwrap())
+        .find(|run| run["run_id"] == "BH-RUN-identities")
+        .unwrap();
+    for class in ["policy", "requirements"] {
+        let kept = run["manifest"]["components"][0]["proof"]["key_material"][class]
+            .as_str()
+            .unwrap();
+        assert!(
+            !kept.is_empty() && !identities.iter().any(|i| i == kept),
+            "{run}"
+        );
     }
 }

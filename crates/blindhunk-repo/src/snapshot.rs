@@ -269,6 +269,10 @@ fn canonical(path: &Path) -> Result<PathBuf, SnapshotError> {
 /// The commit `spec` names, or the refusal that says why it does not: a shallow clone may simply
 /// lack it.
 fn commit_of(git: &Git, spec: &str) -> Result<String, SnapshotError> {
+    // A search through history answers with what is there, and a shallow clone lacks some.
+    if (spec.starts_with(":/") || spec.contains("^{/")) && git.is_shallow()? {
+        return Err(Refusal::ShallowHistory(spec.to_owned()).into());
+    }
     match git.rev_parse_commit(spec)? {
         Some(commit) => Ok(commit),
         None if git.is_shallow()? => Err(Refusal::ShallowHistory(spec.to_owned()).into()),
@@ -486,7 +490,10 @@ fn plan(
             }
             .into());
         };
-        if git.is_shallow()?
+        // One of the two commits themselves is certain: nothing hidden can be a better base.
+        if commit != base_ref.commit
+            && commit != other
+            && git.is_shallow()?
             && !merge_base_is_certain(git, common, &base_ref.commit, &other, &commit)?
         {
             return Err(Refusal::ShallowHistory(spec.clone()).into());
@@ -553,11 +560,15 @@ fn git_snapshot(
     };
     let head_commit = match git.rev_parse_commit("HEAD") {
         Ok(Some(commit)) => Some(commit),
-        // A time-out, no spawn or a broken protocol says nothing about the revision.
-        Err(e) if !matches!(e, GitError::Failed { .. }) => return Err(e.into()),
+        // A time-out, no spawn, a signal or a broken protocol says nothing about the revision.
+        Err(e) if !matches!(e, GitError::Failed { code: Some(_), .. }) => return Err(e.into()),
         // Unborn only when the branch does not exist: never an empty base for a damaged HEAD.
-        _ if git.head_is_unborn()? => None,
-        _ => return Err(Refusal::DamagedHead.into()),
+        answer => {
+            if !git.head_is_unborn()? {
+                return Err(Refusal::DamagedHead(answer.err().map(|e| e.to_string())).into());
+            }
+            None
+        }
     };
     let head_tree = match &head_commit {
         Some(commit) => side::read_tree(&git, commit)?,

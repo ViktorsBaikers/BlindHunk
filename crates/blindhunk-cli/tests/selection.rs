@@ -778,7 +778,7 @@ fn a_head_naming_a_missing_or_unreadable_commit_is_not_unborn() {
             // DEC-032.2: a damaged `HEAD` file makes the `.git` unusable, not the revision.
             if damaged == Some(".git/HEAD") {
                 assert_eq!(e["code"], "git_failed", "{name} {args:?}: {e}");
-                assert!(remedy_of(&e).contains("repair or remove the `.git`"), "{e}");
+                assert!(remedy_of(&e).contains("git fsck"), "{e}");
             } else {
                 assert_eq!(e["code"], "invalid_revision", "{name} {args:?}: {e}");
                 assert_eq!(e["details"]["revision"], "HEAD", "{name}: {e}");
@@ -826,21 +826,26 @@ fn a_branch_below_an_existing_branch_is_unborn() {
     assert!(v["selection"]["base"].is_null(), "{v}");
 }
 
-#[test]
-fn a_git_that_cannot_answer_about_head_is_not_a_damaged_head() {
-    let r = GitRepo::new();
-    r.write("a.txt", "a\n");
-    r.commit_all("base");
+/// `git` on `PATH`, except that a command whose arguments match `pattern` runs `then` instead.
+fn git_except(pattern: &str, then: &str) -> tempfile::TempDir {
     let real = Command::new("sh")
         .args(["-c", "command -v git"])
         .output()
         .unwrap();
     let real = String::from_utf8(real.stdout).unwrap();
-    // A protocol error on the one `HEAD` lookup, everything else answered by Git.
-    let stub = stub_git(&format!(
-        "case \"$*\" in *'HEAD^{{commit}}'*) printf '\\377'; exit 0;; esac\nexec {} \"$@\"",
+    stub_git(&format!(
+        "case \"$*\" in {pattern}) {then};; esac\nexec {} \"$@\"",
         real.trim()
-    ));
+    ))
+}
+
+#[test]
+fn a_git_that_cannot_answer_about_head_is_not_a_damaged_head() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    // A protocol error on the one `HEAD` lookup, everything else answered by Git.
+    let stub = git_except("*'HEAD^{commit}'*", "printf '\\377'; exit 0");
     let home = tempfile::tempdir().unwrap();
     let out = run_blindhunk_env(
         &["snapshot", "--json"],
@@ -905,6 +910,25 @@ fn a_shallow_clone_answers_a_merge_base_only_when_it_is_certain() {
     let cut = clone("cut", &["--depth", "3", "--no-single-branch"]);
     let e = refused(&args, &cut, home.path());
     assert_eq!(e["code"], "shallow_history", "{e}");
+    // Control: plain git answers here, and wrongly.
+    let plain = |dir: &Path, a: &str, b: &str| {
+        let out = r
+            .command()
+            .current_dir(dir)
+            .args(["merge-base", a, b])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let wrong = plain(&cut, "origin/main", "HEAD");
+    assert!(!wrong.is_empty() && wrong != x, "{wrong:?}");
+    // Git reads an ID in either case.
+    let shallow = cut.join(".git/shallow");
+    let listed = fs::read_to_string(&shallow).unwrap();
+    fs::write(&shallow, listed.to_uppercase()).unwrap();
+    let e = refused(&args, &cut, home.path());
+    assert_eq!(e["code"], "shallow_history", "{e}");
+    fs::write(&shallow, listed).unwrap();
     // Git reads the list in pieces of 1023 bytes, each one an entry, newline or not.
     let shallow = cut.join(".git/shallow");
     let list = fs::read_to_string(&shallow).unwrap();
@@ -969,6 +993,15 @@ fn branches_fetched_at_different_depths_get_no_false_merge_base() {
     let home = tempfile::tempdir().unwrap();
     let e = refused(&["--base", "x", "--merge-base"], &clone, home.path());
     assert_eq!(e["code"], "shallow_history", "{e}");
+    let answer = r
+        .command()
+        .current_dir(&clone)
+        .args(["merge-base", "x", "HEAD"])
+        .output()
+        .unwrap();
+    let answer = String::from_utf8(answer.stdout).unwrap();
+    let truth = r.git(&["merge-base", "x", "main"]);
+    assert!(!answer.is_empty() && answer.trim() != truth, "{answer:?}");
 }
 
 /// `shallow` is the repository's own file: it cannot turn a commit into a root.
@@ -990,4 +1023,154 @@ fn a_shallow_list_does_not_hide_a_parent_the_repository_holds() {
         assert_eq!(v["selection"]["base"]["commit"], parent, "{line:?}: {v}");
         assert_eq!(pairs(&v, "path", "status"), rows(&[("b.txt", "added")]));
     }
+}
+
+/// A CI checkout of a pull request: the merge of the base tip into the feature, at depth 2. The
+/// feature side is cut off above the merge base, which is certain all the same: it is a tip.
+#[test]
+fn a_merge_base_that_is_one_of_the_compared_commits_is_certain() {
+    let r = GitRepo::new();
+    let n = |name: &str| {
+        r.write(name, "x\n");
+        r.commit_all(name)
+    };
+    n("r0");
+    n("r1");
+    r.git(&["branch", "feat"]);
+    n("m1");
+    let tip = n("m2");
+    r.git(&["checkout", "-q", "feat"]);
+    for name in ["f1", "f2", "f3"] {
+        n(name);
+    }
+    r.git(&["checkout", "-q", "-b", "pr", "main"]);
+    r.git(&["merge", "-q", "--no-ff", "-m", "pr", "feat"]);
+    let ci = r.tmp.path().join("ci");
+    clone_of(&r, &ci, &["--depth", "2", "--no-single-branch"]);
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["--base", "origin/main", "--merge-base"][..],
+        &["--base", "HEAD", "--head", "origin/main", "--merge-base"][..],
+    ] {
+        let v = ok_json_env(args, &ci, home.path());
+        assert_eq!(v["selection"]["base"]["commit"], tip, "{args:?}: {v}");
+    }
+}
+
+#[test]
+fn a_revision_that_searches_history_is_refused_in_a_shallow_clone() {
+    let r = GitRepo::new();
+    let mut ids = Vec::new();
+    for name in ["zero", "fix one", "two", "three"] {
+        r.write("a.txt", name);
+        ids.push(r.commit_all(name));
+    }
+    let home = tempfile::tempdir().unwrap();
+    let v = ok_json_env(&["--base", "HEAD^{/fix}"], &r.dir, home.path());
+    assert_eq!(v["selection"]["base"]["commit"], ids[1], "{v}");
+    // The clone holds a match, but a newer one could be in the history it lacks.
+    let clone = r.tmp.path().join("clone");
+    clone_of(&r, &clone, &["--depth", "3"]);
+    for args in [
+        &["--base", "HEAD^{/fix}"][..],
+        &["--commit", "HEAD^{/two}"][..],
+        &["--base", "HEAD", "--head", ":/two"][..],
+    ] {
+        let e = refused(args, &clone, home.path());
+        assert_eq!(e["code"], "shallow_history", "{args:?}: {e}");
+    }
+}
+
+/// Git takes a parent only from the line right after `tree`.
+#[test]
+fn the_first_parent_is_the_one_git_reads() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    let other = r.commit_all("base");
+    let tree = r.git(&["rev-parse", "HEAD^{tree}"]);
+    let who = "author t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\n";
+    let commit = |name: &str, text: String| {
+        r.write(name, &text);
+        r.git(&["hash-object", "-t", "commit", "-w", "--literally", name])
+    };
+    let home = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("message", format!("tree {tree}\n{who}\nparent {other}\n")),
+        ("header", format!("tree {tree}\n{who}parent {other}\n\nm\n")),
+    ] {
+        let c = commit(name, text);
+        let git = r
+            .command()
+            .args(["rev-parse", "--verify", "--quiet", &format!("{c}^")])
+            .output()
+            .unwrap();
+        assert!(!git.status.success(), "{name}: git sees a root commit");
+        let v = ok_json_env(&["--commit", &c], &r.dir, home.path());
+        assert!(v["selection"]["base"].is_null(), "{name}: {v}");
+    }
+    // Where a parent belongs, anything but an object ID is damage, never a name to resolve. Git
+    // refuses to read such a commit, except when the line is too near the end for it to look.
+    for bad in ["main", &other[..12]] {
+        let c = commit("bad", format!("tree {tree}\nparent {bad}\n{who}\nm\n"));
+        let e = refused(&["--commit", &c], &r.dir, home.path());
+        assert_eq!(e["code"], "invalid_revision", "{bad}: {e}");
+        let c = commit("short", format!("tree {tree}\nparent {bad}\n"));
+        let e = refused(&["--commit", &c], &r.dir, home.path());
+        assert_eq!(e["code"], "git_failed", "{bad}: {e}");
+    }
+}
+
+#[test]
+fn a_head_lookup_cut_off_by_a_signal_is_not_a_damaged_head() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    let home = tempfile::tempdir().unwrap();
+    for lookup in ["*'HEAD^{commit}'*", "*symbolic-ref*"] {
+        // The second lookup runs only after the first found no commit.
+        let first = if lookup == "*symbolic-ref*" {
+            "*'HEAD^{commit}'*) exit 1;; "
+        } else {
+            ""
+        };
+        let stub = git_except(&format!("{first}{lookup}"), "kill -9 $$");
+        let out = run_blindhunk_env(
+            &["snapshot", "--json"],
+            &r.dir,
+            &[("BLINDHUNK_HOME", home.path()), ("PATH", stub.path())],
+        );
+        assert_eq!(out.status.code(), Some(3), "{lookup}: {out:?}");
+        let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(e["error"]["code"], "git_failed", "{lookup}: {e}");
+    }
+}
+
+#[test]
+fn a_damaged_head_keeps_what_git_said() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    fs::write(r.path(".git/shallow"), "junk\n").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let e = refused(&[], &r.dir, home.path());
+    assert_eq!(e["code"], "invalid_revision", "{e}");
+    let message = e["message"].as_str().unwrap();
+    assert!(message.contains("bad shallow line"), "{e}");
+}
+
+/// The loose ref `a` hides the packed `a/b` from the lookup, not from the listing.
+#[test]
+fn a_listed_branch_below_an_existing_branch_is_not_unborn() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    let head = r.commit_all("base");
+    r.write(
+        ".git/packed-refs",
+        &format!("# pack-refs with: peeled fully-peeled sorted \n{head} refs/heads/a/b\n"),
+    );
+    r.git(&["symbolic-ref", "HEAD", "refs/heads/a/b"]);
+    r.write(".git/refs/heads/a", &format!("{head}\n"));
+    let home = tempfile::tempdir().unwrap();
+    let e = refused(&[], &r.dir, home.path());
+    assert_eq!(e["code"], "invalid_revision", "{e}");
 }

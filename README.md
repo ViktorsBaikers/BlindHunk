@@ -95,15 +95,16 @@ Options that exclude each other exit 3 `conflicting_arguments`. Outside a Git wo
 without git 2.44 or newer they exit 3 `git_failed` with a message that names the selection.
 
 A skip-worktree file that is on disk is read from disk; its index entry counts only when the file is absent. Parents
-come from the commit objects only: grafts and the commit graph are ignored. In a shallow clone a selection whose
-parent or merge base cannot be proven from the history at hand exits 3 `shallow_history`. `core.ignoreCase` has no
-effect where the file system tells case apart.
+come from the commit objects only: grafts and the commit graph are ignored. In a shallow clone a first parent that is
+not held, and a merge base that is neither of the two compared commits and could have a better one hidden beyond the
+cut, exit 3 `shallow_history`, as does a revision that searches history (`:/text`, `^{/text}`). `core.ignoreCase` has
+no effect where the file system tells case apart.
 
 HEAD counts as unborn only when the branch it names does not exist; a branch ref that is damaged, or that names a
 missing or unreadable commit, exits 3 `invalid_revision`.
 
-The repository is the one of the `.git` entry found by walking up from PATH (an empty `.git` directory is skipped, as
-git skips it). One that git does not accept as a work tree (a missing or damaged `HEAD` file, no `objects` or `refs`,
+The repository is the one of the `.git` entry found by walking up from PATH, on the same file system (an empty `.git`
+directory is skipped, as git skips it). A PATH inside `.git` exits 3 `git_failed`. One that git does not accept as a work tree (a missing or damaged `HEAD` file, no `objects` or `refs`,
 `core.bare`, a `.git` file whose target is gone) exits 3 `git_failed` and is never listed as a plain directory. A
 `core.worktree` that points elsewhere exits 3 `git_failed` too; submodules and linked worktrees work. A `.git` file or
 a `commondir` file may name a repository elsewhere, as linked worktrees and separate git directories do: the base side
@@ -154,14 +155,14 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `invalid_replay` | 3 | The `--replay` file is unreadable, over 16 MiB, not JSON, `schema_version` is not 1, or it is not a report v1 |
 | `output_exists` | 3 | The `--output` path already exists (even as a dangling symlink); its bytes stay unchanged |
 | `io_error` | 3 | Writing the report failed (missing directory, permissions, closed disk), or the `snapshot` PATH cannot be read |
-| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit, or HEAD is damaged or names a missing or unreadable one |
+| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit, or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said) |
 | `missing_merge_base` | 3 | `snapshot --merge-base` found no common ancestor of the two revisions |
-| `shallow_history` | 3 | A revision or merge base is missing because the clone is shallow |
+| `shallow_history` | 3 | The clone is shallow and a revision, parent or merge base is missing or cannot be proven, or a revision searches history |
 | `unknown_task_start` | 3 | `snapshot --task-start` names an ID that was never captured for this worktree |
 | `ambiguous_root` | 3 | A root alias matches more than one stored root; `details.root_ids` lists them |
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait; retryable |
-| `git_failed` | 3 | A `git` run of `snapshot` timed out (120 s), failed or broke the plumbing output format; the work tree root is not the directory that holds `.git`; or a revision or task start selection found no git 2.44 or newer. Other selections without it (older git would lazily fetch from a partial-clone remote) are not an error: exit 2, `comparison.reason` `git unavailable` |
+| `git_failed` | 3 | A `git` run of `snapshot` timed out (120 s), was killed, failed or broke the plumbing output format; git does not accept the `.git` found (a damaged `HEAD` file included), or PATH is inside it; the checkout belongs to another user; the work tree root is not the directory that holds `.git`; or a revision or task start selection found no git 2.44 or newer. Other selections without it (older git would lazily fetch from a partial-clone remote) are not an error: exit 2, `comparison.reason` `git unavailable` |
 | `tier_not_applicable` | 3 | `--tier` with the native runtime: ``add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo`` |
 
 ## Local store
@@ -178,7 +179,8 @@ bytes of that file and `.git/index` stay the same.)
 
 `demo --fixture-dir` stores each executed cell that passed or failed and reuses it while its inputs are unchanged; the
 text report says how many cells were reused and executed, and when the cache was unavailable. A cell whose result holds a URL with a
-user name or password (also without a scheme, with escaped slashes or cut off before the `@`) is not stored: it runs again each time, with reason `url_userinfo`. From the command line only native runs
+user name or password (`//user@host`, with or without a scheme or escaped slashes, or a host part cut off with `...`
+or `…`) is not stored: it runs again each time, with reason `url_userinfo`. From the command line only native runs
 use the cache. For pytest and Vitest the cache identity lists installed packages by name and version (Vitest: the lock
 file), so a package edited without a version change is not noticed.
 

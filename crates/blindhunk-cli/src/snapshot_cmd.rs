@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use blindhunk_repo::classify::Class;
-use blindhunk_repo::git::{Git, GitError};
+use blindhunk_repo::git::{DotGitFault, Git, GitError};
 use blindhunk_repo::record::{ComparisonReason, SelectionMode, SnapshotRecord};
 use blindhunk_repo::snapshot::{self, Query, Refusal, Selection, SnapshotError};
 use blindhunk_repo::store::{Location, Store, StoreError};
@@ -18,8 +18,8 @@ use crate::render::{cell, write_report};
 impl From<Refusal> for CliError {
     fn from(r: Refusal) -> Self {
         let remedy = match &r {
-            Refusal::DamagedHead => Some(
-                "run `git fsck` in the repository and repair the HEAD file or the branch ref it names, then rerun `blindhunk snapshot`",
+            Refusal::DamagedHead(_) => Some(
+                "run `git fsck` in the repository and repair the HEAD file, the branch ref or the file git names, then rerun `blindhunk snapshot`",
             ),
             // The list it names is empty: say what fills it.
             Refusal::UnknownTaskStart { known, .. } if known.is_empty() => Some(
@@ -36,7 +36,7 @@ impl From<Refusal> for CliError {
             Refusal::InvalidRevision(rev) => {
                 (ErrorCode::InvalidRevision, Some(json!({"revision": rev})))
             }
-            Refusal::DamagedHead => (
+            Refusal::DamagedHead(_) => (
                 ErrorCode::InvalidRevision,
                 Some(json!({"revision": "HEAD"})),
             ),
@@ -88,9 +88,25 @@ impl From<SnapshotError> for CliError {
 /// failure, takes the general one.
 fn git_remedy(e: &GitError) -> Option<&'static str> {
     match e {
-        GitError::UnusableDotGit { .. } => Some(
-            "repair or remove the `.git` named in the message (use a newer git if it does not know the repository format), then rerun `blindhunk snapshot`",
-        ),
+        // A `.git` may hold the only copy of a history: no remedy gives it up.
+        GitError::UnusableDotGit { fault, .. } => Some(match fault {
+            DotGitFault::Bare => {
+                "run blindhunk in a linked worktree of this repository (`git worktree list` shows them), or, if the directory is meant to be its work tree, unset the flag with `git config core.bare false`"
+            }
+            DotGitFault::NoWorkTree => {
+                "unset it with `git config --file <that config file> --unset core.worktree` (plain `git config` fails while it names nothing), then rerun `blindhunk snapshot`"
+            }
+            DotGitFault::TargetGone => {
+                "restore the directory that the `.git` named in the message points to, or run `git worktree repair` in the main repository, then rerun `blindhunk snapshot`"
+            }
+            DotGitFault::Unreadable => {
+                "make the `.git` named in the message readable by the user who runs blindhunk, then rerun `blindhunk snapshot`"
+            }
+            DotGitFault::Inside => "run `blindhunk snapshot` on a directory of the work tree",
+            DotGitFault::Other => {
+                "check `HEAD`, `objects`, `refs` and `config` of the repository named in the message and run `git fsck` there (use a newer git if it does not know the repository format), then rerun `blindhunk snapshot`"
+            }
+        }),
         GitError::ForeignWorkTree(_) => Some(
             "unset `core.worktree` (`git config --unset core.worktree`) in that repository, then rerun `blindhunk snapshot`",
         ),
