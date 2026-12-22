@@ -193,10 +193,11 @@ A run that does not exit by itself is inconclusive, never a pass or a fail:
 | a result file that cannot be trusted: not well formed, over 16777216 bytes, a DTD, a JUnit tag with over 64 attributes or an `xmlns` name; a repeated JSON key; a wrong probe result count; probe or version probe stdout that is not UTF-8; a probe value nested deeper than 100 levels; a probe report over 4 MiB once indented | `malformed_output` | `remedy` |
 | a result file that was not collected (a symlink or another file that is not regular); a missing report, or one that contradicts itself or the exit code; probe stdout that is not JSON; a pytest or Vitest run that stopped before it ran every test | `protocol` | `remedy` |
 
-pytest stopped early when, at exit 0 or 1, a test case has no name or an output line starts with `!`: `pytest.exit`,
-`-x`, `--maxfail` and `session.shouldfail` print one. A test that prints such a line itself makes its run
-inconclusive. `session.shouldstop` ends pytest with exit 2, which is `collection`. Vitest stopped early when a test is
-`pending`, as after `bail`; a lost test worker is `non_assertion_failure`.
+pytest stopped early when, at exit 0 or 1, a test case has no name, or a line of its output starts with `!` after the
+last "short test summary info" heading (anywhere when there is none): `pytest.exit`, `-x`, `--maxfail` and
+`session.shouldfail` print one. pytest shows the captured output of a failed test before that heading, so what such a
+test prints changes nothing. `session.shouldstop` ends pytest with exit 2, which is `collection`. Vitest stopped early
+when a test is `pending`, as after `bail`; a lost test worker is `non_assertion_failure`.
 
 A process record that cannot be read, or output not read to its end, ends a run as `budget_unobservable`.
 
@@ -262,7 +263,15 @@ What a warning on stderr or an entry in `run.execution.residual_risks` asks of y
   a run that would have ended `Exited` or `Signaled` ends in an error instead, and when a container cannot be removed,
   a refused run and one with an unmeasured cap become `internal` too;
 - a journal file of an unknown version, or one that is not this user's alone to write, is left alone: inspect it and
-  delete it yourself.
+  delete it yourself;
+- `written on another machine, which has to recover it; left alone`: run one of the two commands on that machine. A
+  machine whose `/etc/machine-id` changes at each boot keeps its old entries with this warning: remove what they left
+  yourself, then delete the journal file that the warning names;
+- `its container is on the Docker daemon "…", not on this one ("…"); point DOCKER_HOST or the docker context at it and
+  run again`: do that, so that the next start reaches the daemon that has the container. If that daemon is gone for
+  good, delete the named journal file;
+- `cannot tell which Docker daemon this is (…); start Docker daemon "…" or point DOCKER_HOST at it and run again`:
+  start that daemon, or point `DOCKER_HOST` at it, and run again.
 
 Limits:
 
@@ -290,10 +299,9 @@ Recorded in `run.execution.residual_risks` for `trusted-local`:
 - a descendant whose parent exited before it was journaled can survive a crash;
 - polled caps may overshoot by one poll interval before the kill;
 - a scratch tree deeper than 128 levels cannot be measured and ends the run as `budget_unobservable`;
-- code that sets out to can leave a process running after the run on any host, for example through systemd, cron or
-  Docker;
-- on a host whose `/proc` is mounted with `hidepid`, a process that is or becomes non-dumpable can also escape the
-  limits and outlive the run. The run states this risk.
+- code that sets out to can leave a process running after the run, for example through systemd, cron or Docker;
+- only on a host whose `/proc` is mounted with `hidepid`: "/proc hides processes on this host (hidepid), so a process
+  that is or becomes non-dumpable can escape the limits and outlive the run".
 
 A process of a `trusted-local` run that is known to survive is named as `left behind: process <pid> …`. It makes the
 run an error only if the run ended by itself; a timeout, a cancel or a cap keeps its own cause beside that note. No
@@ -303,7 +311,13 @@ later start ends that process, so end the named pid yourself.
 the container's cgroup file, so every isolated run ends `budget_unobservable`. To fix that, mount `/proc` with a
 `gid=` option for a group that you are in, or without `hidepid`.
 
-For `isolated`: the host kernel is shared, so this is not a hostile multi-tenant sandbox.
+Recorded for `isolated`:
+
+- the host kernel is shared, so this is not a hostile multi-tenant sandbox;
+- code that lowers its core limit to 0 can start a piped core_pattern helper on the host, which decides itself whether
+  it stores the dump.
+
+Both tiers set a core limit of 1 byte, the value at which the kernel does not even start a piped `core_pattern` helper.
 
 Recovery also leaves behind:
 

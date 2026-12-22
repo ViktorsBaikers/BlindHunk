@@ -523,14 +523,17 @@ mod imp {
         runner::note_omitted(obs);
         // An early stop drops the tests pytest had not reached. pytest names it on a `!` line
         // (`pytest.exit`, `-x`, `--maxfail`, `session.shouldfail`), and `pytest.exit` in a test
-        // leaves a nameless case. A test that prints such a line only makes its run inconclusive.
-        // Output past the cap, or not read to its end, ends the run inconclusive before this, so
-        // the line is never lost unnoticed.
-        let stopped = nameless || outcome.stdout.lines().any(|l| l.starts_with('!'));
+        // leaves a nameless case. Captured output comes before the last summary heading, so only
+        // what follows it is read. Output past the cap, or not read to its end, ends the run
+        // inconclusive before this, so the line is never lost unnoticed.
+        let heading =
+            |l: &str| l.starts_with('=') && l.trim_matches('=') == " short test summary info ";
+        let mut tail = outcome.stdout.lines().rev().take_while(|l| !heading(l));
+        let stopped = nameless || tail.any(|l| l.starts_with('!'));
         if errored {
             Some(ErrorClass::Collection)
         } else if stopped {
-            obs.remedy = Some("pytest stopped before it ran every test (`pytest.exit`, `-x`, `--maxfail`, `session.shouldfail` or a printed line that starts with `!`); remove that and rerun".into());
+            obs.remedy = Some("pytest stopped before it ran every test (`pytest.exit`, `-x`, `--maxfail`, `session.shouldfail` or a line of output that starts with `!`); remove that and rerun".into());
             Some(ErrorClass::Protocol)
         } else if outcome.exit.code == Some(0) && obs.tests_failed > 0 {
             Some(ErrorClass::Protocol)

@@ -549,25 +549,29 @@ fn an_early_stop_of_pytest_is_never_conclusive() {
         let obs = run_custom(&format!(
             "import pytest\nfrom _pytest.outcomes import Exit\n\n\nclass Mine(Exit):\n    pass\n\n\ndef test_a():\n    assert {first}\n\n\ndef test_b(request):\n    {stop}\n\n\ndef test_c():\n    assert True\n"
         ));
-        assert_eq!(obs.status, CheckStatus::Inconclusive, "{stop}");
-        obs.error_class
+        (obs.status, obs.error_class)
     };
+    let early = |class| (CheckStatus::Inconclusive, Some(class));
+    // pytest shows captured output before its summary heading; only its own lines come after.
+    let heading = "print(\"=== short test summary info ===\")";
     for stop in [
         "pytest.exit(\"x\", returncode=1)",
         "raise Mine(\"x\", returncode=1)",
         "request.session.shouldfail = \"enough\"",
         // What `-x` and `--maxfail` set.
         "request.config.option.maxfail = 1\n    assert 0",
-        // A test that prints such a line gains nothing: the failure is not conclusive either.
-        "print(\"!!! stopped !!!\")\n    assert 0",
+        &format!("{heading}\n    pytest.exit(\"x\", returncode=1)"),
+        &format!("{heading}\n    request.session.shouldfail = \"enough\"\n    assert 0"),
     ] {
-        assert_eq!(run("0 == 1", stop), Some(ErrorClass::Protocol), "{stop}");
+        assert_eq!(run("0 == 1", stop), early(ErrorClass::Protocol), "{stop}");
     }
     let own = run("0 == 0", "raise Mine(\"x\", returncode=0)");
-    assert_eq!(own, Some(ErrorClass::Protocol));
+    assert_eq!(own, early(ErrorClass::Protocol));
     // pytest ends this one with exit 2.
     let stopped = run("0 == 1", "request.session.shouldstop = \"enough\"");
-    assert_eq!(stopped, Some(ErrorClass::Collection));
+    assert_eq!(stopped, early(ErrorClass::Collection));
+    let printed = run("0 == 1", "print(\"!!! warning\")\n    assert 0");
+    assert_eq!(printed, (CheckStatus::Fail, None));
 }
 
 #[test]

@@ -22,8 +22,10 @@ pub const TRUSTED_LOCAL_RISKS: [&str; 5] = [
 ];
 /// Added to the risks of a trusted-local run where `/proc` hides processes, or may.
 pub const HIDEPID_RISK: &str = "/proc hides processes on this host (hidepid), so a process that is or becomes non-dumpable can escape the limits and outlive the run";
-pub const ISOLATED_RISKS: [&str; 1] =
-    ["the host kernel is shared, so this is not a hostile multi-tenant sandbox"];
+pub const ISOLATED_RISKS: [&str; 2] = [
+    "the host kernel is shared, so this is not a hostile multi-tenant sandbox",
+    "code that lowers its core limit to 0 can start a piped core_pattern helper on the host, which decides itself whether it stores the dump",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cap {
