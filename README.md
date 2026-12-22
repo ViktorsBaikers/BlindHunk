@@ -95,21 +95,22 @@ Options that exclude each other exit 3 `conflicting_arguments`. Outside a Git wo
 without git 2.44 or newer they exit 3 `git_failed` with a message that names the selection.
 
 A skip-worktree file that is on disk is read from disk; its index entry counts only when the file is absent. Parents
-come from the commit objects only: grafts and the commit graph are ignored. In a shallow clone a first parent that is
-not held, and a merge base that is neither of the two compared commits and could have a better one hidden beyond the
-cut, exit 3 `shallow_history`, as does a revision that searches history (`:/text`, `^{/text}`). `core.ignoreCase` has
-no effect where the file system tells case apart.
+are as git reads them from the commits themselves: grafts and the commit graph are ignored. In a shallow clone these
+exit 3 `shallow_history`: a first parent that is not held; a missing merge base; a merge base that is neither of the two
+compared commits and could have a better one hidden beyond the cut; and a revision that searches history (`:/text`,
+`^{/text}`). `core.ignoreCase` has no effect where the file system tells case apart.
 
 HEAD counts as unborn only when the branch it names does not exist; a branch ref that is damaged, or that names a
 missing or unreadable commit, exits 3 `invalid_revision`.
 
 The repository is the one of the `.git` entry found by walking up from PATH, on the same file system (an empty `.git`
-directory is skipped, as git skips it). A PATH inside `.git` exits 3 `git_failed`. One that git does not accept as a work tree (a missing or damaged `HEAD` file, no `objects` or `refs`,
-`core.bare`, a `.git` file whose target is gone) exits 3 `git_failed` and is never listed as a plain directory. A
-`core.worktree` that points elsewhere exits 3 `git_failed` too; submodules and linked worktrees work. A `.git` file or
-a `commondir` file may name a repository elsewhere, as linked worktrees and separate git directories do: the base side
-and the root ID then come from that repository, while the files still come from the requested tree. An alternates list
-supplies objects only. The other accepted limits are listed in
+directory is skipped, as git skips it). An entry that git does not accept as a work tree (a missing or damaged `HEAD`
+file, no `objects` or `refs`, `core.bare`, a `.git` file whose target is gone), one that cannot be read and a symbolic
+link to a `.git` file exit 3 `git_failed`; such a directory is never listed as a plain one. A `core.worktree` that
+points elsewhere exits 3 `git_failed` too, as does a PATH inside `.git`; submodules and linked worktrees work. A `.git`
+file or a `commondir` file may name a repository elsewhere, as linked worktrees and separate git directories do: the
+base side and the root ID then come from that repository, while the files still come from the requested tree. An
+alternates list supplies objects only. The other accepted limits are listed in
 [docs/snapshot-record.md](docs/snapshot-record.md#accepted-limits).
 
 blindhunk does not read the user's or the system's git configuration, so a `safe.directory` set there has no effect:
@@ -155,7 +156,7 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `invalid_replay` | 3 | The `--replay` file is unreadable, over 16 MiB, not JSON, `schema_version` is not 1, or it is not a report v1 |
 | `output_exists` | 3 | The `--output` path already exists (even as a dangling symlink); its bytes stay unchanged |
 | `io_error` | 3 | Writing the report failed (missing directory, permissions, closed disk), or the `snapshot` PATH cannot be read |
-| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit, or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said) |
+| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit, or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said, when it said anything) |
 | `missing_merge_base` | 3 | `snapshot --merge-base` found no common ancestor of the two revisions |
 | `shallow_history` | 3 | The clone is shallow and a revision, parent or merge base is missing or cannot be proven, or a revision searches history |
 | `unknown_task_start` | 3 | `snapshot --task-start` names an ID that was never captured for this worktree |
@@ -178,11 +179,12 @@ absolute path (a relative value is a `store_error` that quotes it). Without it t
 bytes of that file and `.git/index` stay the same.)
 
 `demo --fixture-dir` stores each executed cell that passed or failed and reuses it while its inputs are unchanged; the
-text report says how many cells were reused and executed, and when the cache was unavailable. A cell whose result holds a URL with a
-user name or password (`//user@host`, with or without a scheme or escaped slashes, or a host part cut off with `...`
-or `…`) is not stored: it runs again each time, with reason `url_userinfo`. From the command line only native runs
-use the cache. For pytest and Vitest the cache identity lists installed packages by name and version (Vitest: the lock
-file), so a package edited without a version change is not noticed.
+text report says how many cells were reused and executed, and when the cache was unavailable. A cell whose result
+holds a URL with a user name or password (`//user@host`, with or without a scheme or escaped slashes, or a cut mark
+`...`, `…` or `[N chars]` in the host part or before an `@`) is not stored: it runs again each time, with reason
+`url_userinfo`. From the command line only native runs use the cache. For pytest and Vitest the cache identity lists
+installed packages by name and version (Vitest: the lock file), so a package edited without a version change is not
+noticed.
 
 `blindhunk cache stats` prints the data and cache directories and, for each root with a cache database, its entries,
 bytes and oldest and newest use (text times are RFC 3339 UTC). `cache prune` lists the entries unused for more than

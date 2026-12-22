@@ -1,7 +1,7 @@
 //! Snapshot resolution: plain directories, and a Git work tree or index against HEAD.
 
 use crate::classify::classify;
-use crate::git::{Git, GitError};
+use crate::git::{Git, GitError, read_regular};
 use crate::identity::{self, Content, FileEntry, root_id, worktree_id};
 use crate::record::{
     CLASSIFICATION_VERSION, Comparison, ComparisonReason, ComparisonStatus, Dirty, Entry,
@@ -15,8 +15,7 @@ use changes::ChangeSet;
 use side::Side as Files;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -301,12 +300,9 @@ fn merge_base_is_certain(
     b: &str,
     base: &str,
 ) -> Result<bool, SnapshotError> {
-    let mut list = Vec::new();
-    let read = File::open(common.join("shallow"))
-        .and_then(|f| f.take(MAX_SHALLOW_BYTES + 1).read_to_end(&mut list));
-    if read.is_err() || list.len() as u64 > MAX_SHALLOW_BYTES {
+    let Ok(Some(list)) = read_regular(&common.join("shallow"), MAX_SHALLOW_BYTES, 0) else {
         return Ok(false);
-    }
+    };
     // Git reads with `fgets` into 1024 bytes: a longer line holds further entries.
     let cut: HashSet<Vec<u8>> = list
         .split(|byte| *byte == b'\n')
@@ -703,7 +699,8 @@ pub fn resolve(
     let Some(query) = query else {
         return directory(root, ComparisonReason::NotAGitRepository, &Query::default());
     };
-    match (git_snapshot(&root, &query, store)?, query.git_only_flag()) {
+    // Git is asked from the path as given, where a link into a `.git` still shows.
+    match (git_snapshot(dir, &query, store)?, query.git_only_flag()) {
         (Ok(snapshot), _) => Ok(snapshot),
         // Never answer a revision or task-start request from a plain directory.
         (Err(reason), Some(flag)) => Err(match reason {

@@ -177,12 +177,14 @@ impl ErrorCode {
             }
             Self::IoError => "check that the path exists and is writable",
             Self::InvalidRevision => {
-                "check the spelling of the revision, then run `git fetch --all --tags` if it is a remote revision"
+                "check the spelling of the revision, then run `git fetch --no-prune --all --tags` if it is a remote revision"
             }
             Self::MissingMergeBase => {
                 "compare two explicit revisions with `blindhunk snapshot --base <A> --head <B>`"
             }
-            Self::ShallowHistory => "fetch the missing history with `git fetch --unshallow`",
+            Self::ShallowHistory => {
+                "fetch the missing history with `git fetch --no-prune --unshallow`"
+            }
             Self::UnknownTaskStart => "pick one of the IDs in `details.task_start_ids`",
             Self::AmbiguousRoot => "pass a full root ID from `details.root_ids`",
             Self::StoreError => "fix the store path or file named in the message, then rerun",
@@ -190,7 +192,7 @@ impl ErrorCode {
                 "retry when the other blindhunk process using the store has finished"
             }
             Self::GitFailed => {
-                "check that `git --version` reports 2.44 or newer, then rerun; see `blindhunk snapshot --help`"
+                "fix the `git` failure named in the message; if it names none, check that `git --version` reports 2.44 or newer; then rerun, and see `blindhunk snapshot --help`"
             }
             Self::TierNotApplicable => {
                 "add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo"

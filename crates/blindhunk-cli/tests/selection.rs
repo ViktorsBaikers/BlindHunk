@@ -356,7 +356,7 @@ fn refusals_exit_three_with_remedy_and_no_snapshot() {
     assert_refusal(
         &e,
         "invalid_revision",
-        "check the spelling of the revision, then run `git fetch --all --tags` if it is a remote revision",
+        "check the spelling of the revision, then run `git fetch --no-prune --all --tags` if it is a remote revision",
     );
     assert!(
         e["message"].as_str().unwrap().contains("no-such-rev"),
@@ -368,10 +368,10 @@ fn refusals_exit_three_with_remedy_and_no_snapshot() {
         &f.repo.dir,
         &home,
     );
-    assert_refusal(&e, "invalid_revision", "git fetch --all --tags");
+    assert_refusal(&e, "invalid_revision", "git fetch --no-prune --all --tags");
     // A tree is not a commit.
     let e = refused(&["--commit", "main^{tree}"], &f.repo.dir, &home);
-    assert_refusal(&e, "invalid_revision", "git fetch --all --tags");
+    assert_refusal(&e, "invalid_revision", "git fetch --no-prune --all --tags");
 
     // Unrelated histories have no merge base and no fallback base.
     let u = unrelated();
@@ -404,12 +404,12 @@ fn refusals_exit_three_with_remedy_and_no_snapshot() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let e = refused(&["--base", &f.a], &clone, &home);
-    assert_refusal(&e, "shallow_history", "git fetch --unshallow");
+    assert_refusal(&e, "shallow_history", "git fetch --no-prune --unshallow");
     let e = refused(&["--commit", &f.a], &clone, &home);
-    assert_refusal(&e, "shallow_history", "git fetch --unshallow");
+    assert_refusal(&e, "shallow_history", "git fetch --no-prune --unshallow");
     // The grafted tip looks like a root commit, but its parents were cut off: no empty base.
     let e = refused(&["--commit", "HEAD"], &clone, &home);
-    assert_refusal(&e, "shallow_history", "git fetch --unshallow");
+    assert_refusal(&e, "shallow_history", "git fetch --no-prune --unshallow");
     // Both tips resolve, their common ancestor was cut off: shallow history, not "no merge base".
     let wide = f.repo.tmp.path().join("wide");
     let out = f
@@ -432,7 +432,7 @@ fn refusals_exit_three_with_remedy_and_no_snapshot() {
         &wide,
         &home,
     );
-    assert_refusal(&e, "shallow_history", "git fetch --unshallow");
+    assert_refusal(&e, "shallow_history", "git fetch --no-prune --unshallow");
     // The same revision in a full repository is not a shallow-history problem.
     assert!(ok_json_env(&["--base", &f.a], &f.repo.dir, &home)["entries"].is_array());
 
@@ -1045,8 +1045,12 @@ fn a_merge_base_that_is_one_of_the_compared_commits_is_certain() {
     }
     r.git(&["checkout", "-q", "-b", "pr", "main"]);
     r.git(&["merge", "-q", "--no-ff", "-m", "pr", "feat"]);
+    let cut_off = r.git(&["rev-parse", "feat~1"]);
     let ci = r.tmp.path().join("ci");
     clone_of(&r, &ci, &["--depth", "2", "--no-single-branch"]);
+    // Without a boundary above the merge base there would be nothing to prove.
+    let shallow = fs::read_to_string(ci.join(".git/shallow")).unwrap();
+    assert!(shallow.contains(&cut_off), "{shallow}");
     let home = tempfile::tempdir().unwrap();
     for args in [
         &["--base", "origin/main", "--merge-base"][..],
@@ -1081,42 +1085,97 @@ fn a_revision_that_searches_history_is_refused_in_a_shallow_clone() {
     }
 }
 
-/// Git takes a parent only from the line right after `tree`.
+/// The base of `--commit` is what `git rev-parse C^` gives in a full clone, for every shape of a
+/// commit object.
 #[test]
 fn the_first_parent_is_the_one_git_reads() {
-    let r = GitRepo::new();
-    r.write("a.txt", "a\n");
-    let other = r.commit_all("base");
-    let tree = r.git(&["rev-parse", "HEAD^{tree}"]);
-    let who = "author t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\n";
-    let commit = |name: &str, text: String| {
-        r.write(name, &text);
-        r.git(&["hash-object", "-t", "commit", "-w", "--literally", name])
-    };
     let home = tempfile::tempdir().unwrap();
-    for (name, text) in [
-        ("message", format!("tree {tree}\n{who}\nparent {other}\n")),
-        ("header", format!("tree {tree}\n{who}parent {other}\n\nm\n")),
-    ] {
-        let c = commit(name, text);
-        let git = r
-            .command()
-            .args(["rev-parse", "--verify", "--quiet", &format!("{c}^")])
-            .output()
-            .unwrap();
-        assert!(!git.status.success(), "{name}: git sees a root commit");
-        let v = ok_json_env(&["--commit", &c], &r.dir, home.path());
-        assert!(v["selection"]["base"].is_null(), "{name}: {v}");
-    }
-    // Where a parent belongs, anything but an object ID is damage, never a name to resolve. Git
-    // refuses to read such a commit, except when the line is too near the end for it to look.
-    for bad in ["main", &other[..12]] {
-        let c = commit("bad", format!("tree {tree}\nparent {bad}\n{who}\nm\n"));
-        let e = refused(&["--commit", &c], &r.dir, home.path());
-        assert_eq!(e["code"], "invalid_revision", "{bad}: {e}");
-        let c = commit("short", format!("tree {tree}\nparent {bad}\n"));
-        let e = refused(&["--commit", &c], &r.dir, home.path());
-        assert_eq!(e["code"], "git_failed", "{bad}: {e}");
+    for format in ["sha1", "sha256"] {
+        let r = GitRepo::new();
+        fs::remove_dir_all(r.path(".git")).unwrap();
+        r.git(&[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            &format!("--object-format={format}"),
+        ]);
+        r.write("a.txt", "a\n");
+        let other = r.commit_all("base");
+        r.write("a.txt", "b\n");
+        r.commit_all("next");
+        let tree = r.git(&["rev-parse", "HEAD^{tree}"]);
+        let who = "author t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\n";
+        let commit = |text: String| {
+            r.write(".git/made", &text);
+            r.git(&[
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                "--literally",
+                ".git/made",
+            ])
+        };
+        // 40 digits are a whole ID in one format and an abbreviation in the other.
+        let cut = &other[..40];
+        let cases = [
+            ("root", other.clone()),
+            ("child", r.git(&["rev-parse", "HEAD"])),
+            (
+                "message",
+                commit(format!("tree {tree}\n{who}\nparent {other}\n")),
+            ),
+            (
+                "header",
+                commit(format!("tree {tree}\n{who}parent {other}\n\nm\n")),
+            ),
+            (
+                "upper case",
+                commit(format!(
+                    "tree {tree}\nparent {}\n{who}\nm\n",
+                    other.to_uppercase()
+                )),
+            ),
+            ("no newline", commit(format!("tree {tree}\nparent {other}"))),
+            ("40 digits", commit(format!("tree {tree}\nparent {cut}\n"))),
+            ("short name", commit(format!("tree {tree}\nparent main\n"))),
+            (
+                "name",
+                commit(format!("tree {tree}\nparent main\n{who}\nm\n")),
+            ),
+            (
+                "abbreviation",
+                commit(format!("tree {tree}\nparent {}\n{who}\nm\n", &other[..12])),
+            ),
+        ];
+        let git = |rev: String| {
+            let out = r
+                .command()
+                .args(["rev-parse", "--verify", "--quiet", &rev])
+                .output()
+                .unwrap();
+            let id = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+            out.status.success().then_some(id)
+        };
+        for (name, c) in cases {
+            // A commit Git will not read is no revision.
+            if git(format!("{c}^{{commit}}")).is_none() {
+                assert!(!["upper case", "no newline", "short name"].contains(&name));
+                let e = refused(&["--commit", &c], &r.dir, home.path());
+                assert_eq!(e["code"], "invalid_revision", "{format} {name}: {e}");
+                continue;
+            }
+            let v = ok_json_env(&["--commit", &c], &r.dir, home.path());
+            let base = v["selection"]["base"]["commit"].as_str();
+            let expected = git(format!("{c}^"));
+            assert_eq!(base, expected.as_deref(), "{format} {name}: {v}");
+        }
+        // Behind the cut of a shallow clone the parent is named and not held.
+        let clone = r.tmp.path().join("clone");
+        clone_of(&r, &clone, &["--depth", "1"]);
+        let e = refused(&["--commit", "HEAD"], &clone, home.path());
+        assert_eq!(e["code"], "shallow_history", "{format}: {e}");
     }
 }
 
@@ -1126,7 +1185,12 @@ fn a_head_lookup_cut_off_by_a_signal_is_not_a_damaged_head() {
     r.write("a.txt", "a\n");
     r.commit_all("base");
     let home = tempfile::tempdir().unwrap();
-    for lookup in ["*'HEAD^{commit}'*", "*symbolic-ref*"] {
+    for lookup in [
+        "*'HEAD^{commit}'*",
+        "*symbolic-ref*",
+        "*--resolve-git-dir*",
+        "*--show-toplevel*",
+    ] {
         // The second lookup runs only after the first found no commit.
         let first = if lookup == "*symbolic-ref*" {
             "*'HEAD^{commit}'*) exit 1;; "

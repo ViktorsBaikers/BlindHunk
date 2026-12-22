@@ -432,7 +432,7 @@ const NEW_CODES: [(&str, u8, &str); 7] = [
     (
         "invalid_revision",
         3,
-        "check the spelling of the revision, then run `git fetch --all --tags` if it is a remote revision",
+        "check the spelling of the revision, then run `git fetch --no-prune --all --tags` if it is a remote revision",
     ),
     (
         "missing_merge_base",
@@ -442,7 +442,7 @@ const NEW_CODES: [(&str, u8, &str); 7] = [
     (
         "shallow_history",
         3,
-        "fetch the missing history with `git fetch --unshallow`",
+        "fetch the missing history with `git fetch --no-prune --unshallow`",
     ),
     (
         "unknown_task_start",

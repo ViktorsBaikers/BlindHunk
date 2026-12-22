@@ -68,8 +68,8 @@ keeps their LFS and generated marks. A task start stores both marks, so a base r
 without them still loads.
 
 A file flagged skip-worktree is read from disk when it is there; its index entry counts only when it is absent. Parents
-come from the commit objects only: grafts and the commit graph are ignored, and `--commit` reads the first parent from
-the commit itself: the line directly after `tree`, as git parses it. In a shallow clone, these are refused with
+are as git reads them from the commits themselves: grafts and the commit graph are ignored, and `--commit` takes git's
+`<commit>^1` with no shallow boundary. In a shallow clone, these are refused with
 `shallow_history`: a first parent that the repository does not hold; a missing merge base; a merge base that is neither
 of the two compared commits and has a shallow boundary above it, where a better one could be hidden (this may refuse an
 answer that is right); and a revision that searches history (`:/text`, `^{/text}`).
@@ -106,9 +106,10 @@ from readable to unreadable changes the identity.
 `BH-WT-` and the same for another. A plain directory uses its own path for both. A Git record uses the Git common
 directory for `root_id`, so linked worktrees share it, and the top level of the work tree for `worktree_id` and
 `root_alias`. The top level is the nearest directory at or above the requested one, on the same file system, that has a
-`.git` entry (an empty `.git` directory is skipped, as Git skips it); a request inside that `.git` is refused. Git, with
-its ownership check, must report the same directory, and is then told both paths. An entry that Git does not accept as a
-work tree (a missing or damaged `HEAD` file, no `objects` or `refs`, `core.bare`, a `.git` file whose target is gone)
+`.git` entry (an empty `.git` directory is skipped, as Git skips it); a request inside a `.git`, also one reached
+through a symbolic link or a mount, is refused. Git, with its ownership check, must report the same directory, and is
+then told both paths. An entry that Git does not accept as a work tree (a missing or damaged `HEAD` file, no `objects`
+or `refs`, `core.bare`, a `.git` file whose target is gone), one that cannot be read, a symbolic link to a `.git` file
 and a `core.worktree` that points elsewhere are refused
 with `git_failed`. Both IDs are stable across runs.
 **Moving or renaming a directory or repository changes the paths and therefore the IDs**; data stored under the old ID
@@ -120,11 +121,16 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
 - A `.git` file or a `commondir` file may name a repository elsewhere, because linked worktrees and separate git
   directories work that way: the base side and the root ID then come from that repository, while the files still come
   from the requested tree. Alternates supply objects only.
-- Symbolic links inside `.git` or in place of it may name a repository elsewhere, as `.git` files do.
+- Symbolic links inside `.git`, or a `.git` that is a link to a directory, may name a repository elsewhere, as `.git`
+  files do.
 - A bare hub (`.git` naming a bare repository) is refused at the hub and works in its worktrees.
 - A `.git` that is unreadable, or holds something that is no repository, refuses the plain directories below it.
 - A bare repository inside a work tree is seen as part of that work tree.
-- A URL cut in the middle is not recognised as holding userinfo.
+- A URL cut in the middle without a mark (`...`, `…`, `[N chars]`) is not recognised as holding userinfo.
+- In a shallow clone an abbreviated ID (also in `name-n-g<id>`) can be unique although the full history has another
+  match, and a name can be a branch where the full clone also has a tag of that name.
+- `:/text` does not resolve; use `^{/text}`.
+- With a forced tag refspec any fetch, the suggested ones included, overwrites local tags.
 - An object stored under a false ID is believed, as by Git itself.
 - A branch that Git itself reports as missing after damage (an emptied `packed-refs`, a symbolic branch that points at
   a missing one) reads as unborn.

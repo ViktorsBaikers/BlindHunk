@@ -99,16 +99,35 @@ pub fn redact_json(v: &mut serde_json::Value) {
 /// rewrite: without a scheme, with escaped slashes, or cut off before the `@`.
 pub fn may_hold_userinfo(v: &serde_json::Value) -> bool {
     fn text(s: &str) -> bool {
-        // Escaping only adds backslashes.
-        s.replace('\\', "").split("//").skip(1).any(|tail| {
+        // Escaping only adds backslashes. Every cut mark is made `...`, unittest's `[42 chars]`
+        // included.
+        let raw = s.replace('\\', "").replace('\u{2026}', "...");
+        let (mut s, mut rest) = (String::with_capacity(raw.len()), raw.as_str());
+        while let Some(at) = rest.find(" chars]") {
+            let (head, tail) = rest.split_at(at + " chars]".len());
+            let before = rest[..at].trim_end_matches(|c: char| c.is_ascii_digit());
+            match before.strip_suffix('[') {
+                Some(kept) if before.len() < at => {
+                    s.push_str(kept);
+                    s.push_str("...");
+                }
+                _ => s.push_str(head),
+            }
+            rest = tail;
+        }
+        s.push_str(rest);
+        // A cut before an `@` may have taken the `//` with it.
+        s.split_whitespace().any(|word| {
+            word.find("...")
+                .zip(word.rfind('@'))
+                .is_some_and(|(cut, at)| cut < at)
+        }) || s.split("//").skip(1).any(|tail| {
             let authority = tail
                 .split(|c: char| c == '/' || c.is_whitespace())
                 .next()
                 .unwrap_or_default();
             // Cut off, the `@` may be among what is missing.
-            authority.rfind('@').is_some_and(|at| at > 0)
-                || authority.contains("...")
-                || authority.contains('\u{2026}')
+            authority.rfind('@').is_some_and(|at| at > 0) || authority.contains("...")
         })
     }
     match v {
@@ -132,6 +151,9 @@ mod tests {
             json!("see https://ghp_TOKEN... there"),
             json!("https://ghp_TOKEN\u{2026}"),
             json!("https://u:pa..."),
+            json!("ht...ser:pw@h"),
+            json!("x[12 chars]tail:pw@h"),
+            json!("'https://x:ghp_SYNTH01[42 chars].git' != 'x'"),
             json!([{"//u:p@h": 1}]),
         ] {
             assert!(may_hold_userinfo(&held), "{held}");
@@ -141,9 +163,21 @@ mod tests {
             json!("https://h/p?q=a@b"),
             json!("// see @x"),
             json!("a//b ... c"),
+            json!("wait... mail a@b"),
+            json!("a@b... then"),
+            json!("list[x chars] a@b"),
         ] {
             assert!(!may_hold_userinfo(&clean), "{clean}");
         }
+    }
+
+    #[test]
+    fn may_hold_userinfo_is_linear_in_the_text() {
+        let start = std::time::Instant::now();
+        for part in ["1 chars]", "[1 chars]"] {
+            assert!(!may_hold_userinfo(&part.repeat(200_000).into()));
+        }
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     fn argv(v: &[&str]) -> Vec<String> {

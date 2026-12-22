@@ -576,6 +576,11 @@ mod tests {
                 disk.unwrap().get("sealed/c\\xffd").unwrap().content,
                 Err(IncompleteReason::NonUtf8Path)
             );
+        } else {
+            use std::io::Write as _;
+            std::io::stderr()
+                .write_all(b"SKIPPED: root searches a mode 000 directory\n")
+                .unwrap();
         }
     }
 }

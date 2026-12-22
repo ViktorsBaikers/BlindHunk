@@ -259,7 +259,7 @@ fn every_error_code_has_its_exact_remedy() {
         assert_eq!(e["code"], "git_failed", "{e}");
         assert_eq!(
             e["remedy"],
-            "check that `git --version` reports 2.44 or newer, then rerun; see `blindhunk snapshot --help`"
+            "fix the `git` failure named in the message; if it names none, check that `git --version` reports 2.44 or newer; then rerun, and see `blindhunk snapshot --help`"
         );
         assert_eq!(e["retryable"], false);
     }

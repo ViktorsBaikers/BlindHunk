@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -398,7 +399,9 @@ fn sigkill_mid_run_isolated_recovers_on_next_start() {
         .is_ok_and(|o| o.status.success());
     if !up {
         assert!(std::env::var_os("BLINDHUNK_REQUIRE_DOCKER").is_none());
-        println!("NOT-RUN: docker unavailable");
+        std::io::stderr()
+            .write_all(b"NOT-RUN: docker unavailable\n")
+            .unwrap();
         return;
     }
     let sandbox = Sandbox::new();
@@ -538,7 +541,9 @@ fn a_cancel_on_the_last_check_with_a_stuck_container_exits_130() {
         .is_ok_and(|o| o.status.success());
     if !up {
         assert!(std::env::var_os("BLINDHUNK_REQUIRE_DOCKER").is_none());
-        println!("NOT-RUN: docker unavailable");
+        std::io::stderr()
+            .write_all(b"NOT-RUN: docker unavailable\n")
+            .unwrap();
         return;
     }
     let real = Command::new("sh")

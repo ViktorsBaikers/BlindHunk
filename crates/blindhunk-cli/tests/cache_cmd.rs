@@ -999,6 +999,10 @@ fn demo_unusable_store_exits_three_store_error() {
     fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).unwrap();
     // Root ignores directory permissions; the store would open, so there is nothing to test.
     if fs::create_dir(home.join("probe")).is_ok() {
+        use std::io::Write as _;
+        std::io::stderr()
+            .write_all(b"SKIPPED: root writes into a mode 500 directory\n")
+            .unwrap();
         return;
     }
     let out = Command::new(BIN)

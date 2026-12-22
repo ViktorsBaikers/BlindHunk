@@ -3,9 +3,10 @@
 mod support;
 
 use std::fs;
-use std::path::Path;
-use std::process::Command;
-use std::time::Instant;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use blindhunk_repo::identity::{self, Content, FileEntry, root_id, worktree_id};
 use blindhunk_repo::record::Mode;
@@ -184,8 +185,16 @@ fn repo_filters_hooks_and_fsmonitor_never_run() {
     assert_eq!(tree_manifest(&r.dir), before);
 }
 
-/// A refused snapshot: exit 3 `git_failed`, nothing on stdout.
-fn assert_git_refused(dir: &Path, extra: &[&str]) {
+/// A test that checks nothing says so on the real standard error: `eprintln!` is captured, and a
+/// captured line of a passing test is never shown.
+fn skipped(why: &str) {
+    std::io::stderr()
+        .write_all(format!("SKIPPED: {why}\n").as_bytes())
+        .unwrap();
+}
+
+/// A refused snapshot: exit 3 `git_failed`, nothing on stdout. Returns the error.
+fn assert_git_refused(dir: &Path, extra: &[&str]) -> serde_json::Value {
     let mut args = vec!["snapshot", "--json"];
     args.extend_from_slice(extra);
     let out = run_blindhunk(&args, dir);
@@ -193,6 +202,7 @@ fn assert_git_refused(dir: &Path, extra: &[&str]) {
     assert!(out.stdout.is_empty(), "{out:?}");
     let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(e["error"]["code"], "git_failed", "{e}");
+    e["error"].clone()
 }
 
 #[test]
@@ -249,45 +259,90 @@ fn an_empty_dot_git_directory_is_skipped_as_git_skips_it() {
     assert_eq!(v["comparison"]["status"], "available");
 }
 
+/// A snapshot of `dir` that must end by itself: a FIFO inside `.git` once blocked it for good.
+fn snapshot_within_limit(dir: &Path, extra: &[&str]) -> std::process::Output {
+    let mut child = Command::new(BIN)
+        .args(["snapshot", "--json"])
+        .args(extra)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("no answer in 20 s for {}", dir.display());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
+}
+
 #[test]
 fn a_dot_git_that_is_no_work_tree_is_never_a_plain_directory() {
     use std::os::unix::fs::PermissionsExt;
     type Damage = fn(&GitRepo);
-    // What to check, for a repository that is merely damaged.
-    const CHECK: &str = "check `HEAD`, `objects`, `refs` and `config`";
-    // (damage, what the message says of the cause, what the remedy says to do)
-    let cases: [(&str, Damage, &str, &str); 11] = [
+    // The one remedy for everything Git or we cannot use, and the one for a bare repository.
+    const CHECK: &str = "`HEAD`, `objects`, `refs` and `config`";
+    const BARE: &str = "linked worktree";
+    fn mode(path: PathBuf, bits: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+    }
+    fn fifo(path: PathBuf) {
+        assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+    }
+    /// `.git` becomes a file that names the repository, moved to `meta`.
+    fn gitfile(r: &GitRepo) {
+        fs::rename(r.path(".git"), r.path("meta")).unwrap();
+        r.write(".git", "gitdir: meta\n");
+    }
+    // (damage, needs a user that permissions bind, what the message says, what the remedy says)
+    let cases: [(&str, Damage, bool, &str, &str); 19] = [
         (
             "no HEAD",
             |r| fs::remove_file(r.path(".git/HEAD")).unwrap(),
-            "",
+            false,
+            "not a gitdir",
             CHECK,
         ),
-        ("junk HEAD", |r| r.write(".git/HEAD", "junk\n"), "", CHECK),
         (
-            "symlinked HEAD",
+            "junk HEAD",
+            |r| r.write(".git/HEAD", "junk\n"),
+            false,
+            "not a gitdir",
+            CHECK,
+        ),
+        (
+            "HEAD linked to a FIFO",
             |r| {
+                fifo(r.tmp.path().join("pipe"));
                 fs::remove_file(r.path(".git/HEAD")).unwrap();
-                std::os::unix::fs::symlink("config", r.path(".git/HEAD")).unwrap();
+                std::os::unix::fs::symlink(r.tmp.path().join("pipe"), r.path(".git/HEAD")).unwrap();
             },
-            "",
+            false,
+            "not a gitdir",
             CHECK,
         ),
         (
             "no objects",
             |r| fs::rename(r.path(".git/objects"), r.path(".git/gone")).unwrap(),
-            "",
+            false,
+            "not a gitdir",
             CHECK,
         ),
         (
             "no refs",
             |r| fs::rename(r.path(".git/refs"), r.path(".git/gone")).unwrap(),
-            "",
+            false,
+            "not a gitdir",
             CHECK,
         ),
         (
             "bad config",
             |r| r.write(".git/config", "[core\n"),
+            false,
             "bad config",
             CHECK,
         ),
@@ -296,25 +351,70 @@ fn a_dot_git_that_is_no_work_tree_is_never_a_plain_directory() {
             |r| {
                 r.git(&["config", "core.bare", "true"]);
             },
-            "`core.bare` is set",
-            "linked worktree",
+            false,
+            "must be run in a work tree",
+            BARE,
+        ),
+        (
+            "bare in config.worktree",
+            |r| {
+                r.git(&["config", "extensions.worktreeConfig", "true"]);
+                r.git(&["config", "--worktree", "core.bare", "true"]);
+            },
+            false,
+            "must be run in a work tree",
+            "git config --show-origin --get core.bare",
         ),
         (
             "work tree that is nowhere",
             |r| {
                 r.git(&["config", "core.worktree", "/nonexistent/tree"]);
             },
-            "names `/nonexistent/tree`, which does not exist",
-            "--unset core.worktree",
+            false,
+            "/nonexistent",
+            CHECK,
+        ),
+        (
+            "work tree out of reach",
+            |r| {
+                let sealed = r.tmp.path().join("sealed");
+                fs::create_dir_all(sealed.join("tree")).unwrap();
+                r.git(&[
+                    "config",
+                    "core.worktree",
+                    sealed.join("tree").to_str().unwrap(),
+                ]);
+                mode(sealed, 0o000);
+            },
+            true,
+            "Permission denied",
+            CHECK,
         ),
         (
             "gone target",
             |r| {
-                fs::rename(r.path(".git"), r.path("moved")).unwrap();
+                gitfile(r);
                 r.write(".git", "gitdir: nowhere\n");
             },
-            "is gone",
-            "git worktree repair",
+            false,
+            "nowhere",
+            CHECK,
+        ),
+        (
+            "target out of reach",
+            |r| {
+                let sealed = r.tmp.path().join("sealed");
+                fs::create_dir(&sealed).unwrap();
+                fs::rename(r.path(".git"), sealed.join("gd")).unwrap();
+                r.write(
+                    ".git",
+                    &format!("gitdir: {}\n", sealed.join("gd").display()),
+                );
+                mode(sealed, 0o000);
+            },
+            true,
+            "sealed/gd",
+            CHECK,
         ),
         (
             "dangling link",
@@ -322,14 +422,67 @@ fn a_dot_git_that_is_no_work_tree_is_never_a_plain_directory() {
                 fs::rename(r.path(".git"), r.path("moved")).unwrap();
                 std::os::unix::fs::symlink("nowhere", r.path(".git")).unwrap();
             },
-            "is gone",
-            "git worktree repair",
+            false,
+            "not a gitdir",
+            CHECK,
         ),
         (
-            "unreadable",
-            |r| fs::set_permissions(r.path(".git"), fs::Permissions::from_mode(0o000)).unwrap(),
+            "unreadable directory",
+            |r| mode(r.path(".git"), 0o000),
+            true,
+            "not a gitdir",
+            "is readable",
+        ),
+        (
+            "FIFO",
+            |r| {
+                fs::rename(r.path(".git"), r.path("meta")).unwrap();
+                fifo(r.path(".git"));
+            },
+            false,
+            "not a gitdir",
+            CHECK,
+        ),
+        (
+            "junk file",
+            |r| {
+                gitfile(r);
+                r.write(".git", "junk\n");
+            },
+            false,
+            "gitfile",
+            "`gitdir: <path>`",
+        ),
+        (
+            "link to a gitfile",
+            |r| {
+                gitfile(r);
+                fs::rename(r.path(".git"), r.path("pointer")).unwrap();
+                std::os::unix::fs::symlink("pointer", r.path(".git")).unwrap();
+            },
+            false,
+            "symbolic link",
+            CHECK,
+        ),
+        (
+            "unreadable file",
+            |r| {
+                gitfile(r);
+                mode(r.path(".git"), 0o000);
+            },
+            true,
             "cannot be read",
-            "readable",
+            "is readable",
+        ),
+        (
+            "unknown extension",
+            |r| {
+                r.git(&["config", "core.repositoryformatversion", "1"]);
+                r.git(&["config", "extensions.fromANewerGit", "true"]);
+            },
+            false,
+            "fromanewergit",
+            "newer git",
         ),
     ];
     // Following such advice would destroy history.
@@ -341,33 +494,39 @@ fn a_dot_git_that_is_no_work_tree_is_never_a_plain_directory() {
         );
     };
     let refused = |name: &str, dir: &Path, extra: &[&str]| {
-        let mut args = vec!["snapshot", "--json"];
-        args.extend_from_slice(extra);
-        let out = run_blindhunk(&args, dir);
+        let out = snapshot_within_limit(dir, extra);
         assert_eq!(out.status.code(), Some(3), "{name}: {out:?}");
         let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
         harmless(name, &e["error"]);
         e["error"].clone()
     };
-    for (name, damage, cause, fix) in cases {
+    for (name, damage, needs_permissions, said, fix) in cases {
+        // SAFETY: `geteuid` has no preconditions.
+        if needs_permissions && unsafe { libc::geteuid() } == 0 {
+            skipped(&format!("\"{name}\": root passes every permission check"));
+            continue;
+        }
         let r = GitRepo::new();
         r.write("a.txt", "a\n");
         r.commit_all("base");
         damage(&r);
-        // Root reads a mode 000 directory.
-        let open = name == "unreadable" && fs::read_dir(r.path(".git")).is_ok();
-        if !open {
-            let e = refused(name, &r.dir, &[]);
-            assert_eq!(e["code"], "git_failed", "{name}: {e}");
-            let message = e["message"].as_str().unwrap();
-            let dot_git = r.path(".git").display().to_string();
-            assert!(message.contains(&dot_git), "{name}: {e}");
-            assert!(message.contains(cause), "{name}: {e}");
-            assert!(e["remedy"].as_str().unwrap().contains(fix), "{name}: {e}");
+        let e = refused(name, &r.dir, &[]);
+        for locked in [r.path(".git"), r.tmp.path().join("sealed")] {
+            if fs::symlink_metadata(&locked).is_ok_and(|m| m.permissions().mode() & 0o700 == 0) {
+                mode(locked, 0o755);
+            }
         }
-        if name == "unreadable" {
-            fs::set_permissions(r.path(".git"), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        assert_eq!(e["code"], "git_failed", "{name}: {e}");
+        let message = e["message"].as_str().unwrap();
+        let dot_git = r.path(".git").display().to_string();
+        assert!(message.contains(&dot_git), "{name}: {e}");
+        assert!(message.contains(said), "{name}: {e}");
+        // Only Git may say that something is not there: we do not look.
+        assert!(
+            !message.contains("is gone") && !message.contains("does not exist"),
+            "{name}: {e}"
+        );
+        assert!(e["remedy"].as_str().unwrap().contains(fix), "{name}: {e}");
     }
     let r = GitRepo::new();
     r.write("a.txt", "a\n");
@@ -379,14 +538,65 @@ fn a_dot_git_that_is_no_work_tree_is_never_a_plain_directory() {
     assert_eq!(e["code"], "invalid_revision", "{e}");
 }
 
+/// The layout with a bare `.bare` behind a `.git` file and linked worktrees beside it.
+#[test]
+fn a_bare_hub_works_in_its_worktrees_and_git_says_why_it_refuses_one() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    let hub = r.tmp.path().canonicalize().unwrap().join("hub");
+    let bare = hub.join(".bare");
+    r.git(&["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
+    fs::write(hub.join(".git"), "gitdir: ./.bare\n").unwrap();
+    let in_bare = |args: &[&str]| {
+        let out = r.command().current_dir(&bare).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    in_bare(&["worktree", "add", "-q", "../wt", "main"]);
+    let v = snapshot_json(&hub.join("wt"), &[]);
+    assert_eq!(v["root"]["kind"], "git", "{v}");
+
+    let e = assert_git_refused(&hub, &[]);
+    assert!(
+        e["remedy"].as_str().unwrap().contains("linked worktree"),
+        "{e}"
+    );
+
+    // Git refuses the worktree for a reason of its own; the hub's `core.bare` is not it.
+    in_bare(&["config", "core.repositoryformatversion", "1"]);
+    in_bare(&["config", "extensions.fromANewerGit", "true"]);
+    let e = assert_git_refused(&hub.join("wt"), &[]);
+    let (message, remedy) = (e["message"].as_str(), e["remedy"].as_str());
+    assert!(message.unwrap().contains("fromanewergit"), "{e}");
+    assert!(remedy.unwrap().contains("newer git"), "{e}");
+    assert!(!remedy.unwrap().contains("linked worktree"), "{e}");
+}
+
 #[test]
 fn a_request_inside_a_dot_git_directory_is_refused() {
     let r = GitRepo::new();
     r.write("a.txt", "a\n");
     r.commit_all("base");
-    for dir in [".git", ".git/hooks"] {
-        assert_git_refused(&r.path(dir), &[]);
-    }
+    let inside = || {
+        for dir in [".git", ".git/hooks"] {
+            let e = assert_git_refused(&r.dir, &[dir]);
+            let (message, remedy) = (e["message"].as_str(), e["remedy"].as_str());
+            assert!(message.unwrap().contains("inside"), "{e}");
+            assert!(remedy.unwrap().contains("of the work tree"), "{e}");
+            let text = format!("{e}").to_lowercase();
+            assert!(!text.contains("remove") && !text.contains("delete"), "{e}");
+        }
+    };
+    inside();
+    // A linked worktree kept inside `.git` has a `.git` of its own.
+    r.git(&["worktree", "add", "-q", ".git/wt"]);
+    let v = snapshot_json(&r.path(".git/wt"), &[]);
+    assert_eq!(v["root"]["kind"], "git", "{v}");
+    // Reached through a symbolic link, the directory it leads to is not called `.git`.
+    let store = r.tmp.path().join("store");
+    fs::rename(r.path(".git"), &store).unwrap();
+    std::os::unix::fs::symlink(&store, r.path(".git")).unwrap();
+    inside();
 }
 
 /// Git does not look for a repository above the file system it starts on; neither do we. The mount
@@ -397,25 +607,46 @@ fn the_search_for_dot_git_stops_at_another_file_system() {
     r.write("a.txt", "a\n");
     r.commit_all("base");
     fs::create_dir(r.path("mnt")).unwrap();
-    let in_mount = |command: &str| {
+    let keep = r.tmp.path().join("keep");
+    let copied = Command::new("cp")
+        .arg("-a")
+        .args([r.path(".git"), keep.clone()])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let in_mount = |over: &str, command: &str| {
         Command::new("unshare")
             .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
             .arg(format!(
                 "mount -t tmpfs none \"$1\" && cd \"$1\" && {command}"
             ))
             .arg("sh")
-            .arg(r.path("mnt"))
+            .arg(r.path(over))
             .arg(BIN)
+            .arg(&keep)
             .output()
     };
-    if !in_mount("true").is_ok_and(|out| out.status.success()) {
-        eprintln!("skipped: no unprivileged mount namespace here");
+    if !in_mount("mnt", "true").is_ok_and(|out| out.status.success()) {
+        skipped("no unprivileged mount namespace: the file system boundary is not tested");
         return;
     }
-    let out = in_mount("\"$2\" snapshot --json").unwrap();
+    let out = in_mount("mnt", "\"$2\" snapshot --json").unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["comparison"]["reason"], "not a git repository", "{v}");
+
+    // A `.git` that is its own file system: the search would stop there, inside it.
+    let out = in_mount(
+        ".git",
+        "cp -a \"$3\"/. \"$1\" && \"$2\" snapshot --json \"$1\"/hooks",
+    )
+    .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(
+        e["error"]["message"].as_str().unwrap().contains("inside"),
+        "{e}"
+    );
 }
 
 /// A `.git` file hard-linked as `.GIT` shares its inode on a file system that does tell case apart.

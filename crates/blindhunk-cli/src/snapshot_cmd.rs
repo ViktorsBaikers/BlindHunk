@@ -91,20 +91,11 @@ fn git_remedy(e: &GitError) -> Option<&'static str> {
         // A `.git` may hold the only copy of a history: no remedy gives it up.
         GitError::UnusableDotGit { fault, .. } => Some(match fault {
             DotGitFault::Bare => {
-                "run blindhunk in a linked worktree of this repository (`git worktree list` shows them), or, if the directory is meant to be its work tree, unset the flag with `git config core.bare false`"
-            }
-            DotGitFault::NoWorkTree => {
-                "unset it with `git config --file <that config file> --unset core.worktree` (plain `git config` fails while it names nothing), then rerun `blindhunk snapshot`"
-            }
-            DotGitFault::TargetGone => {
-                "restore the directory that the `.git` named in the message points to, or run `git worktree repair` in the main repository, then rerun `blindhunk snapshot`"
-            }
-            DotGitFault::Unreadable => {
-                "make the `.git` named in the message readable by the user who runs blindhunk, then rerun `blindhunk snapshot`"
+                "run blindhunk in a linked worktree of this repository (`git worktree list` shows them), or, if the directory is meant to be its work tree, set `core.bare` to false in the file that `git config --show-origin --get core.bare` names"
             }
             DotGitFault::Inside => "run `blindhunk snapshot` on a directory of the work tree",
             DotGitFault::Other => {
-                "check `HEAD`, `objects`, `refs` and `config` of the repository named in the message and run `git fsck` there (use a newer git if it does not know the repository format), then rerun `blindhunk snapshot`"
+                "check that the `.git` named in the message is readable, and that a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree`, and run `git fsck`; an extension git does not know needs a newer git; then rerun `blindhunk snapshot`"
             }
         }),
         GitError::ForeignWorkTree(_) => Some(
