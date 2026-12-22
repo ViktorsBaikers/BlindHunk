@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use support::{
-    AWS_SENTINEL, GITHUB_SENTINEL, SOCK_SENTINEL, docker_gate, sentinel_env, survivors, watchdog,
+    AWS_SENTINEL, GITHUB_SENTINEL, SOCK_SENTINEL, docker_gate, script, sentinel_env, survivors,
+    watchdog,
 };
 
 const REMEDY: &str = "blindhunk demo prepare --runtime python --apply";
@@ -603,18 +604,6 @@ fn isolated_observer_polls_after_start() {
     assert!(labelled(&id).is_empty());
 }
 
-fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    // `cp` writes the file that runs: a write descriptor held here would be inherited by another
-    // test's fork and make the script "Text file busy".
-    let draft = path.with_extension("draft");
-    std::fs::write(&draft, format!("#!/bin/sh\n{body}")).unwrap();
-    std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let copy = Command::new("cp").arg("-p").args([&draft, &path]).status();
-    assert!(copy.unwrap().success());
-    path
-}
-
 /// A docker program that logs one line per call (arguments joined by 0x1f), then runs the real
 /// docker, or `body` instead when given.
 fn logging_docker(dir: &Path, log: &Path, body: &str) -> PathBuf {
@@ -622,7 +611,7 @@ fn logging_docker(dir: &Path, log: &Path, body: &str) -> PathBuf {
         "IFS=$(printf '\\037')\nprintf '%s\\n' \"$*\" >> '{}'\n",
         log.display()
     );
-    script(dir, "docker", &format!("{head}{body}"))
+    script(&dir.join("docker"), &format!("{head}{body}"))
 }
 
 fn calls(log: &Path) -> Vec<Vec<String>> {
@@ -1295,8 +1284,7 @@ fn a_failed_removal_does_not_hide_why_the_run_failed() {
     let id = run_id("rmfail-mkdir");
     let _cleanup = ControlLabel(id.clone());
     let broken = script(
-        &dir_in(tmp.path(), "bin"),
-        "docker",
+        &dir_in(tmp.path(), "bin").join("docker"),
         "case \"$1\" in exec) echo 'no mkdir' >&2; exit 1;; rm) echo 'rm broke' >&2; exit 1;; esac\nexec docker \"$@\"\n",
     );
     let r = execute(
@@ -1329,7 +1317,7 @@ fn a_failed_late_create_sweep_keeps_the_refusal_diagnostics() {
         "case \"$1\" in create) echo 'create broke' >&2; exit 1;; ps) [ -e {once} ] || {{ : > {once}; echo 'ps broke' >&2; exit 1; }};; esac\nexec docker \"$@\"\n",
         once = once.display()
     );
-    let broken = script(&dir_in(tmp.path(), "bin"), "docker", &body);
+    let broken = script(&dir_in(tmp.path(), "bin").join("docker"), &body);
     let r = execute(
         &iso("true"),
         &ctx_with(&dir_in(tmp.path(), "temp"), &id, broken),
@@ -1422,6 +1410,43 @@ fn ctx_with(root: &Path, id: &str, program: PathBuf) -> Context {
     ctx
 }
 
+/// DEC-040: the default rate follows a daemon with fewer than 2 CPUs; an explicit one is passed
+/// as given, for docker to refuse.
+#[test]
+fn the_default_cpu_rate_follows_the_daemon_cpu_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (log, made) = (tmp.path().join("log"), tmp.path().join("made"));
+    // The run is cancelled once the container is looked at, so its caps are reported.
+    let fake = logging_docker(
+        tmp.path(),
+        &log,
+        &format!(
+            "case \"$1\" in info) echo 1;; create) echo {};; inspect) : > {};; *) echo x;; esac\n",
+            "a".repeat(64),
+            made.display()
+        ),
+    );
+    let id = run_id("one-cpu");
+    let mut ctx = ctx_with(&dir_in(tmp.path(), "temp"), &id, fake);
+    let marker = made.clone();
+    ctx.cancel = Arc::new(move || marker.exists());
+    let rate = |plan: &Plan| {
+        let _ = (std::fs::remove_file(&made), std::fs::remove_file(&log));
+        let r = execute(plan, &ctx);
+        assert_eq!(r.termination, Termination::Cancelled);
+        let seen = calls(&log);
+        let create = seen.iter().find(|c| c[0] == "create").unwrap();
+        let at = create.iter().position(|a| a == "--cpus").unwrap();
+        let cap = r.execution.caps.iter().find(|c| c.cap == Cap::CpuRate);
+        (create[at + 1].clone(), cap.unwrap().limit)
+    };
+    assert_eq!(rate(&iso("true")), ("1".to_string(), 1));
+    let mut explicit = iso("true");
+    explicit.caps.cpu_rate = Some(2);
+    assert_eq!(rate(&explicit), ("2".to_string(), 2));
+    assert!(calls(&log).iter().all(|c| c[0] != "info"));
+}
+
 #[test]
 fn cancel_interrupts_a_hung_setup_call() {
     if !docker_gate() {
@@ -1433,8 +1458,7 @@ fn cancel_interrupts_a_hung_setup_call() {
     let _cleanup = ControlLabel(id.clone());
     let marker = format!("60.{}", std::process::id());
     let hung = script(
-        &dir_in(tmp.path(), "bin"),
-        "docker",
+        &dir_in(tmp.path(), "bin").join("docker"),
         &format!("case \"$1\" in inspect) exec sleep {marker};; esac\nexec docker \"$@\"\n"),
     );
     let flag = Arc::new(AtomicBool::new(false));
@@ -1481,8 +1505,7 @@ fn a_create_that_lands_after_the_call_failed_is_removed() {
         .unwrap();
     assert!(made.status.success());
     let late = script(
-        &dir_in(tmp.path(), "bin"),
-        "docker",
+        &dir_in(tmp.path(), "bin").join("docker"),
         &format!(
             "case \"$1\" in\ncreate) : > {failed}; exit 1;;\nps) if [ -e {failed} ] && [ ! -e {landed} ]; then\n    mkdir {first} 2>/dev/null || : > {landed}\n    exit 0\n  fi;;\nesac\nexec docker \"$@\"\n",
             failed = failed.display(),
@@ -1548,8 +1571,7 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         let id = run_id(tag);
         let _cleanup = ControlLabel(id.clone());
         let slow = script(
-            &dir_in(tmp.path(), &format!("bin-{tag}")),
-            "docker",
+            &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
             &format!("case \"$1\" in {hangs}) {body};; esac\n{exec}docker \"$@\"\n"),
         );
         let ending = Arc::new(Ending::default());
@@ -1609,8 +1631,7 @@ fn a_cancel_before_create_creates_nothing() {
         let checked = tmp.path().join(format!("checked-{tag}"));
         let created = tmp.path().join(format!("created-{tag}"));
         let spy = script(
-            &dir_in(tmp.path(), &format!("bin-{tag}")),
-            "docker",
+            &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
             &format!(
                 "case \"$1\" in image) : > {};; create) : > {};; esac\nexec docker \"$@\"\n",
                 checked.display(),

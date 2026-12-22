@@ -5,15 +5,16 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const TRUSTED_LOCAL_NOTE: &str = "trusted-local: argv-only approved runner, sanitized environment, private scratch copy, time and output limits; this is not hostile-code containment: the network stays open, absolute paths outside scratch stay readable, a Git worktree alone provides checkout separation only, and polled caps may overshoot by one poll interval before the kill";
+pub const TRUSTED_LOCAL_NOTE: &str = "trusted-local: argv-only approved runner, sanitized environment, private scratch copy, time and output limits; this is not hostile-code containment: the network stays open, absolute paths outside scratch stay readable and writable, with your user's rights, a Git worktree alone provides checkout separation only, and polled caps may overshoot by one poll interval before the kill";
 pub const ISOLATED_NOTE: &str = "isolated: OCI container from a digest-pinned image with no network, read-only inputs and dependencies, private tmpfs scratch, all capabilities dropped, no-new-privileges and a non-root user; the host kernel is shared, so this is not a hostile multi-tenant sandbox";
 pub const INSPECT_NOTE: &str = "inspect: no project code runs at this tier";
 
 /// Residual risks recorded in `execution.residual_risks`, per tier.
-pub const TRUSTED_LOCAL_RISKS: [&str; 3] = [
-    "the network stays open and absolute paths outside scratch stay readable",
+pub const TRUSTED_LOCAL_RISKS: [&str; 4] = [
+    "the network stays open and absolute paths outside scratch stay readable and writable, with your user's rights",
     "a descendant whose parent exited before it was journaled can survive a crash",
     "polled caps may overshoot by one poll interval before the kill",
+    "a scratch tree deeper than 128 levels cannot be measured and ends the run as budget_unobservable",
 ];
 pub const ISOLATED_RISKS: [&str; 2] = [
     "the host kernel is shared, so this is not a hostile multi-tenant sandbox",

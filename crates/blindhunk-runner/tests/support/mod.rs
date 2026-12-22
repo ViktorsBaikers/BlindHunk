@@ -151,6 +151,22 @@ pub fn alive(&(pid, starttime, _): &(u32, u64, u32)) -> bool {
     read_stat(Path::new("/proc"), pid).is_some_and(|s| s.starttime == starttime && s.state != 'Z')
 }
 
+/// An executable `sh` script at `path` that runs `body`.
+pub fn script(path: &Path, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    // `cp` writes the file that runs: a write descriptor held here would be inherited by another
+    // test's fork and make the script "Text file busy".
+    let draft = path.with_extension("draft");
+    std::fs::write(&draft, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let copy = std::process::Command::new("cp")
+        .arg("-p")
+        .args([&draft, path])
+        .status();
+    assert!(copy.unwrap().success());
+    path.to_path_buf()
+}
+
 /// The docker gate (DEC-014): false only when docker is absent and `BLINDHUNK_REQUIRE_DOCKER` is
 /// unset; with it set, absence fails the test.
 pub fn docker_gate() -> bool {

@@ -86,6 +86,11 @@ fn docker(args: &[&str]) -> String {
 /// Runs the plan and checks what every run must leave: no container, no scratch, and an end
 /// within the wall cap plus 5 s.
 fn run(plan: &Plan, ctx: &Context) -> RunResult {
+    timed(plan, ctx).0
+}
+
+/// `run` with the time the run itself took.
+fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration) {
     let started = Instant::now();
     let r = execute(plan, ctx);
     let elapsed = started.elapsed();
@@ -109,7 +114,7 @@ fn run(plan: &Plan, ctx: &Context) -> RunResult {
         elapsed <= plan.caps.wall_time + Duration::from_secs(5),
         "{elapsed:?}"
     );
-    r
+    (r, elapsed)
 }
 
 fn text(r: &RunResult) -> String {
@@ -235,7 +240,9 @@ fn isolated_each_cap_ends_run_inconclusive() {
     for (script, tweak, cap) in cases {
         let mut plan = iso(script);
         tweak(&mut plan);
-        let r = run(&plan, &env.ctx());
+        let (r, took) = timed(&plan, &env.ctx());
+        // Each of these caps trips at once, so AC-008's 5 s count from the start.
+        assert!(took <= Duration::from_secs(5), "{script}: {took:?}");
         assert_eq!(
             r.termination,
             Termination::CapExceeded(cap),
@@ -262,7 +269,7 @@ fn isolated_each_cap_ends_run_inconclusive() {
     assert_eq!(r.termination, Termination::Timeout);
 
     let mut spin = iso("for i in 1 2 3; do (while :; do :; done) & done; wait");
-    spin.caps.cpu_rate = 1;
+    spin.caps.cpu_rate = Some(1);
     let throttle = Arc::new(Throttle::default());
     let mut ctx = env.ctx();
     ctx.observer = Some(throttle.clone());
@@ -492,7 +499,7 @@ fn isolated_cap_statuses_recorded() {
     }
     // A limit docker itself refuses is named too; any other create failure is the daemon's.
     let mut many = iso("true");
-    many.caps.cpu_rate = 100_000;
+    many.caps.cpu_rate = Some(100_000);
     let r = run(&many, &env.ctx());
     assert_remedy(&r.execution.refusals[0].remedy, "cpu_rate");
     let mut ctx = env.ctx();

@@ -9,12 +9,13 @@
 pub mod procfs;
 
 use crate::audit;
+use crate::drain::Drain;
 use crate::env::child_env;
 use crate::outcome::{
     Artifact, Backend, Cap, CapRecord, CapStatus, Execution, RunObserver, RunResult, Skipped,
     Start, TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS, Termination, leftover, note_leftover,
 };
-use crate::plan::{Arg, Caps, Context, Plan};
+use crate::plan::{Caps, Context, Plan, resolve_argv};
 use crate::scratch::{self, Mode, Scratch};
 use procfs::{Adopt, Identity};
 use std::collections::HashMap;
@@ -24,9 +25,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(100);
@@ -180,7 +179,11 @@ fn cap_records(plan: &Plan) -> Vec<CapRecord> {
         polled(Cap::Memory, caps.memory),
         polled(Cap::Processes, caps.processes),
         enforced(Cap::CpuTime, ms(caps.cpu_time)),
-        record(Cap::CpuRate, caps.cpu_rate, CapStatus::NotEnforced),
+        record(
+            Cap::CpuRate,
+            caps.cpu_rate_in_force(),
+            CapStatus::NotEnforced,
+        ),
         enforced(Cap::ArtifactCount, caps.artifact_count),
         enforced(Cap::ArtifactBytes, caps.artifact_bytes),
     ]
@@ -258,18 +261,9 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         return fail(format!("cannot journal the run: {e}"));
     }
     let skipped_inputs = scratch.import(&plan.inputs);
-    let mut argv = Vec::new();
-    for arg in &plan.argv {
-        match arg {
-            Arg::Lit(text) => argv.push(text.clone()),
-            Arg::Work { prefix, rel } if scratch::clean_rel(Path::new(rel)) => {
-                argv.push(format!("{prefix}{}/{rel}", work.display()));
-            }
-            Arg::Work { .. } | Arg::FromTool(_) => {
-                return fail("argv holds a path outside the work directory or tool output".into());
-            }
-        }
-    }
+    let Some(argv) = resolve_argv(&plan.argv, work.display()) else {
+        return fail("argv holds a path outside the work directory or tool output".into());
+    };
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(scratch.path().join(&cwd))
@@ -383,55 +377,6 @@ fn handshake(
     File::from(go).write_all(&[1]).map_err(|_| Failure::Gone)?;
     Ok(root)
 }
-/// Bounded reader: keeps at most `cap` bytes and flags the first byte beyond it.
-struct Drain {
-    buf: Arc<Mutex<Vec<u8>>>,
-    exceeded: Arc<AtomicBool>,
-    handle: JoinHandle<()>,
-}
-
-impl Drain {
-    fn start(mut pipe: impl Read + Send + 'static, cap: u64) -> io::Result<Self> {
-        let buf: Arc<Mutex<Vec<u8>>> = Arc::default();
-        let exceeded: Arc<AtomicBool> = Arc::default();
-        let (b, e) = (buf.clone(), exceeded.clone());
-        let handle = std::thread::Builder::new().spawn(move || {
-            let mut chunk = [0u8; 8192];
-            loop {
-                let n = match pipe.read(&mut chunk) {
-                    Ok(0) => return,
-                    Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return,
-                };
-                let mut buf = b.lock().unwrap_or_else(PoisonError::into_inner);
-                let room = usize::try_from(cap)
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..n.min(room)]);
-                if n > room {
-                    e.store(true, Ordering::SeqCst);
-                }
-            }
-        })?;
-        Ok(Self {
-            buf,
-            exceeded,
-            handle,
-        })
-    }
-
-    /// Waits until `end` for EOF (the tree is dead, so it comes at once), then takes what was
-    /// read and whether it passed the cap. The drains of one run share `end`.
-    fn finish(self, end: Instant) -> (Vec<u8>, bool) {
-        while !self.handle.is_finished() && Instant::now() < end {
-            std::thread::sleep(SLICE);
-        }
-        let bytes = std::mem::take(&mut *self.buf.lock().unwrap_or_else(PoisonError::into_inner));
-        (bytes, self.exceeded.load(Ordering::SeqCst))
-    }
-}
-
 /// The identities of one tree of processes and the means to signal and reap them.
 struct Swarm<'a> {
     proc_root: &'a Path,
@@ -893,12 +838,9 @@ fn supervise(
         return fail("cannot become a child subreaper".into());
     }
     let spawning = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
-    let (pid_read, pid_write) = match cloexec_pipe() {
-        Ok(pipe) => pipe,
-        Err(e) => return fail(format!("cannot create a pipe: {e}")),
-    };
-    let (go_read, go_write) = match cloexec_pipe() {
-        Ok(pipe) => pipe,
+    let pipes = cloexec_pipe().and_then(|pid| Ok((pid, cloexec_pipe()?)));
+    let ((pid_read, pid_write), (go_read, go_write)) = match pipes {
+        Ok(pipes) => pipes,
         Err(e) => return fail(format!("cannot create a pipe: {e}")),
     };
     let (pr, gw) = (pid_read.as_raw_fd(), go_write.as_raw_fd());
@@ -1013,10 +955,10 @@ fn supervise(
         if (ctx.cancel)() {
             break Some(Stop::Cancel);
         }
-        if drains.0.exceeded.load(Ordering::SeqCst) {
+        if drains.0.exceeded() {
             break Some(Stop::Cap(Cap::Stdout));
         }
-        if drains.1.exceeded.load(Ordering::SeqCst) {
+        if drains.1.exceeded() {
             break Some(Stop::Cap(Cap::Stderr));
         }
         if over.is_some() {
@@ -1025,9 +967,7 @@ fn supervise(
         // Ticks follow the clock from the start, not the observers' speed.
         if Instant::now() >= next_tick {
             (next_tick, tick) = (next_tick + POLL, tick + 1);
-            if cfg!(target_os = "linux")
-                && let Err(e) = live.swarm.scan()
-            {
+            if let Err(e) = live.swarm.scan() {
                 let path = ctx.proc_root.display();
                 break Some(Stop::Unobservable(format!("cannot read {path}: {e}")));
             }
@@ -1082,8 +1022,8 @@ fn supervise(
     let mut done = Done::new(termination, work.clone());
     let (out_over, err_over);
     let end = Instant::now() + Duration::from_secs(2);
-    (done.stdout, out_over) = drains.0.finish(end);
-    (done.stderr, err_over) = drains.1.finish(end);
+    (done.stdout, out_over, _) = drains.0.finish(end);
+    (done.stderr, err_over, _) = drains.1.finish(end);
     // The root can leave before the loop sees an overflow: the drains have the last word.
     if (out_over || err_over)
         && matches!(
@@ -1100,7 +1040,7 @@ fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{Caps, PlanKind, RunnerMapping, Tier};
+    use crate::plan::{Arg, Caps, PlanKind, RunnerMapping, Tier};
     use std::process::Command;
 
     const CASE: &str = "BH_LOCAL_CASE";

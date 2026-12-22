@@ -8,6 +8,8 @@ const BLOCK: usize = 512;
 
 /// The refusal of a regular file over the entry cap.
 pub const OVER_BYTES: &str = "artifact bytes cap exceeded";
+/// With `OVER_BYTES`, the refusal reasons that are cap breaches.
+pub const OVER_COUNT: &str = "artifact count cap exceeded";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Item {

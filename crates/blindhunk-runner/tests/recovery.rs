@@ -20,7 +20,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use support::{docker_gate, sh, watchdog};
+use support::{docker_gate, script, sh, watchdog};
 
 fn temp() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
@@ -441,17 +441,6 @@ fn journal_holds_no_argv_or_env_values() {
     }
 }
 
-fn script(path: &Path, body: &str) -> PathBuf {
-    // `cp` writes the file that runs: a write descriptor held here would be inherited by another
-    // test's fork and make the script "Text file busy".
-    let draft = path.with_extension("draft");
-    fs::write(&draft, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
-    let copy = Command::new("cp").arg("-p").args([&draft, path]).status();
-    assert!(copy.unwrap().success());
-    path.to_path_buf()
-}
-
 /// Rewrites the start record of the journal at `path`.
 fn amend(path: &Path, change: impl FnOnce(&mut Value)) {
     let text = fs::read_to_string(path).unwrap();
@@ -657,6 +646,10 @@ fn in_namespace(name: &str, says: &str) -> bool {
         command.env(CASE, "1").output()
     };
     if !unshare(&["true"]).is_ok_and(|o| o.status.success()) {
+        assert!(
+            std::env::var_os("BLINDHUNK_REQUIRE_USERNS").is_none(),
+            "user namespaces are required but unavailable"
+        );
         println!("NOT-RUN: no unprivileged user and mount namespace");
         return false;
     }
@@ -940,6 +933,37 @@ fn marking_an_entry_removed_meanwhile_does_not_recreate_it() {
     );
     assert_eq!(count(&recover(&journal, &context)), 1);
     assert!(tmp.join("gone").exists() && !path.exists());
+}
+
+#[test]
+fn an_entry_on_a_read_only_filesystem_is_still_recovered() {
+    let name = "an_entry_on_a_read_only_filesystem_is_still_recovered";
+    if !in_namespace(name, "") {
+        return;
+    }
+    let _watchdog = watchdog();
+    let (_tmp, tmp) = temp();
+    let journal = dir_in(&tmp, "journal");
+    let mount = |args: &[&str]| {
+        let status = Command::new("mount").args(args).arg(&journal).status();
+        assert!(status.unwrap().success(), "{args:?}");
+    };
+    mount(&["-t", "tmpfs", "-o", "mode=0700", "none"]);
+    let entry = Entry::new("run-read-only", &tmp);
+    fs::create_dir(&entry.scratch).unwrap();
+    let path = entry.write(&journal, &[]);
+    mount(&["-o", "remount,bind,ro"]);
+    let report = recover(&journal, &ctx(&tmp));
+    let seen = (report.recovered, report.warnings.len());
+    let left = (entry.scratch.exists(), path.exists());
+    unmount(&journal);
+    // The scratch goes; the entry cannot, and is told.
+    assert_eq!(
+        (seen, left),
+        ((1, 1), (false, true)),
+        "{:?}",
+        report.warnings
+    );
 }
 
 #[test]

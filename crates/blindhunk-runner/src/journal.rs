@@ -479,7 +479,7 @@ fn recover_one(
     };
     // A read-only file is still recovered; only the `recovered` mark cannot be added to it.
     let file = match open(true).or_else(|e| match e.kind() {
-        io::ErrorKind::PermissionDenied => open(false),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => open(false),
         _ => Err(e),
     }) {
         Ok(file) => file,

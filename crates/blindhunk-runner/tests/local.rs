@@ -783,6 +783,10 @@ fn scratch_removal_never_crosses_a_mount() {
             command.env(CASE, "1").output()
         };
         if !unshare(&["true"]).is_ok_and(|o| o.status.success()) {
+            assert!(
+                std::env::var_os("BLINDHUNK_REQUIRE_USERNS").is_none(),
+                "user namespaces are required but unavailable"
+            );
             println!("NOT-RUN: no unprivileged user and mount namespace");
             return;
         }

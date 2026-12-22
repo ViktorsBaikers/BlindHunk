@@ -2,6 +2,7 @@
 //! artifact collection, a usage walk and removal. Nothing here follows a symlink, and nothing
 //! that removes or changes modes crosses a mount point.
 
+use crate::oci::tar::{OVER_BYTES, OVER_COUNT};
 use crate::outcome::{Artifact, Cap, Skipped};
 use crate::plan::{Caps, Input};
 use std::ffi::{CStr, CString};
@@ -141,11 +142,7 @@ impl Scratch {
         if !clean_rel(&input.rel) {
             return Err("path leaves the work directory".into());
         }
-        let mut source = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&input.source)
-            .map_err(|e| errno_reason(&e))?;
+        let mut source = open_source(input).map_err(|e| errno_reason(&e))?;
         let meta = source.metadata().map_err(|e| e.to_string())?;
         if !meta.is_file() {
             return Err("not a regular file".into());
@@ -196,8 +193,8 @@ impl Scratch {
                         Reject::Cap(cap) => {
                             capped = capped.or(Some(cap));
                             match cap {
-                                Cap::ArtifactCount => "artifact count cap exceeded",
-                                _ => "artifact bytes cap exceeded",
+                                Cap::ArtifactCount => OVER_COUNT,
+                                _ => OVER_BYTES,
                             }
                             .into()
                         }
@@ -247,14 +244,9 @@ impl Scratch {
 
     /// Opens `work/<rel>` one component at a time with `openat` and `O_NOFOLLOW`.
     fn open_nofollow(&self, rel: &Path) -> io::Result<File> {
-        let mut dir = self.open_root()?;
-        dir = openat_nofollow(dir.as_raw_fd(), b"work", libc::O_RDONLY | libc::O_DIRECTORY)?;
-        let parts: Vec<&[u8]> = rel.components().map(|c| c.as_os_str().as_bytes()).collect();
-        let (last, parents) = parts.split_last().ok_or(io::ErrorKind::InvalidInput)?;
-        for part in parents {
-            dir = openat_nofollow(dir.as_raw_fd(), part, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        }
-        openat_nofollow(dir.as_raw_fd(), last, libc::O_RDONLY | libc::O_NONBLOCK).map(File::from)
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        let work = openat_nofollow(self.open_root()?.as_raw_fd(), b"work", flags)?;
+        open_below(work, rel, libc::O_RDONLY)
     }
 
     /// Opens the scratch root itself, without following a symlink.
@@ -268,7 +260,7 @@ impl Scratch {
     /// adds one to `files` (a directory bomb costs inodes too). Counting stops as soon as bytes
     /// pass `max_bytes` or files pass `max_files`, so one walk never visits more than
     /// `max_files + 1` entries, and it never goes deeper than [`MAX_DEPTH`] levels: a tree that
-    /// deep stops the walk with `deep` set, which counts as a file-count breach. This is the
+    /// deep stops the walk with `deep` set: with no cap exceeded, the run cannot be measured. This is the
     /// poll-time walk: whatever it cannot read or finds changed under it (permissions, a
     /// vanished entry, a directory swapped for a symlink) is skipped and counts as under the
     /// caps. See [`Scratch::usage_exact`] for the final one.
@@ -390,8 +382,8 @@ impl Scratch {
 }
 
 /// How many levels of directories below the scratch root the walks and the removal keep open at
-/// once. A deeper tree is a file-count breach for the walks, and the removal moves what is
-/// deeper up to the root first, so descriptors and stack stay bounded whatever a child builds.
+/// once. The walks stop at a deeper tree, which leaves the run unmeasured, and the removal moves what
+/// is deeper up to the root first, so descriptors and stack stay bounded whatever a child builds.
 pub const MAX_DEPTH: usize = 128;
 
 fn path_of(name: &CStr) -> PathBuf {
@@ -475,6 +467,48 @@ impl Dir {
             });
         }
     }
+}
+
+/// Access for a directory that is only searched, so one the user may enter but not list will do.
+#[cfg(target_os = "linux")]
+const SEARCH: libc::c_int = libc::O_PATH;
+#[cfg(not(target_os = "linux"))]
+const SEARCH: libc::c_int = libc::O_RDONLY;
+
+/// Opens the file at `rel` below `dir` one component at a time, following no symlink; the
+/// directories on the way are opened with `access`.
+fn open_below(mut dir: OwnedFd, rel: &Path, access: libc::c_int) -> io::Result<File> {
+    let parts: Vec<&[u8]> = rel.components().map(|c| c.as_os_str().as_bytes()).collect();
+    let (last, parents) = parts.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+    for part in parents {
+        dir = openat_nofollow(dir.as_raw_fd(), part, access | libc::O_DIRECTORY)?;
+    }
+    openat_nofollow(dir.as_raw_fd(), last, libc::O_RDONLY | libc::O_NONBLOCK).map(File::from)
+}
+
+/// Opens an input's source, following no symlink below its snapshot root: `source` without the
+/// trailing `rel`, or the parent of a source that does not end in `rel`.
+fn open_source(input: &Input) -> io::Result<File> {
+    let below = if input.source.ends_with(&input.rel) {
+        input.rel.components().count()
+    } else {
+        1
+    };
+    let root = input.source.ancestors().nth(below);
+    let root = root.ok_or(io::ErrorKind::InvalidInput)?;
+    let rel = input.source.strip_prefix(root);
+    let rel = rel.map_err(|_| io::ErrorKind::InvalidInput)?;
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    // The way to the root is the caller's, symlinks and all.
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(SEARCH | libc::O_DIRECTORY)
+        .open(root)?;
+    open_below(dir.into(), rel, SEARCH)
 }
 
 /// `openat(dirfd, name, flags)` that never follows a symlink and closes on exec.
@@ -572,11 +606,7 @@ fn open_root(path: &Path) -> io::Result<Dir> {
     let parent = CString::new(parent.as_os_str().as_bytes())?;
     let name = CString::new(name.as_bytes())?;
     // Only searched, so a temp root the user may enter but not list will do.
-    #[cfg(target_os = "linux")]
-    let access = libc::O_PATH;
-    #[cfg(not(target_os = "linux"))]
-    let access = libc::O_RDONLY;
-    let flags = access | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let flags = SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC;
     // SAFETY: `parent` is NUL-terminated.
     let fd = unsafe { libc::open(parent.as_ptr(), flags) };
     if fd < 0 {
@@ -862,6 +892,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_symlinked_parent_of_an_input_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(root.join("a/b/in"), "fine").unwrap();
+        std::fs::write(outside.join("secret"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let scratch = Scratch::create(tmp.path(), Mode::Private).unwrap();
+        let input = |rel: &str| Input {
+            rel: rel.into(),
+            source: root.join(rel),
+        };
+        let skipped = scratch.import(&[input("a/b/in"), input("link/secret")]);
+        let [refused] = &skipped[..] else {
+            panic!("{skipped:?}")
+        };
+        assert_eq!(refused.rel, Path::new("link/secret"));
+        assert!(refused.reason.contains("symlink"), "{}", refused.reason);
+        let copied = std::fs::read_to_string(scratch.path().join("work/a/b/in"));
+        assert_eq!(copied.unwrap(), "fine");
+        assert!(!scratch.path().join("work/link").exists());
+    }
+
+    #[test]
     fn a_listed_or_unreadable_mount_table_removes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -931,6 +986,10 @@ mod tests {
                 command.env(CASE, "1").output()
             };
             if !unshare(&["true"]).is_ok_and(|o| o.status.success()) {
+                assert!(
+                    std::env::var_os("BLINDHUNK_REQUIRE_USERNS").is_none(),
+                    "user namespaces are required but unavailable"
+                );
                 println!("NOT-RUN: no unprivileged user and mount namespace");
                 return;
             }

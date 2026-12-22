@@ -13,6 +13,7 @@ pub mod images;
 pub mod tar;
 
 use crate::audit;
+use crate::drain::Drain;
 use crate::env::child_env;
 use crate::local::procfs;
 use crate::outcome::{
@@ -20,21 +21,18 @@ use crate::outcome::{
     ISOLATED_NOTE, ISOLATED_RISKS, Refusal, RefusalCode, RunResult, Skipped, Start, Termination,
     leftover, note_leftover,
 };
-use crate::plan::{Arg, Context, Plan, PlanKind};
+use crate::plan::{Caps, Context, Plan, PlanKind, resolve_argv};
 use crate::scratch::{self, Mode, Scratch};
 use attrib::Attribution;
 use images::Image;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Marks a dependency directory the preparation phase finished.
@@ -57,8 +55,6 @@ const XDG: [&str; 5] = ["config", "cache", "data", "state", "runtime"];
 const ATTRIB_LIMIT: Duration = Duration::from_secs(5);
 /// GNU `tar` pads its output to a multiple of this.
 const RECORD: u64 = 10_240;
-/// With `tar::OVER_BYTES`, the refusal reasons that are cap breaches.
-const OVER_COUNT: &str = "artifact count cap exceeded";
 const NOT_IN_TIME: &str = "not collected: artifact collection passed its 30 s limit";
 // The plan's processes run as `NOBODY` and can outlive its root: another uid keeps them from
 // signalling, or writing into, the `df` that judges them.
@@ -82,64 +78,6 @@ impl Drop for Proc {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
-    }
-}
-
-/// Bounded reader: keeps at most `cap` bytes and flags the first byte beyond it.
-struct Drain {
-    buf: Arc<Mutex<Vec<u8>>>,
-    exceeded: Arc<AtomicBool>,
-    ended: Arc<AtomicBool>,
-    handle: JoinHandle<()>,
-}
-
-impl Drain {
-    fn start(mut pipe: impl Read + Send + 'static, cap: u64) -> io::Result<Self> {
-        let buf: Arc<Mutex<Vec<u8>>> = Arc::default();
-        let exceeded: Arc<AtomicBool> = Arc::default();
-        let ended: Arc<AtomicBool> = Arc::default();
-        let (b, e, done) = (buf.clone(), exceeded.clone(), ended.clone());
-        let handle = std::thread::Builder::new().spawn(move || {
-            let mut chunk = [0u8; 8192];
-            loop {
-                let n = match pipe.read(&mut chunk) {
-                    Ok(0) => return done.store(true, Ordering::SeqCst),
-                    Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return,
-                };
-                let mut buf = b.lock().unwrap_or_else(PoisonError::into_inner);
-                let room = usize::try_from(cap)
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..n.min(room)]);
-                if n > room {
-                    e.store(true, Ordering::SeqCst);
-                }
-            }
-        })?;
-        Ok(Self {
-            buf,
-            exceeded,
-            ended,
-            handle,
-        })
-    }
-
-    fn exceeded(&self) -> bool {
-        self.exceeded.load(Ordering::SeqCst)
-    }
-
-    /// Waits until `end` for EOF (the process is gone, so it comes at once), then takes what was
-    /// read, whether it passed the cap and whether it was read to its end. A pipe something else
-    /// still holds keeps the reader alive, never the caller.
-    fn finish(self, end: Instant) -> (Vec<u8>, bool, bool) {
-        while !self.handle.is_finished() && Instant::now() < end {
-            std::thread::sleep(SLICE);
-        }
-        let bytes = std::mem::take(&mut *self.buf.lock().unwrap_or_else(PoisonError::into_inner));
-        let ended = self.ended.load(Ordering::SeqCst);
-        (bytes, self.exceeded.load(Ordering::SeqCst), ended)
     }
 }
 
@@ -290,6 +228,12 @@ fn describe(out: &Output) -> String {
 /// A setup call: it must succeed, and cancellation interrupts it.
 fn control(ctx: &Context, args: &[String]) -> Result<Output, String> {
     match call(ctx, args, CONTROL_LIMIT, CONTROL_CAP, Watch::Cancel) {
+        // Said as the setup call's, so it does not read as the run's own output cap.
+        Ok(out) if out.truncated => Err(format!(
+            "the setup call `docker {}` printed more than {} MiB",
+            args.first().map_or("", String::as_str),
+            CONTROL_CAP >> 20
+        )),
         Ok(out) if out.code == Some(0) => Ok(out),
         Ok(out) => Err(describe(&out)),
         Err(e) => Err(e.to_string()),
@@ -359,11 +303,8 @@ fn deps_ready(plan: &Plan) -> Result<String, String> {
 /// the dependencies are prepared. Stops at the first failing row. Never pulls or installs.
 pub fn capability_check(plan: &Plan, ctx: &Context) -> CapabilityCheck {
     let mut checks = Vec::new();
-    let daemon = match docker(ctx, &["version", "--format", "{{.Server.Version}}"]) {
-        Ok(out) if out.code == Some(0) => Ok(format!("server {}", first_line(&out.stdout))),
-        Ok(out) => Err(describe(&out)),
-        Err(e) => Err(e.to_string()),
-    };
+    let daemon = control(ctx, &args(&["version", "--format", "{{.Server.Version}}"]))
+        .map(|out| format!("server {}", first_line(&out.stdout)));
     checks.push(row("docker", daemon));
     if checks[0].ok {
         let image = image_ref(plan).and_then(|reference| {
@@ -393,7 +334,7 @@ fn limit_fix(detail: &str) -> Option<&'static str> {
     [
         (
             "range of CPUs",
-            "lower the cpu_rate cap to the Docker host's CPU count or less",
+            "lower Caps::cpu_rate to the Docker host's CPU count or less, or leave it unset",
         ),
         (
             "Minimum memory limit",
@@ -712,7 +653,7 @@ fn create_args(
         "--memory-swap",
         &memory,
         "--cpus",
-        &caps.cpu_rate.to_string(),
+        &caps.cpu_rate_in_force().to_string(),
     ]));
     for (at, _, options) in tmpfs(plan) {
         out.extend(["--tmpfs".into(), format!("{at}:{options}")]);
@@ -742,7 +683,7 @@ fn verify(plan: &Plan, inspect: &Value, run_id: &str, user: &str) -> Result<(), 
     let host = &inspect["HostConfig"];
     let empty = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
     let caps = &plan.caps;
-    let nano_cpus = caps.cpu_rate.saturating_mul(1_000_000_000);
+    let nano_cpus = caps.cpu_rate_in_force().saturating_mul(1_000_000_000);
     let checks = [
         (host["Privileged"] == false, "the container is privileged"),
         (empty(&host["CapAdd"]), "capabilities were added"),
@@ -802,7 +743,7 @@ fn verify(plan: &Plan, inspect: &Value, run_id: &str, user: &str) -> Result<(), 
             "the process limit differs",
         ),
         (
-            caps.cpu_rate > 0 && host["NanoCpus"] == nano_cpus,
+            nano_cpus > 0 && host["NanoCpus"] == nano_cpus,
             "the cpu rate differs",
         ),
     ];
@@ -855,7 +796,7 @@ fn cap_records(plan: &Plan) -> Vec<CapRecord> {
         enforced(Cap::Memory, caps.memory),
         enforced(Cap::Processes, caps.processes),
         record(Cap::CpuTime, ms(caps.cpu_time), CapStatus::NotEnforced),
-        enforced(Cap::CpuRate, caps.cpu_rate),
+        enforced(Cap::CpuRate, caps.cpu_rate_in_force()),
         enforced(Cap::ArtifactCount, caps.artifact_count),
         enforced(Cap::ArtifactBytes, caps.artifact_bytes),
     ]
@@ -907,7 +848,10 @@ impl Done {
 /// spawned without `setsid`.
 pub fn run(plan: &Plan, ctx: &Context) -> RunResult {
     let started = Instant::now();
-    let done = go(plan, ctx);
+    // `go` writes the default CPU rate it resolved into its copy, which the records then name.
+    let mut plan = plan.clone();
+    let done = go(&mut plan, ctx);
+    let plan = &plan;
     // Scratch, container and docker clients are gone by now; only then is the run over. A container
     // that could not be removed leaves it open, so the observer's journal outlives the run.
     if done.started
@@ -957,7 +901,7 @@ enum Stop {
     Lost(String),
 }
 
-fn go(plan: &Plan, ctx: &Context) -> Done {
+fn go(plan: &mut Plan, ctx: &Context) -> Done {
     if !valid_id(&ctx.run_id) {
         return Done::error(format!("run id {:?} is not a docker-safe name", ctx.run_id));
     }
@@ -978,22 +922,21 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
     {
         return Done::error(format!("env name {name:?} is not a variable name"));
     }
-    let mut argv = Vec::new();
-    for arg in &plan.argv {
-        match arg {
-            Arg::Lit(text) => argv.push(text.clone()),
-            Arg::Work { prefix, rel } if scratch::clean_rel(Path::new(rel)) => {
-                argv.push(format!("{prefix}{work}/{rel}"));
-            }
-            Arg::Work { .. } | Arg::FromTool(_) => {
-                return Done::error("argv holds a path outside the work directory or tool output");
-            }
-        }
-    }
+    let Some(argv) = resolve_argv(&plan.argv, work) else {
+        return Done::error("argv holds a path outside the work directory or tool output");
+    };
     if argv.is_empty() {
         return Done::error("argv is empty");
     }
     let mut check = capability_check(plan, ctx);
+    if check.passed && plan.caps.cpu_rate.is_none() {
+        // An unanswered count leaves two, which docker itself refuses on a one-CPU host.
+        let cpus = control(ctx, &args(&["info", "--format", "{{.NCPU}}"]))
+            .ok()
+            .and_then(|out| first_line(&out.stdout).parse().ok());
+        plan.caps.cpu_rate = Some(Caps::default_cpu_rate(cpus.unwrap_or(0)));
+    }
+    let plan: &Plan = plan;
     // Before the verdict: a cancel cuts a check short, which is no reason to refuse.
     if (ctx.cancel)() {
         return Done::new(Termination::Cancelled);
@@ -1070,8 +1013,9 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
     let refuse = |mut done: Done, mut check: CapabilityCheck, row_name: &str, detail: String| {
         check.checks.push(row(row_name, Err(detail)));
         check.passed = false;
+        let refused = Termination::Refused(refusal(plan, &check));
         done.check = Some(check);
-        done
+        (done, refused)
     };
     // A cancel kills the client, not the daemon's work: a `create` that lands anyway is caught by
     // the sweep below or, through the journal entry, at a later start.
@@ -1084,7 +1028,7 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
     let id = match created {
         Ok(id) => id,
         Err(e) => {
-            let done = refuse(done, check, "create", e);
+            let (done, refused) = refuse(done, check, "create", e);
             // A failed or killed create may still land in the daemon: watch the label until quiet.
             let quiet = quiesce(ctx, &container.cut);
             let mut done = done;
@@ -1094,9 +1038,7 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
                 container.clean = true;
                 done.started = false;
             }
-            let mut done = settle(ctx, done, &mut container, |c| {
-                Termination::Refused(refusal(plan, c))
-            });
+            let mut done = settle(ctx, done, &mut container, refused);
             if let Err(e) = quiet {
                 let why = format!("cannot remove a container the failed create left: {e}");
                 if !matches!(
@@ -1122,17 +1064,13 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
             .checks
             .push(row("container", Ok("isolation options verified".into()))),
         Err(e) => {
-            let done = refuse(done, check, "container", e);
-            return settle(ctx, done, &mut container, |c| {
-                Termination::Refused(refusal(plan, c))
-            });
+            let (done, refused) = refuse(done, check, "container", e);
+            return settle(ctx, done, &mut container, refused);
         }
     }
     if let Err(e) = control(ctx, &args(&["start", &id])) {
-        let done = refuse(done, check, "start", e);
-        return settle(ctx, done, &mut container, |c| {
-            Termination::Refused(refusal(plan, c))
-        });
+        let (done, refused) = refuse(done, check, "start", e);
+        return settle(ctx, done, &mut container, refused);
     }
     done.check = Some(check);
     // Resolved now, while the main process surely runs; judged only if the plan ends by itself.
@@ -1161,14 +1099,14 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
     mkdir.extend(dirs);
     if let Err(e) = control(ctx, &mkdir) {
         let message = format!("cannot prepare the container: {e}");
-        return settle(ctx, done, &mut container, |_| Termination::Error(message));
+        return settle(ctx, done, &mut container, Termination::Error(message));
     }
     if !prepare {
         let mut copy = exec_prefix("/");
         copy.extend(args(&[CP, "-R", "/inputs/.", work]));
         if let Err(e) = control(ctx, &copy) {
             let message = format!("cannot copy the inputs: {e}");
-            return settle(ctx, done, &mut container, |_| Termination::Error(message));
+            return settle(ctx, done, &mut container, Termination::Error(message));
         }
     }
 
@@ -1296,7 +1234,7 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         // As at trusted-local: the first cap hit ends the run, with no partial artifacts.
         let over = |s: &Skipped| match s.reason.as_str() {
             tar::OVER_BYTES => Some(Cap::ArtifactBytes),
-            OVER_COUNT => Some(Cap::ArtifactCount),
+            tar::OVER_COUNT => Some(Cap::ArtifactCount),
             _ => None,
         };
         if let Some(cap) = done.refused_artifacts.iter().find_map(over) {
@@ -1331,15 +1269,12 @@ fn settle(
     ctx: &Context,
     mut done: Done,
     container: &mut Container,
-    termination: impl FnOnce(&CapabilityCheck) -> Termination,
+    termination: Termination,
 ) -> Done {
     done.termination = if (ctx.cancel)() {
         Termination::Cancelled
     } else {
-        termination(done.check.as_ref().unwrap_or(&CapabilityCheck {
-            passed: true,
-            checks: Vec::new(),
-        }))
+        termination
     };
     finish(done, container)
 }
@@ -1539,7 +1474,7 @@ fn collect(
             Judged::Absent => {}
             Judged::Refused(reason) => refuse(&reason),
             Judged::File(_) if artifacts.len() as u64 >= plan.caps.artifact_count => {
-                refuse(OVER_COUNT);
+                refuse(tar::OVER_COUNT);
             }
             Judged::File(ref data) if total + data.len() as u64 > plan.caps.artifact_bytes => {
                 refuse(tar::OVER_BYTES);
@@ -1560,8 +1495,9 @@ fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::DockerCli;
+    use crate::plan::{Arg, DockerCli};
     use std::process::Command;
+    use std::sync::Arc;
 
     const CASE: &str = "BH_OCI_CASE";
 
@@ -1648,6 +1584,18 @@ mod tests {
             format!(
                 "tool:docker {program} version --format {{{{.Server.Version}}}}\ntool:docker {program} ps -aq\n"
             )
+        );
+    }
+
+    #[test]
+    fn a_setup_call_cut_at_its_cap_names_the_setup_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::default();
+        ctx.docker.program = fake_docker(dir.path(), "head -c 5000000 /dev/zero\n");
+        let why = control(&ctx, &args(&["inspect"])).err().unwrap();
+        assert_eq!(
+            why,
+            "the setup call `docker inspect` printed more than 4 MiB"
         );
     }
 

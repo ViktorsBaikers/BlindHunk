@@ -1,9 +1,9 @@
 //! Trusted-local caps: each cap ends a run as `CapExceeded` (or `Timeout` for wall time) and the
 //! run records an honest status per cap. Every test owns a temp root and injects every `Context`
 //! field; none reads or mutates the process env. Tests are gated on the observable state of a
-//! run (its termination, survivors and leftovers) and never assert on elapsed time; a watchdog
-//! aborts the process so a hang fails instead of stalling. The elapsed time of each run is only
-//! printed, as evidence.
+//! run (its termination, survivors and leftovers); a watchdog aborts the process so a hang fails
+//! instead of stalling. Only the per-cap cases assert on elapsed time (AC-008: the cap plus 5 s);
+//! elsewhere it is printed, as evidence.
 
 mod support;
 
@@ -256,8 +256,21 @@ mod linux {
             let _sweep = Sweep::new(case.tag);
             let mut p = sh(&case.script);
             (case.tweak)(&mut p);
+            // Only the two time caps take their own limit to trip; the others trip at once.
+            let limit = match case.cap {
+                Cap::WallTime => p.caps.wall_time,
+                Cap::CpuTime => p.caps.cpu_time,
+                _ => Duration::ZERO,
+            };
+            let started = Instant::now();
             let r = run_clean(&p, &root);
+            let took = started.elapsed();
             assert_eq!(r.termination, case.want, "{:?}", case.cap);
+            assert!(
+                took <= limit + Duration::from_secs(5),
+                "{:?} ended {took:?} after the start",
+                case.cap
+            );
             assert!(
                 r.artifacts.is_empty(),
                 "a capped run keeps no artifacts: {:?}",

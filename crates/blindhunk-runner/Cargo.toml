@@ -16,8 +16,4 @@ tempfile = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The locked dependencies are declared once here; the backend slices that use them land later.
-[lints.cargo]
-unused_dependencies = "allow"
-
 # The refusal tests assert on the spawn log, which only exists under test-hooks.

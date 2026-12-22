@@ -2,8 +2,10 @@
 
 use crate::cancel;
 use crate::outcome::RunObserver;
+use crate::scratch;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,10 +47,26 @@ pub enum Arg {
     FromTool(String),
 }
 
+/// `argv` as the child gets it, with its work directory at `work`; `None` when an entry would leave
+/// that directory or is tool output.
+pub(crate) fn resolve_argv(argv: &[Arg], work: impl Display) -> Option<Vec<String>> {
+    argv.iter()
+        .map(|arg| match arg {
+            Arg::Lit(text) => Some(text.clone()),
+            Arg::Work { prefix, rel } if scratch::clean_rel(Path::new(rel)) => {
+                Some(format!("{prefix}{work}/{rel}"))
+            }
+            Arg::Work { .. } | Arg::FromTool(_) => None,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Input {
     /// Work-relative destination.
     pub rel: PathBuf,
+    /// A regular file. No symlink is followed in the trailing components that equal `rel`, or in
+    /// the last one when they differ.
     pub source: PathBuf,
 }
 
@@ -80,7 +98,24 @@ pub struct Caps {
     pub scratch_files: u64,
     pub artifact_count: u64,
     pub artifact_bytes: u64,
-    pub cpu_rate: u64,
+    /// CPUs an isolated run may use. `None` is two, or the Docker host's count when it has fewer.
+    pub cpu_rate: Option<u64>,
+}
+
+const DEFAULT_CPU_RATE: u64 = 2;
+
+impl Caps {
+    pub(crate) fn cpu_rate_in_force(&self) -> u64 {
+        self.cpu_rate.unwrap_or(DEFAULT_CPU_RATE)
+    }
+
+    /// The default rate on a host of `cpus` CPUs, where zero is an unreadable count.
+    pub(crate) fn default_cpu_rate(cpus: u64) -> u64 {
+        match cpus {
+            0 => DEFAULT_CPU_RATE,
+            n => DEFAULT_CPU_RATE.min(n),
+        }
+    }
 }
 
 impl Default for Caps {
@@ -96,7 +131,7 @@ impl Default for Caps {
             scratch_files: 10_000,
             artifact_count: 64,
             artifact_bytes: 256 << 20,
-            cpu_rate: 2,
+            cpu_rate: None,
         }
     }
 }

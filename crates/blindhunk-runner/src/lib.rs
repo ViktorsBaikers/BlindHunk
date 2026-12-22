@@ -3,6 +3,7 @@
 
 pub mod audit;
 pub mod cancel;
+mod drain;
 pub mod env;
 pub mod exec;
 pub mod journal;

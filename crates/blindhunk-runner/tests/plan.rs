@@ -380,7 +380,7 @@ fn default_caps_match_dec003() {
         (256 << 20, 10_000)
     );
     assert_eq!((caps.artifact_count, caps.artifact_bytes), (64, 256 << 20));
-    assert_eq!(caps.cpu_rate, 2);
+    assert_eq!(caps.cpu_rate, None);
 }
 
 #[cfg(feature = "test-hooks")]
@@ -403,4 +403,14 @@ fn spawn_log_hook_appends_one_line_per_record() {
         std::fs::read_to_string(&log).unwrap(),
         "project python -m\n"
     );
+}
+
+/// DEC-040: reading alone would hide that trusted-local code can change the user's files.
+#[test]
+fn trusted_local_says_outside_paths_are_writable() {
+    use blindhunk_runner::outcome::{TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS};
+    for text in [TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS[0]] {
+        let limit = "stay readable and writable, with your user's rights";
+        assert!(text.contains(limit), "{text}");
+    }
 }
