@@ -223,7 +223,7 @@ pub struct Start {
     pub scratch: PathBuf,
     pub container: Option<String>,
     pub label: Option<String>,
-    /// The id of the Docker daemon that holds `container`, where it answered.
+    /// The id of the Docker daemon that holds `container`; empty where it did not answer.
     pub daemon: Option<String>,
 }
 

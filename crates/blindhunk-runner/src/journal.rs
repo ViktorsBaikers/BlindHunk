@@ -41,10 +41,11 @@ struct Begin {
     /// Pids mean nothing after another boot, or in another pid namespace.
     boot: String,
     pid_ns: u64,
-    /// A hash of the machine id: with the journal on a share, a different boot id is not a reboot.
+    /// A hash of the machine id, empty on a host without one: with the journal on a share, a
+    /// different boot id is not a reboot. Absent only in an entry older than this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     machine: Option<String>,
-    /// The id of the Docker daemon that holds `container`.
+    /// The id of the Docker daemon that holds `container`, empty when it did not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     daemon: Option<String>,
     temp_root: PathBuf,
@@ -251,7 +252,7 @@ impl RunObserver for Journal {
             tier: start.tier.as_str().into(),
             boot: boot.unwrap_or_default(),
             pid_ns: pid_ns.unwrap_or_default(),
-            machine: machine_id(),
+            machine: Some(machine_id().unwrap_or_default()),
             daemon: start.daemon.clone(),
             temp_root: start.temp_root.clone(),
             scratch: start.scratch.clone(),
@@ -365,8 +366,7 @@ pub fn recover(dir: &Path, ctx: &Context) -> RecoverReport {
         let recovered = &mut report.recovered;
         if let Err(why) = recover_one(&path, &id, ctx, &mut docker_until, recovered) {
             report.warnings.push(format!(
-                "journal {}: {why}; if this repeats, clean up what it names and delete the file",
-                path.display()
+                "journal {path:?}: {why}; if this repeats, clean up what it names and delete the file"
             ));
         }
     }
@@ -556,16 +556,21 @@ fn recover_one(
     if start.run_id != id {
         return Err("names another run; left alone".into());
     }
-    if let (Some(theirs), Some(ours)) = (&start.machine, machine_id())
-        && *theirs != ours
-    {
-        return Err("written on another machine, which has to recover it; left alone".into());
-    }
     let Some(boot) = boot_id(&ctx.proc_root).filter(|_| !start.boot.is_empty()) else {
         return Err("cannot tell which boot wrote it; left alone".into());
     };
     // After another boot the owner is gone and every journaled pid is a stranger's.
     let same_boot = boot == start.boot;
+    if let Some(theirs) = &start.machine {
+        let ours = machine_id().unwrap_or_default();
+        // A side without an id proves nothing: then only the same boot shows the same machine.
+        if *theirs != ours && (!same_boot || !(theirs.is_empty() || ours.is_empty())) {
+            return Err(format!(
+                "written on another machine, which has to recover it; left alone; {}",
+                named(start)
+            ));
+        }
+    }
     if same_boot {
         if pid_namespace(&ctx.proc_root) != Some(start.pid_ns) {
             return Err("written in another or an unreadable pid namespace; left alone".into());
@@ -585,24 +590,27 @@ fn recover_one(
         // One limit for all the Docker work of this start.
         let until = docker_until.get_or_insert_with(|| Instant::now() + DOCKER_WAIT);
         // Another daemon has no such label, which says nothing about the container.
-        let elsewhere =
-            start
-                .daemon
-                .as_ref()
-                .and_then(|theirs| match oci::daemon_id(ctx, *until) {
-                    Ok(ours) if ours == *theirs => None,
-                    Ok(ours) => Some(format!(
-                        "its container is on the Docker daemon {theirs:?}, not on this one \
-                     ({ours:?}); point DOCKER_HOST or the docker context at it and run again"
-                    )),
-                    Err(e) => {
-                        *until = Instant::now();
-                        Some(format!(
-                            "cannot tell which Docker daemon this is ({e}); start Docker daemon \
-                         {theirs:?} or point DOCKER_HOST at it and run again"
-                        ))
-                    }
-                });
+        let unrecorded = start.daemon.as_deref() == Some("");
+        let elsewhere = start
+            .daemon
+            .as_ref()
+            .filter(|_| !unrecorded)
+            .and_then(|theirs| match oci::daemon_id(ctx, *until) {
+                Ok(ours) if ours == *theirs => None,
+                Ok(ours) => Some(format!(
+                    "its container is on the Docker daemon {theirs:?}, not on this one \
+                     ({ours:?}); point DOCKER_HOST or the docker context at it and run again; {}",
+                    named(start)
+                )),
+                Err(e) => {
+                    *until = Instant::now();
+                    Some(format!(
+                        "cannot tell which Docker daemon this is ({e}); start Docker daemon \
+                         {theirs:?} or point DOCKER_HOST at it and run again; {}",
+                        named(start)
+                    ))
+                }
+            });
         let swept = match elsewhere {
             Some(why) => {
                 failed = Some(why);
@@ -610,6 +618,14 @@ fn recover_one(
             }
             None => oci::sweep_by(ctx, id, *until),
         };
+        // Which daemon ran it is not known, so only one that lists the container ends the entry.
+        if unrecorded && matches!(swept, Ok(false)) {
+            failed = Some(format!(
+                "the Docker daemon of its container was not recorded and this one does not list \
+                 it; point DOCKER_HOST or the docker context at the one that ran it and run again; {}",
+                named(start)
+            ));
+        }
         match swept {
             Ok(any) => removed |= any,
             Err(Unswept::Containers(e)) => {
@@ -618,7 +634,10 @@ fn recover_one(
             Err(Unswept::Daemon(e)) => {
                 // The other entries would only wait as long for the same answer.
                 *until = Instant::now();
-                failed = Some(format!("cannot remove its containers: {e}"));
+                failed = Some(format!(
+                    "cannot remove its containers: {e}; {}",
+                    named(start)
+                ));
             }
         }
     }
@@ -651,6 +670,13 @@ fn recover_one(
         None if waiting => Ok(()),
         None => fs::remove_file(path).or_else(gone),
     }
+}
+
+/// What only the user can delete when the entry's machine or daemon never comes back.
+fn named(start: &Begin) -> String {
+    let staging = start.staging.as_ref();
+    let staging = staging.map_or_else(String::new, |d| format!(", its staging directory {d:?}"));
+    format!("its scratch is {:?}{staging}", start.scratch)
 }
 
 /// Appends the `recovered` record to the locked entry `file`, which holds `bytes`. A record that

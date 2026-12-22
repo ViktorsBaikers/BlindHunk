@@ -1740,28 +1740,56 @@ fn recovery_keeps_the_entry_of_another_docker_daemon() {
         assert!(path.exists() && !other.exists(), "{report:?}");
         assert!(report.warnings[0].contains(why), "{:?}", report.warnings);
     }
-    let same = "case \"$1\" in info) echo aaaa;; esac";
-    context.docker.program = script(&tmp.join("docker-same"), same);
+    // Asked at start and not told: only a daemon that lists the container may end the entry.
+    amend(&path, |r| r["daemon"] = json!(""));
+    context.docker.program = script(&tmp.join("docker-none"), "true");
     let report = recover(&journal, &context);
-    assert!(!path.exists(), "{report:?}");
+    assert!(path.exists(), "{report:?}");
+    let why = &report.warnings[0];
+    assert!(why.contains("was not recorded"), "{why}");
+    assert!(why.contains(&format!("{path:?}")), "{why}");
+    let scratch = tmp.join("bh-work-run-daemon");
+    assert!(why.contains(&format!("scratch is {scratch:?}")), "{why}");
+    let gone = tmp.join("removed");
+    let listed = format!(
+        "case \"$1\" in ps) [ -e '{m}' ] || echo ab;; rm) : > '{m}';; esac",
+        m = gone.display()
+    );
+    context.docker.program = script(&tmp.join("docker-listed"), &listed);
+    let report = recover(&journal, &context);
+    assert!(!path.exists() && gone.exists(), "{report:?}");
 }
 
-/// DEC-046: another machine's entry is left alone, whatever its boot id says.
+/// DEC-047: another machine's entry is left alone, and so is one that only one side can name when
+/// the boot differs.
 #[test]
 fn recovery_leaves_the_entry_of_another_machine() {
     let _watchdog = watchdog();
     let (_tmp, tmp) = temp();
     let journal = dir_in(&tmp, "journal");
     let mut entry = Entry::new("run-elsewhere", &tmp);
-    entry.boot = "another boot".into();
     fs::create_dir(&entry.scratch).unwrap();
+    let staged = dir_in(&tmp, "bh-work-new\nline");
+    for theirs in ["0123456789abcdef", ""] {
+        entry.boot = "another boot".into();
+        let path = entry.write(&journal, &[]);
+        amend(&path, |r| {
+            r["machine"] = json!(theirs);
+            r["staging"] = json!(staged);
+        });
+        let report = recover(&journal, &ctx(&tmp));
+        assert!(path.exists() && entry.scratch.exists(), "{report:?}");
+        let why = &report.warnings[0];
+        assert!(why.contains("another machine"), "{why}");
+        for named in [&path, &entry.scratch, &staged] {
+            assert!(why.contains(&format!("{named:?}")), "{why}");
+        }
+        assert!(!why.contains('\n'), "{why}");
+    }
+    // The same boot shows the same machine.
+    entry.boot = boot();
     let path = entry.write(&journal, &[]);
-    amend(&path, |r| r["machine"] = json!("0123456789abcdef"));
+    amend(&path, |r| r["machine"] = json!(""));
     let report = recover(&journal, &ctx(&tmp));
-    assert!(path.exists() && entry.scratch.exists(), "{report:?}");
-    assert!(
-        report.warnings[0].contains("another machine"),
-        "{:?}",
-        report.warnings
-    );
+    assert!(!path.exists() && !entry.scratch.exists(), "{report:?}");
 }

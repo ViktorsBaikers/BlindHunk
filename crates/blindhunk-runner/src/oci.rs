@@ -1082,7 +1082,8 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
             .unwrap_or_default();
         let mut words = info.split_whitespace();
         let cpus = words.next().and_then(|n| n.parse::<u64>().ok());
-        daemon = words.next().map(String::from);
+        // Empty where `docker info` did not say: recovery must not take 'not listed' for gone.
+        daemon = Some(words.next().unwrap_or_default().to_string());
         // Unanswered, the rate stays unnamed and is two, which docker refuses on a one-CPU host.
         if plan.caps.cpu_rate.is_none() {
             let cpus = cpus.filter(|cpus| *cpus > 0);
@@ -2034,7 +2035,8 @@ mod tests {
         impl RunObserver for Stuck {
             fn on_start(&self, start: &Start) -> io::Result<()> {
                 std::fs::set_permissions(&start.temp_root, PermissionsExt::from_mode(0o500))?;
-                Err(io::Error::other("no journal"))
+                let daemon = &start.daemon;
+                Err(io::Error::other(format!("no journal, daemon {daemon:?}")))
             }
         }
         let dir = tempfile::tempdir().unwrap();
@@ -2053,6 +2055,9 @@ mod tests {
         };
         let r = crate::execute(&sample_plan(false), &ctx);
         std::fs::set_permissions(&temp, PermissionsExt::from_mode(0o700)).unwrap();
+        // A daemon that did not say who it is is recorded as unknown, not as none.
+        let why = format!("{:?}", r.termination);
+        assert!(why.contains(r#"daemon Some(\"\")"#), "{why}");
         let risks = &r.execution.residual_risks;
         assert!(
             risks.iter().any(|risk| risk.starts_with("left behind: ")),
