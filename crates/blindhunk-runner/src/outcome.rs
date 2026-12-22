@@ -19,6 +19,8 @@ pub const TRUSTED_LOCAL_RISKS: [&str; 4] = [
     "polled caps may overshoot by one poll interval before the kill",
     "a scratch tree deeper than 128 levels cannot be measured and ends the run as budget_unobservable",
 ];
+/// Added to the risks of a trusted-local run where `/proc` hides processes, or may.
+pub const HIDEPID_RISK: &str = "/proc hides processes on this host (hidepid), so a process that makes itself non-dumpable can escape the limits and outlive the run";
 pub const ISOLATED_RISKS: [&str; 1] =
     ["the host kernel is shared, so this is not a hostile multi-tenant sandbox"];
 

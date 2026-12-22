@@ -12,9 +12,9 @@ use crate::audit;
 use crate::drain::{CUT, Drain};
 use crate::env::child_env;
 use crate::outcome::{
-    Artifact, Backend, Cap, CapRecord, CapStatus, Execution, JOURNAL_FAILED, RunObserver,
-    RunResult, Skipped, Start, TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS, Termination, leftover,
-    note_leftover,
+    Artifact, Backend, Cap, CapRecord, CapStatus, Execution, HIDEPID_RISK, JOURNAL_FAILED,
+    RunObserver, RunResult, Skipped, Start, TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS, Termination,
+    leftover, note_leftover,
 };
 use crate::plan::{Caps, Context, Plan, resolve_argv};
 use crate::scratch::{self, Mode, Scratch};
@@ -233,6 +233,9 @@ pub(crate) fn run(plan: &Plan, ctx: &Context) -> RunResult {
             recovered_runs: 0,
         },
     };
+    if POLLED && procfs::hides(&ctx.proc_root) {
+        result.execution.residual_risks.push(HIDEPID_RISK.into());
+    }
     if let Some(why) = done.leftover {
         note_leftover(&mut result.execution, &why);
     }
@@ -301,8 +304,11 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
     done.skipped_inputs = skipped_inputs;
     // Strays are swept first, so nothing still writes into what is about to go.
     drop(active);
-    if let Err(e) = scratch.remove() {
-        done.leftover = Some(leftover(&mut done.termination, e));
+    let removed = scratch.remove().err().map(|e| e.to_string());
+    let left: Vec<_> = done.leftover.take().into_iter().chain(removed).collect();
+    if !left.is_empty() {
+        let why = io::Error::other(left.join("; "));
+        done.leftover = Some(leftover(&mut done.termination, why));
     }
     done
 }
@@ -667,6 +673,20 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// The tracked processes not known to be gone: still running, or of this user and unreadable.
+    fn survivors(&self) -> Vec<u32> {
+        let proc_root = self.swarm.proc_root;
+        let left = |id: &&Identity| match procfs::record(proc_root, id.pid) {
+            Ok(stat) => {
+                stat.is_some_and(|s| s.starttime == id.starttime && !matches!(s.state, 'Z' | 'X'))
+            }
+            Err(_) => procfs::own_since(proc_root, id.pid).is_some(),
+        };
+        // A reaped root is gone, whatever now holds its pid.
+        let tracked = self.swarm.tracked.iter().skip(usize::from(self.ended));
+        tracked.filter(left).map(|id| id.pid).collect()
+    }
+
     fn alive(&mut self) -> bool {
         if cfg!(target_os = "linux") {
             self.swarm.any_alive()
@@ -1014,6 +1034,11 @@ fn supervise(
         std::thread::sleep(SLICE);
     };
     live.kill_tree(matches!(stop, Some(Stop::Wall | Stop::Cancel)));
+    let survivors: Vec<String> = live
+        .survivors()
+        .iter()
+        .map(|pid| format!("process {pid} is still running or cannot be read"))
+        .collect();
     let termination = match stop {
         None => {
             // The tree is dead: open what the child shut so the walks below can read it.
@@ -1053,6 +1078,7 @@ fn supervise(
         Some(Stop::Unobservable(reason)) => Termination::BudgetUnobservable(reason),
     };
     let mut done = Done::new(termination, work.clone());
+    done.leftover = (!survivors.is_empty()).then(|| survivors.join("; "));
     let (out_over, err_over);
     active.sweep_if_last();
     let end = Instant::now() + Duration::from_secs(2);

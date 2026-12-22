@@ -134,6 +134,32 @@ pub(crate) fn list_all(proc_root: &Path) -> io::Result<(Table, Vec<Unreadable>)>
     Ok((table, unreadable))
 }
 
+/// True unless the mount table shows a `/proc` that hides no process: a table that cannot be read
+/// or parsed proves nothing.
+pub(crate) fn hides(proc_root: &Path) -> bool {
+    std::fs::read(proc_root.join("self/mountinfo")).map_or(true, |text| hides_in(&text))
+}
+
+fn hides_in(mountinfo: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(mountinfo);
+    // The last mount on `/proc` is the one on top.
+    let options = text.lines().rev().find_map(|line| {
+        let (mount, fs) = line.split_once(" - ")?;
+        let mut mount = mount.split(' ').skip(4);
+        let (point, per_mount) = (mount.next()?, mount.next()?);
+        let mut fs = fs.split(' ');
+        let (kind, _, per_fs) = (fs.next()?, fs.next()?, fs.next()?);
+        (point == "/proc" && kind == "proc").then_some([per_mount, per_fs])
+    });
+    options.is_none_or(|options| {
+        let mut options = options.iter().flat_map(|o| o.split(','));
+        options.any(|o| {
+            o.strip_prefix("hidepid=")
+                .is_some_and(|v| !matches!(v, "0" | "off"))
+        })
+    })
+}
+
 /// Processes in `table` outside `tracked` whose parent chain reaches a tracked process. With
 /// `adopt`, a process reparented to this one also counts when it is an orphan of a tracked tree
 /// (see [`Adopt`]); its own descendants follow.
@@ -246,6 +272,33 @@ pub fn clock_ticks_per_second() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidepid_is_read_from_the_proc_mount() {
+        let proc = |options: &str| {
+            format!("25 30 0:23 / /proc rw,nosuid,noexec shared:12 - proc proc {options}\n")
+        };
+        for options in ["rw", "rw,gid=5", "rw,hidepid=0", "rw,hidepid=off"] {
+            assert!(!hides_in(proc(options).as_bytes()), "{options}");
+        }
+        for options in [
+            "rw,hidepid=1",
+            "rw,hidepid=2",
+            "rw,hidepid=invisible",
+            "rw,gid=5,hidepid=ptraceable",
+            "rw,hidepid=noaccess",
+        ] {
+            assert!(hides_in(proc(options).as_bytes()), "{options}");
+        }
+        assert!(!hides_in((proc("rw,hidepid=2") + &proc("rw")).as_bytes()));
+        for unknown in [
+            "",
+            "25 30 0:23 / /proc rw\n",
+            "24 30 0:22 / /sys rw - sysfs sysfs rw\n",
+        ] {
+            assert!(hides_in(unknown.as_bytes()), "{unknown}");
+        }
+    }
 
     #[test]
     fn stat_parses_comm_with_parens() {

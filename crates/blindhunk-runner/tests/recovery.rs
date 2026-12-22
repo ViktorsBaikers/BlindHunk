@@ -1609,3 +1609,33 @@ fn recovery_forgets_a_pid_that_another_user_reused() {
     let report = recover(&journal, &context);
     assert!(!path.exists(), "{report:?}");
 }
+
+/// An owner is this user's process: a pid that another user holds was reused. A uid that cannot
+/// be read proves nothing.
+#[test]
+fn recovery_judges_an_unreadable_owner_by_its_uid() {
+    let _watchdog = watchdog();
+    // SAFETY: no arguments and no failure mode.
+    assert_ne!(
+        unsafe { libc::geteuid() },
+        0,
+        "run this test as an ordinary user"
+    );
+    // Root owns `/proc`, and its `stat` is no process record; the other target is its own name.
+    for (target, gone) in [("/proc", true), ("4000000", false)] {
+        let (_tmp, tmp) = temp();
+        let proc_root = fake_proc(&tmp, "proc");
+        symlink(target, proc_root.join("4000000")).unwrap();
+        let journal = dir_in(&tmp, "journal");
+        let mut entry = Entry::new("run-owner", &tmp);
+        entry.owner = (4_000_000, 1);
+        let path = entry.write(&journal, &[]);
+        let mut context = ctx(&tmp);
+        context.proc_root = proc_root;
+        let report = recover(&journal, &context);
+        assert_eq!(path.exists(), !gone, "{report:?}");
+        let why = "kept: cannot tell whether its owner, process 4000000, is alive";
+        let warned = report.warnings.iter().any(|w| w.contains(why));
+        assert_eq!(warned, !gone, "{report:?}");
+    }
+}

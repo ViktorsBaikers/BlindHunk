@@ -75,13 +75,14 @@ pub fn cgroup_dir(
     pid: &str,
     id: &str,
 ) -> Result<PathBuf, String> {
-    let file = proc_root.join(pid.trim()).join("cgroup");
     if !pid.trim().parse::<u32>().is_ok_and(|pid| pid > 0) {
+        // What was printed is not repeated: it is whatever `docker inspect` said.
         return Err(unobservable(&format!(
-            "{} (no container pid)",
-            file.display()
+            "{}/<pid>/cgroup (no container pid)",
+            proc_root.display()
         )));
     }
+    let file = proc_root.join(pid.trim()).join("cgroup");
     let text = read(&file)?;
     text.lines()
         .find_map(|line| line.strip_prefix("0::/"))
@@ -252,6 +253,12 @@ mod tests {
         assert_eq!(
             cgroup("0::/system.slice/docker-abc.scope\n", "7"),
             Ok("/cg/system.slice/docker-abc.scope".into())
+        );
+        // What `docker inspect` printed is not repeated.
+        let why = cgroup("0::/docker/abc\n", "not-a-pid").unwrap_err();
+        assert!(
+            why.contains("no container pid") && !why.contains("not-a-pid"),
+            "{why}"
         );
         for (line, pid) in [
             ("0::/system.slice/docker-def.scope\n", "7"),

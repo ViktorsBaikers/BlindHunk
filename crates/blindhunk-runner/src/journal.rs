@@ -370,13 +370,23 @@ fn parse(bytes: &[u8]) -> Result<Vec<Record>, String> {
     Ok(records)
 }
 
-/// True only on proof: no such process, another start time, or a zombie.
-fn owner_dead(proc_root: &Path, owner: Owner) -> bool {
-    match procfs::record(proc_root, owner.pid) {
+/// True only on proof: no such process, another start time, a zombie, or a pid that another user
+/// holds, as an owner is always this user's. An error says why nothing could be told.
+fn owner_dead(proc_root: &Path, owner: Owner) -> Result<bool, String> {
+    Ok(match procfs::record(proc_root, owner.pid) {
         Ok(Some(s)) => s.starttime != owner.starttime || s.state == 'Z',
         Ok(None) => proc_root.join("self/stat").exists(),
-        Err(_) => false,
-    }
+        Err(_) => {
+            let dir = fs::metadata(proc_root.join(owner.pid.to_string())).map_err(|e| {
+                format!(
+                    "kept: cannot tell whether its owner, process {}, is alive: {e}",
+                    owner.pid
+                )
+            })?;
+            // SAFETY: no arguments and no failure mode.
+            dir.uid() != unsafe { libc::geteuid() }
+        }
+    })
 }
 
 /// Kills the journaled processes that still match, with what descends from them now. True when
@@ -533,7 +543,7 @@ fn recover_one(
         if pid_namespace(&ctx.proc_root) != Some(start.pid_ns) {
             return Err("written in another or an unreadable pid namespace; left alone".into());
         }
-        if !owner_dead(&ctx.proc_root, start.owner) {
+        if !owner_dead(&ctx.proc_root, start.owner)? {
             return Ok(());
         }
     }

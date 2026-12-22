@@ -882,6 +882,80 @@ mod linux {
         assert_eq!(r.termination, Termination::CapExceeded(Cap::Processes));
     }
 
+    /// Once the root's child is tracked, shows the run a `/proc` where it cannot be read.
+    struct Hides {
+        dir: PathBuf,
+        root: AtomicU32,
+        child: AtomicU32,
+    }
+
+    impl RunObserver for Hides {
+        fn on_root(&self, pid: u32, _: u64, _: u32) -> io::Result<()> {
+            self.root.store(pid, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn on_proc(&self, pid: u32, _: u64, _: u32) {
+            if self
+                .child
+                .compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let fake = self.dir.join("fake");
+                std::fs::create_dir_all(fake.join(pid.to_string())).unwrap();
+                std::fs::write(fake.join(pid.to_string()).join("stat"), "no record").unwrap();
+                let root = self.root.load(Ordering::SeqCst);
+                std::os::unix::fs::symlink(format!("/proc/{root}"), fake.join(root.to_string()))
+                    .unwrap();
+                std::os::unix::fs::symlink(&fake, self.dir.join("next")).unwrap();
+                std::fs::rename(self.dir.join("next"), self.dir.join("proc")).unwrap();
+            }
+        }
+    }
+
+    /// A tracked process that cannot be read at the final kill is named, and a `/proc` whose
+    /// mount options cannot be read is taken for one that hides processes.
+    #[test]
+    fn a_tracked_process_that_outlives_the_kill_is_reported() {
+        let _watchdog = support::watchdog();
+        let (tmp, root) = temp_root();
+        std::os::unix::fs::symlink("/proc", tmp.path().join("proc")).unwrap();
+        let hides = Arc::new(Hides {
+            dir: tmp.path().into(),
+            root: AtomicU32::new(0),
+            child: AtomicU32::new(0),
+        });
+        let mut ctx = context(&root, Vec::new());
+        ctx.proc_root = tmp.path().join("proc");
+        ctx.observer = Some(hides.clone());
+        // In its own session, so the root's group kill misses it.
+        let p = sh(&format!(
+            "setsid sleep {} >/dev/null 2>&1 & exec sleep 2",
+            mark(32)
+        ));
+        let r = execute(&p, &ctx);
+        for pid in survivors(&mark(32)) {
+            // SAFETY: plain `kill` of a pid just found running our marked command.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        let child = hides.child.load(Ordering::SeqCst);
+        let risks = &r.execution.residual_risks;
+        let left = format!("left behind: process {child} ");
+        assert!(
+            risks.iter().any(|risk| risk.starts_with(&left)),
+            "{risks:?}"
+        );
+        assert!(
+            risks.iter().any(|risk| risk.contains("(hidepid)")),
+            "{risks:?}"
+        );
+        assert!(
+            matches!(r.termination, Termination::BudgetUnobservable(_)),
+            "{:?}",
+            r.termination
+        );
+    }
+
     /// Takes the run's stdout for itself, out of the run's reach.
     #[derive(Default)]
     struct Holder(Mutex<Option<std::fs::File>>);
