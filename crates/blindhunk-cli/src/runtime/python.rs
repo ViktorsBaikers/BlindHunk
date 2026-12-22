@@ -102,6 +102,7 @@ impl Runtime for Python {
 
 #[cfg(unix)]
 mod imp {
+    use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -116,6 +117,7 @@ mod imp {
     use super::Python;
     use crate::fixture::{Fixture, Source};
     use crate::prepare::{invoke, lacking};
+    use crate::runtime::read_probe;
     use crate::runtime::runner::{self, CaseOutcome, Invocation, RunOutcome, Unavailable};
     use crate::runtime::{
         ProbeResult, blank, cancel_requested, cancelled, failed, finish, probe_failed,
@@ -389,7 +391,7 @@ mod imp {
         };
         // The first line of every failure that is no assertion, recorded or not.
         let mut thrown = Vec::new();
-        let mut class = match runner::forced(&outcome) {
+        let mut class = match outcome.class {
             Some(ErrorClass::Cancelled) => return cancelled(&production.name, Some(&suite.name)),
             Some(class) => Some(class),
             None => classify(&mut obs, &mut thrown, fx, &outcome, &junit, work.path()),
@@ -578,28 +580,13 @@ mod imp {
             Ok(o) => o,
             Err(e) => return broken(obs, &production.name, count, ErrorClass::Internal, e),
         };
-        if let Some(class) = runner::forced(&outcome) {
-            if class == ErrorClass::Cancelled {
-                return crate::runtime::cancelled_probe(&production.name, count);
-            }
-            let why = outcome.remedy.clone();
-            let why = why.unwrap_or_else(|| format!("probe ended early ({class:?})"));
-            return broken(obs, &production.name, count, class, why);
-        }
-        let report = match runner::probe_report(&outcome, work.path()) {
-            Ok(report) => report,
-            Err((class, why)) => {
-                let (class, why) = match lacking(py.isolated.as_ref(), Some(class), &[&why]) {
-                    Some(remedy) => (ErrorClass::Dependency, remedy),
-                    None => (class, why),
-                };
-                return broken(obs, &production.name, count, class, why);
-            }
+        let inputs = (production.name.as_str(), count);
+        let isolated = py.isolated.as_ref();
+        let (obs, report) = match read_probe(obs, &outcome, work.path(), isolated, inputs, broken) {
+            ControlFlow::Continue(read) => read,
+            ControlFlow::Break(result) => return result,
         };
-        let results = match runner::probe_results(&report, count) {
-            Ok(results) => results,
-            Err((class, why)) => return broken(obs, &production.name, count, class, why),
-        };
+        let results = report["outputs"].as_array().map_or(&[][..], Vec::as_slice);
         let (Some(executed), Some(total)) = (report["executed"].as_u64(), report["total"].as_u64())
         else {
             return broken(

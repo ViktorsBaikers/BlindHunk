@@ -673,3 +673,25 @@ fn embedded_fixtures_equal_disk() {
         "embedded table is stale: `touch crates/blindhunk-cli/build.rs` and rebuild"
     );
 }
+
+#[test]
+fn a_version_probe_that_times_out_is_a_timeout() {
+    support::temp_home();
+    let scratch = tempfile::tempdir().unwrap();
+    let fake = script(scratch.path(), "node", "sleep 60");
+    let pkg = fake_vitest(scratch.path(), "");
+    let fx = fixture::load(
+        RuntimeKind::TypescriptVitest,
+        "standard",
+        &FixtureSource::Embedded,
+    )
+    .unwrap();
+    let rt = Typescript::with_runner(fake, pkg, Duration::from_secs(1));
+    let obs = rt.run_suite(&fx, fx.production("base"), fx.suite("old"));
+    assert_eq!(
+        obs.error_class,
+        Some(ErrorClass::Timeout),
+        "{:?}",
+        obs.remedy
+    );
+}

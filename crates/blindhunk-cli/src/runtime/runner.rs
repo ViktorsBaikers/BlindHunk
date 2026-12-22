@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use blindhunk_core::report::{self, ErrorClass, ExitKind, ExitState, Failure, Observation};
 use blindhunk_repo::store::redact::{redact_argv, redact_url};
-use blindhunk_runner::outcome::Termination;
+use blindhunk_runner::outcome::{RunResult, Termination};
 use blindhunk_runner::plan::{Arg, Caps, Input, Plan, PlanKind, RunnerMapping, Tier};
 use serde::de::{
     DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
@@ -24,6 +24,8 @@ use super::exec;
 
 /// Largest captured stdout or stderr; a child writing more is killed and reported as over budget.
 pub const OUTPUT_CAP: u64 = 1024 * 1024;
+/// Levels a probe value may nest: deeper ones would make a written report unreadable.
+const MAX_VALUE_DEPTH: usize = 100;
 /// Largest indented form of a probe's JSON report.
 const MAX_PROBE_INDENTED: u64 = 4 * OUTPUT_CAP;
 /// Largest result file (JUnit, Vitest JSON, package manifest) an adapter reads.
@@ -61,6 +63,49 @@ pub struct RunOutcome {
     pub execution: Option<report::Execution>,
     /// The run's private root: `stdout` keeps it, anything bound for the report hides it.
     pub scratch: Option<PathBuf>,
+    /// Stdout was not UTF-8, so `stdout` holds replacement characters.
+    pub garbled: bool,
+}
+
+impl RunOutcome {
+    /// A finished run with `ending`; stderr is rewritten, stdout and the remedy are as they came.
+    pub(crate) fn finished(
+        result: &RunResult,
+        ending: exec::Ending,
+        argv: Vec<String>,
+        scratch: Option<&Path>,
+    ) -> Self {
+        let (oversized, gated) = match &result.termination {
+            Termination::CapExceeded(cap) => (
+                matches!(
+                    cap,
+                    blindhunk_runner::outcome::Cap::Stdout | blindhunk_runner::outcome::Cap::Stderr
+                ),
+                true,
+            ),
+            Termination::Refused(_) | Termination::BudgetUnobservable(_) => (false, true),
+            Termination::Exited(_)
+            | Termination::Signaled(_)
+            | Termination::Timeout
+            | Termination::Cancelled
+            | Termination::Error(_) => (false, false),
+        };
+        Self {
+            argv,
+            exit: ending.exit,
+            stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
+            stderr: hide(&String::from_utf8_lossy(&result.stderr), scratch),
+            oversized,
+            duration_ms: result.duration.as_millis() as u64,
+            class: ending.class,
+            cap: ending.cap,
+            remedy: ending.remedy,
+            gated,
+            execution: Some(exec::to_execution(&result.execution)),
+            scratch: scratch.map(Path::to_path_buf),
+            garbled: std::str::from_utf8(&result.stdout).is_err(),
+        }
+    }
 }
 
 /// `text` with the run's work directory and private root replaced, so a random path never reaches
@@ -150,6 +195,13 @@ impl Unavailable {
     /// A version probe that never gave its answer: refused and over-budget runs keep their class,
     /// and a child that could not start is an unavailable runner explained by `provision`.
     pub fn blocked(outcome: &RunOutcome, provision: impl Fn(&str) -> String) -> Option<Self> {
+        if outcome.class == Some(ErrorClass::Timeout) {
+            return Some(Self {
+                class: ErrorClass::Timeout,
+                cap: outcome.cap,
+                remedy: "the version probe did not answer within its time limit".into(),
+            });
+        }
         let remedy = outcome.remedy.as_deref()?;
         match outcome.class? {
             class if outcome.gated => Some(Self {
@@ -157,6 +209,9 @@ impl Unavailable {
                 cap: outcome.cap,
                 remedy: redact_url(remedy),
             }),
+            ErrorClass::Internal if remedy.starts_with(exec::JOURNAL_FAILED) => {
+                Some(Self::runner(remedy.into()))
+            }
             ErrorClass::Internal => Some(Self::runner(provision(remedy))),
             _ => None,
         }
@@ -169,11 +224,6 @@ pub fn note(total: &Mutex<Option<report::Execution>>, outcome: &RunOutcome) {
         let mut total = total.lock().unwrap_or_else(PoisonError::into_inner);
         exec::merge(&mut total, next.clone());
     }
-}
-
-/// The error class a run's ending forces before any output is read.
-pub fn forced(outcome: &RunOutcome) -> Option<ErrorClass> {
-    outcome.class
 }
 
 /// Copies a finished run's argv, exit state, duration and any budget or refusal onto `obs`.
@@ -189,6 +239,18 @@ pub fn record(outcome: &mut RunOutcome, obs: &mut Observation) {
 
 /// The probe's JSON report, or the class and remedy for exit != 0, non-JSON stdout or a `load_error`.
 pub fn probe_report(outcome: &RunOutcome, work: &Path) -> Result<Value, (ErrorClass, String)> {
+    let refused = |why: String| Err((ErrorClass::MalformedOutput, why));
+    if outcome.exit.code == Some(0) {
+        if outcome.garbled {
+            return refused("probe printed bytes that are not UTF-8".into());
+        }
+        // The report object, its `outputs` array and one entry lie around a value.
+        if depth(&outcome.stdout) > MAX_VALUE_DEPTH + 3 {
+            return refused(format!(
+                "a probe value is nested deeper than {MAX_VALUE_DEPTH} levels"
+            ));
+        }
+    }
     let report: Option<Value> = (outcome.exit.code == Some(0))
         .then(|| serde_json::from_str(&outcome.stdout).ok())
         .flatten();
@@ -389,6 +451,25 @@ impl<'de> Visitor<'de> for Unique<'_> {
     }
 }
 
+/// The deepest bracket nesting of JSON text.
+fn depth(json: &str) -> usize {
+    let (mut open, mut deepest, mut string, mut escaped) = (0usize, 0, false, false);
+    for b in json.bytes() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if string => escaped = true,
+            b'"' => string = !string,
+            b'[' | b'{' if !string => {
+                open += 1;
+                deepest = deepest.max(open);
+            }
+            b']' | b'}' if !string => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
 /// Every regular file below `dir`, keyed by its path relative to `root`.
 pub(crate) fn inputs(root: &Path, dir: &Path, out: &mut Vec<Input>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
@@ -472,25 +553,11 @@ pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
             gated: false,
             execution: None,
             scratch: None,
+            garbled: false,
         });
     }
     let mut result = exec::run_plan(plan(inv)?, &super::context_staged(&inv.cwd));
     let ending = exec::ending(&result);
-    let (oversized, gated) = match &result.termination {
-        Termination::CapExceeded(cap) => (
-            matches!(
-                cap,
-                blindhunk_runner::outcome::Cap::Stdout | blindhunk_runner::outcome::Cap::Stderr
-            ),
-            true,
-        ),
-        Termination::Refused(_) | Termination::BudgetUnobservable(_) => (false, true),
-        Termination::Exited(_)
-        | Termination::Signaled(_)
-        | Termination::Timeout
-        | Termination::Cancelled
-        | Termination::Error(_) => (false, false),
-    };
     // A refused run has no work directory, and rewriting an empty path would mangle every string.
     let work = (!result.work_path.as_os_str().is_empty()).then_some(result.work_path.as_path());
     // `HOME`, `TMPDIR` and `XDG_*` sit beside the work directory, under the scratch root.
@@ -504,21 +571,12 @@ pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
             .open(inv.cwd.join(&artifact.rel))?
             .write_all(&artifact.bytes)?;
     }
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    Ok(RunOutcome {
-        argv,
-        exit: ending.exit,
-        stdout: work.map_or_else(|| stdout.to_string(), |w| rewrite(&stdout, w)),
-        stderr: hide(&String::from_utf8_lossy(&result.stderr), scratch),
-        oversized,
-        duration_ms: result.duration.as_millis() as u64,
-        class: ending.class,
-        cap: ending.cap,
-        remedy: ending.remedy.map(|r| hide(&r, scratch)),
-        gated,
-        execution: Some(exec::to_execution(&result.execution)),
-        scratch: scratch.map(Path::to_path_buf),
-    })
+    let mut outcome = RunOutcome::finished(&result, ending, argv, scratch);
+    if let Some(work) = work {
+        outcome.stdout = rewrite(&outcome.stdout, work);
+    }
+    outcome.remedy = outcome.remedy.map(|r| hide(&r, scratch));
+    Ok(outcome)
 }
 
 pub enum CaseOutcome {
@@ -726,6 +784,7 @@ mod tests {
             gated: false,
             execution: None,
             scratch: None,
+            garbled: false,
         }
     }
 

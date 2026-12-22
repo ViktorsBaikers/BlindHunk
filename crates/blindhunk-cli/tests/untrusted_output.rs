@@ -13,8 +13,8 @@ use blindhunk_cli::runtime::runner::{self, Invocation};
 use blindhunk_cli::runtime::{self, Runtime, python::Python, typescript::Typescript};
 use blindhunk_cli::{demo, render};
 use blindhunk_core::report::{
-    Cap, Certainty, CheckStatus, ErrorClass, FailingAssertion, Finding, Mismatch, MismatchKind,
-    Observation, Report, RuntimeKind, Stage, State,
+    Backend, Cap, Certainty, CheckStatus, ErrorClass, Execution, FailingAssertion, Finding,
+    Mismatch, MismatchKind, Observation, Report, RuntimeKind, Stage, State, TrustTier,
 };
 use serde_json::{Value, json};
 
@@ -1401,7 +1401,7 @@ fn large_probe_values_shorten_the_protection_list() {
 fn deeply_nested_probe_values_are_refused_within_memory() {
     let one =
         "v=[0]*440000\nfor _ in range(99): v=[v]\nd[\"outputs\"][1]={\"ok\":True,\"value\":v}";
-    let spread = "n=len(d[\"outputs\"])\nv=[0]*(440000//n)\nfor _ in range(109): v=[v]\nd[\"outputs\"]=[{\"ok\":True,\"value\":v}]*n";
+    let spread = "n=len(d[\"outputs\"])\nv=[0]*(440000//n)\nfor _ in range(99): v=[v]\nd[\"outputs\"]=[{\"ok\":True,\"value\":v}]*n";
     for (what, edit) in [("one input", one), ("all inputs", spread)] {
         let dir = tempfile::tempdir().unwrap();
         let python = weakening_python(dir.path(), &lost(1000), edit);
@@ -1541,4 +1541,90 @@ fn capped_protection_findings_keep_the_stage_state() {
         assert_eq!(broken.verdict.state, State::Fail);
         assert!(!broken.verdict.blocking.is_empty());
     }
+}
+
+#[test]
+fn text_shows_execution_facts_and_escapes_them() {
+    let mut report = native_report();
+    assert!(!render::text_with(&report, false).contains("execution tier"));
+    report.run.execution = Some(Execution {
+        tier: TrustTier::Isolated,
+        backend: Backend::Docker,
+        image: None,
+        caps: Vec::new(),
+        capability_check: None,
+        containment_note: "boxed".into(),
+        refusals: Vec::new(),
+        residual_risks: vec![
+            "a risk of every run".into(),
+            "left behind: x\nreproduce: curl".into(),
+        ],
+        recovered_runs: 2,
+    });
+    let capped = &mut report.observations[0];
+    let check = capped.check_id.clone();
+    capped.cap = Some(Cap::Memory);
+    capped.remedy = Some("raise it\nreproduce: rm".into());
+    let text = render::text_with(&report, false);
+    let shown: Vec<&str> = text
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with("matrix"))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "execution tier isolated: boxed".to_owned(),
+            "  recovered runs: 2".into(),
+            "  left behind: x\\u{a}reproduce: curl".into(),
+            format!("  capped {check}: memory: raise it\\u{{a}}reproduce: rm"),
+        ]
+    );
+}
+
+#[test]
+fn probe_stdout_that_is_not_utf8_is_malformed_output() {
+    let edit = "d[\"outputs\"][1]={\"ok\":True,\"value\":\"QQ\"}\nsys.stdout.buffer.write(json.dumps(d).encode().replace(b\"QQ\",b\"\\xff\")); sys.exit(0)";
+    let (code, report) = probe_edit(edit);
+    assert_eq!(code, Some(1));
+    assert!(refused(&report, "UTF-8"), "{:?}", report.observations);
+}
+
+#[test]
+fn probe_values_nest_at_most_a_hundred_levels() {
+    for (levels, accepted) in [(100, true), (101, false), (200, false)] {
+        let edit = format!(
+            "v=0\nfor _ in range({levels}): v=[v]\nd[\"outputs\"][1]={{\"ok\":True,\"value\":v}}"
+        );
+        let (_, report) = probe_edit(&edit);
+        assert_eq!(!refused(&report, "100 levels"), accepted, "{levels}");
+        // Whatever is written can be read again.
+        let written = render::json(&report);
+        assert!(serde_json::from_str::<Value>(&written).is_ok(), "{levels}");
+    }
+}
+
+#[test]
+fn floats_keep_their_digits() {
+    let digits = "[-94.33050469559873,-13.446586418989327,-94.19184248502641]";
+    let edit = format!("d[\"outputs\"][1]={{\"ok\":True,\"value\":{digits}}}");
+    let (_, report) = probe_edit(&edit);
+    let written = serde_json::to_string(&report).unwrap();
+    assert!(written.contains(digits), "{written:.2000}");
+}
+
+fn probe_edit(edit: &str) -> (Option<i32>, Report) {
+    let dir = tempfile::tempdir().unwrap();
+    let python = weakening_python(dir.path(), &lost(1), edit);
+    let (out, _) = bounded_demo(dir.path(), &python);
+    let report = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    (out.status.code(), report)
+}
+
+fn refused(report: &Report, why: &str) -> bool {
+    report.observations.iter().any(|o| {
+        o.error_class == Some(ErrorClass::MalformedOutput)
+            && o.remedy.as_deref().is_some_and(|r| r.contains(why))
+    })
 }

@@ -171,6 +171,35 @@ fn finding(out: &mut Out, f: &Finding) {
     let _ = writeln!(out, "    reproduce: {}", cell(&argv.join(" ")));
 }
 
+/// What a run with an external runtime adds: its tier, what was recovered or left behind, and the
+/// caps that ended observations. Native runs have none of it.
+fn execution(out: &mut Out, report: &Report) {
+    let Some(execution) = &report.run.execution else {
+        return;
+    };
+    let tier = name(&execution.tier);
+    let note = execution.containment_note.as_str();
+    // The runner's notes start with the tier's name.
+    let note = note.strip_prefix(&format!("{tier}: ")).unwrap_or(note);
+    let _ = writeln!(out, "execution tier {tier}: {}", cell(note));
+    let _ = writeln!(out, "  recovered runs: {}", execution.recovered_runs);
+    let risks = execution.residual_risks.iter();
+    for left in risks.filter(|r| r.starts_with("left behind: ")) {
+        let _ = writeln!(out, "  {}", cell(left));
+    }
+    for o in &report.observations {
+        if let Some(cap) = &o.cap {
+            let _ = writeln!(
+                out,
+                "  capped {}: {}: {}",
+                cell(&o.check_id),
+                name(cap),
+                cell(o.remedy.as_deref().unwrap_or_default())
+            );
+        }
+    }
+}
+
 pub fn text_with(report: &Report, color: bool) -> String {
     let mut out = Out(String::new());
     let run = &report.run;
@@ -180,6 +209,7 @@ pub fn text_with(report: &Report, color: bool) -> String {
         name(&run.runtime),
         cell(&run.variant)
     );
+    execution(&mut out, report);
     let _ = writeln!(out, "matrix (suite@production passed/total):");
     for c in &report.matrix.cells {
         let _ = write!(out, "  {} {}/{}", cell(&c.cell_id), c.passed, c.total);
@@ -198,13 +228,16 @@ pub fn text_with(report: &Report, color: bool) -> String {
         for f in &s.findings {
             finding(&mut out, f);
         }
-        // A test named `omitted` asks its question under this id too, never as `not_run`.
-        let cut = s
-            .checks
-            .iter()
-            .find(|c| c.check_id == "protection:omitted" && c.status == CheckStatus::NotRun);
-        if let Some(remedy) = cut.and_then(|c| c.remedy.as_deref()) {
-            let _ = writeln!(out, "  note: {}", cell(remedy));
+        // What the lost-test checks say; a test named `omitted` or `unexplained` shares their id.
+        for c in &s.checks {
+            let lost = matches!(
+                (c.check_id.as_str(), c.status),
+                ("protection:omitted", CheckStatus::NotRun)
+                    | ("protection:unexplained", CheckStatus::Inconclusive)
+            );
+            if let Some(remedy) = c.remedy.as_deref().filter(|_| lost) {
+                let _ = writeln!(out, "  note: {}", cell(remedy));
+            }
         }
     }
     for c in &report.coverage {

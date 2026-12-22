@@ -16,9 +16,9 @@ Every report of a `python` or `typescript` run carries the tier's note in `run.c
 ran or was refused, in `run.execution`:
 
 - `trusted-local`: argv-only approved runner, sanitized environment, private scratch copy, time and output limits;
-  this is not hostile-code containment: the network stays open, absolute paths outside scratch stay readable, a Git
-  worktree alone provides checkout separation only, and polled caps may overshoot by one poll interval before the
-  kill.
+  this is not hostile-code containment: the network stays open, absolute paths outside scratch stay readable and
+  writable, with your user's rights, a Git worktree alone provides checkout separation only, and polled caps may
+  overshoot by one poll interval before the kill.
 - `isolated`: OCI container from a digest-pinned image with no network, read-only inputs and dependencies, private
   tmpfs scratch, all capabilities dropped, no-new-privileges and a non-root user; the host kernel is shared, so this
   is not a hostile multi-tenant sandbox.
@@ -30,18 +30,21 @@ and container-host variables are never passed on, even when a plan lists them. T
 process of the run is killed before the run returns; [Recovery](#recovery) says what happens when that fails. SIGINT
 or SIGTERM cancels the run and exits 130; a second one ends blindhunk at once, without cleanup.
 
+No input is copied through a symlink, in any component of its path below the snapshot root; the run then ends as
+`internal`, naming the input.
+
 ## Prerequisites
 
 The `isolated` tier runs only on Linux and needs:
 
 - Docker 29 or newer, with `docker version` succeeding;
-- membership of the `docker` group (or another way to reach the daemon);
+- membership of the `docker` group (or another way to reach the daemon), which is equivalent to root on the host;
 - cgroup v2 at `/sys/fs/cgroup`: `stat -f -c %T /sys/fs/cgroup` prints `cgroup2fs`;
 - prepared dependencies, once per runtime: `blindhunk demo prepare --runtime python --apply` and
   `blindhunk demo prepare --runtime typescript --apply`.
 
 Contributors set `BLINDHUNK_REQUIRE_DOCKER=1` for the Docker-backed tests, so a missing daemon fails them instead of
-being reported as `NOT-RUN`. `crates/blindhunk-cli/tests/execution_isolated.rs` also needs both runtimes prepared with
+being reported as `NOT-RUN`. `BLINDHUNK_REQUIRE_USERNS=1` likewise makes the mount tests fail instead of skipping. `crates/blindhunk-cli/tests/execution_isolated.rs` also needs both runtimes prepared with
 `BLINDHUNK_HOME=$PWD/target/bh-isolated-home` set, from the checkout root.
 
 When the daemon, the pinned image or the dependencies are missing, the run is refused with `isolation_unavailable` and
@@ -62,6 +65,7 @@ With `--apply` it pulls the pinned image if it is not there, then builds in a co
 - `typescript`: `npm ci --ignore-scripts` from `fixtures/retry/typescript/package-lock.json`. A registry entry
   whose `integrity` is not one or more well-formed `sha512` hashes is refused before anything starts.
 
+The build has a wall limit of 600 s (pulling the image has its own) and no cap on the disk space `/deps` takes.
 It reports `prepare: step <n>/<total>: <step>` on stderr. The result is `<cache>/deps/<runtime>/<key>`, mounted
 read-only into runs; `<key>` changes with the image or the lockfile. `.blindhunk-prepared` is written last, so a
 failed or interrupted preparation is never used. A second preparation of the same runtime waits for the first. A
@@ -95,7 +99,7 @@ disposable. `blindhunk data purge --all` does not remove it: while `<cache>/deps
 | `memory` | bytes, resident, whole process tree | 2147483648 | `detected` | `enforced` |
 | `processes` | live processes (threads count at `isolated`) | 256 | `detected` | `enforced` |
 | `cpu_time` | ms, per process, rounded up to whole seconds | 60000 | `enforced` (`RLIMIT_CPU`) | `not_enforced` |
-| `cpu_rate` | CPUs | 2 | `not_enforced` | `enforced` (throttled) |
+| `cpu_rate` | CPUs | 2; at `isolated` the Docker host's CPU count if that is smaller | `not_enforced` | `enforced` (throttled) |
 | `artifact_count` | files | 64 | `enforced` | `enforced` |
 | `artifact_bytes` | bytes, all result files together | 268435456 | `enforced` | `enforced` |
 
@@ -118,14 +122,16 @@ A run that does not exit by itself is inconclusive, never a pass or a fail:
 
 | Ending | `error_class` | Also set |
 | --- | --- | --- |
-| wall time reached | `timeout` (`runner_unavailable` for the version probe) | `cap: wall_time`; the probe sets no `cap` |
+| wall time reached | `timeout`, also for the version probe | `cap: wall_time` |
 | any other cap | `budget_exhausted` | `cap`, `remedy` |
 | a cap could not be measured | `budget_unobservable` | `remedy` |
 | refused before anything started | `refused`, or `unsupported_platform` | `remedy`, `run.execution.refusals[]` |
 | killed by a signal | `non_assertion_failure` (`runner_unavailable` for the version probe) | |
-| the runner could not start or copy an input | `internal` (`runner_unavailable` for the version probe) | `remedy` |
+| the runner could not start, copy an input or write its journal | `internal` (`runner_unavailable` for the version probe) | `remedy`; for the journal it names the directory and `BLINDHUNK_HOME` |
+| the tests or the fixture source could not be loaded: an import or syntax error, a failing setup or teardown, a probe `load_error` | `collection` | `remedy` for a `load_error` |
+| the run finished and collected no test | `no_tests` | |
 | `isolated` only: tests could not be collected for want of the network or a module, or a test or hook threw a network error | `dependency` | the `prepare` command as `remedy` |
-| a result file that cannot be trusted: not well formed, over 16777216 bytes, a DTD, a JUnit tag with over 64 attributes or an `xmlns` name; a repeated JSON key; a wrong probe result count | `malformed_output` | `remedy` |
+| a result file that cannot be trusted: not well formed, over 16777216 bytes, a DTD, a JUnit tag with over 64 attributes or an `xmlns` name; a repeated JSON key; a wrong probe result count; probe stdout that is not UTF-8; a probe value nested deeper than 100 levels; a probe report over 4 MiB once indented | `malformed_output` | `remedy` |
 | a missing report, or one that contradicts itself or the exit code; probe stdout that is not JSON; a pytest run that exits 0 after stopping early | `protocol` | `remedy` |
 
 Cancellation is reported as `cancelled`. Three endings are ambiguous; all of them are inconclusive:
@@ -142,9 +148,15 @@ There are two shapes:
 
 1. An invalid invocation exits 3 and prints the `error` object described in README §Errors, for example
    `tier_not_applicable` for `--tier` with the native runtime.
-2. A refused or capped execution exits 2 with a full report. A refusal is listed in `run.execution.refusals[]` with
-   `code`, `remedy` and `diagnostics`; the text format also prints one `refused: <code>: <remedy>` line per distinct
-   refusal on stderr.
+2. A refused execution exits 2 with a full report: its observations are inconclusive with `error_class` `refused`
+   or `unsupported_platform`, and `run.execution.refusals[]` lists `code`, `remedy` and `diagnostics`. The text format
+   also prints one `refused: <code>: <remedy>` line per distinct refusal on stderr; JSON prints nothing there. The CLI
+   can reach `isolation_unavailable` and `unsupported_platform`; the other codes are for library callers. A cap is no
+   refusal: the observations it ended carry `cap` and `remedy`, and the exit is 1 or 2 by what could still be compared.
+
+Text output of a `python` or `typescript` run shows the tier with its note, the recovered runs, what was left behind
+and each capped observation with its remedy. A finding of an `isolated` run prints a reproduce command with
+`--tier isolated`.
 
 | Refusal `code` | Cause |
 | --- | --- |
@@ -173,7 +185,11 @@ Text output escapes control and bidi characters, and no replayed or runner text 
 Counts and `failing_test_ids` cover all of them. `tests_failed` above the number of recorded failures (100) is the
 reliable sign of a cut: a test name can imitate the last entry.
 
-A probe report over 4 MiB once indented is `malformed_output`, and `--replay` refuses a report over 16 MiB once indented. A stage lists at most 100 protection findings, fewer when their evidence would pass 16 MiB; its check `protection:omitted` and the text output give the number left out.
+`--replay` refuses a report over 16 MiB once indented. A stage lists at most 100 protection findings, fewer when their evidence would pass 16 MiB; its check `protection:omitted` and the text output give the number left out.
+
+A test that catches the candidate in the old suite, no longer fails in the stage's suite and has no protection finding
+gets the stage the required check `protection:unexplained`, so the stage cannot pass. The check names at most 100 such
+tests and their total. One that also fails on the corrected code counts only when no probe input differs.
 
 BlindHunk checks that a report agrees with itself and with the exit code, not that the tests ran: a runner that
 lies consistently can still pass, and so can a suite that stops pytest early with its own subclass of `Exit`.
@@ -185,7 +201,7 @@ Before anything can run, each run is journaled in `<data>/journal/<run id>.jsonl
 fsynced): the owner's pid and start time, the boot id and pid namespace, the scratch path, the `bh-work-*` directory
 the CLI staged the runner's files in, the container name and label, then the root process before it is released, each
 descendant and the container id. No argument, environment name or value, or output is recorded. A run that cleans up
-removes its file. If the journal cannot be written, nothing runs.
+removes its file. If the journal cannot be written, nothing runs, and the remedy names the journal directory.
 
 `demo --runtime python|typescript` and `demo prepare --apply` first recover the runs whose BlindHunk process is dead.
 `snapshot`, native `demo`, `--replay` and the preparation preview never do. Recovery:
@@ -196,7 +212,8 @@ removes its file. If the journal cannot be written, nothing runs.
 - removes the scratch and the staging directory, each only when it is a real `bh-work-*` directory directly under
   the journaled temporary root, and never any other directory for its name;
 - then removes the file. `run.execution.recovered_runs` counts each run once, at the first start that removes
-  something of it; a file that must stay is marked, so that later starts do not count the run again.
+  something of it; a file that must stay is marked, so that later starts do not count the run again. When the mark
+  itself cannot be written, a later start counts the run again.
 
 It skips a run whose owner is alive, and one journaled in another or an unreadable pid namespace. It acts only on a
 file and directory that this user alone can write. A file of an unknown journal version, or one that fails these
@@ -223,15 +240,17 @@ counts as a failed one.
 
 Whatever cannot be removed, a container or a scratch directory, is told on stderr and added to
 `run.execution.residual_risks`, and its entry stays for recovery. A timeout, cancel or cap keeps its cause; a run
-that would have ended `Exited` or `Signaled` ends in an error instead.
+that would have ended `Exited` or `Signaled` ends in an error instead. When a container cannot be removed, a refused run
+and one with an unmeasured cap become `internal` too, instead of `refused` or `budget_unobservable`.
 
 ## Residual risks
 
 Recorded in `run.execution.residual_risks` for `trusted-local`:
 
-- the network stays open and absolute paths outside scratch stay readable;
+- the network stays open and absolute paths outside scratch stay readable and writable, with your user's rights;
 - a descendant whose parent exited before it was journaled can survive a crash;
-- polled caps may overshoot by one poll interval before the kill.
+- polled caps may overshoot by one poll interval before the kill;
+- a scratch tree deeper than 128 levels cannot be measured and ends the run as `budget_unobservable`.
 
 For `isolated`: the host kernel is shared, and staged inputs are readable by other local users who know their
 random path.

@@ -508,13 +508,10 @@ mod unix {
         isolated: Option<&RunnerMapping>,
         inv: &Invocation,
     ) -> io::Result<RunOutcome> {
-        let Some(mapping) = isolated else {
+        // After a cancel the bridge answers without starting anything.
+        let (Some(mapping), false) = (isolated, runtime::cancel_requested()) else {
             return runner::run(inv);
         };
-        // After a cancel the bridge answers without starting anything.
-        if runtime::cancel_requested() {
-            return runner::run(inv);
-        }
         let cwd = inv.cwd.display().to_string();
         let mut files = Vec::new();
         runner::inputs(&inv.cwd, &inv.cwd, &mut files)?;
@@ -555,35 +552,11 @@ mod unix {
                 refused.reason
             ));
         }
+        let argv = inv.argv.iter().map(|a| runner::rewrite(a, &inv.cwd));
         let scratch = Path::new(SCRATCH);
-        Ok(RunOutcome {
-            argv: inv
-                .argv
-                .iter()
-                .map(|a| runner::rewrite(a, &inv.cwd))
-                .collect(),
-            exit: ending.exit,
-            stdout: String::from_utf8_lossy(&result.stdout).replace(WORK, "{work}"),
-            stderr: runner::hide(&String::from_utf8_lossy(&result.stderr), Some(scratch)),
-            oversized: matches!(
-                result.termination,
-                Termination::CapExceeded(
-                    blindhunk_runner::outcome::Cap::Stdout | blindhunk_runner::outcome::Cap::Stderr
-                )
-            ),
-            duration_ms: result.duration.as_millis() as u64,
-            class: ending.class,
-            cap: ending.cap,
-            remedy: ending.remedy,
-            gated: matches!(
-                result.termination,
-                Termination::Refused(_)
-                    | Termination::CapExceeded(_)
-                    | Termination::BudgetUnobservable(_)
-            ),
-            execution: Some(exec::to_execution(&result.execution)),
-            scratch: Some(scratch.to_path_buf()),
-        })
+        let mut outcome = RunOutcome::finished(&result, ending, argv.collect(), Some(scratch));
+        outcome.stdout = outcome.stdout.replace(WORK, "{work}");
+        Ok(outcome)
     }
 
     /// Python's errors for a missing network, by the last part of their type's name: `urllib`,

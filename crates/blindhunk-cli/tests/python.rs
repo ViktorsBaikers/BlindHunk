@@ -502,3 +502,42 @@ fn invalid_utf8_junit_is_malformed_output() {
         assert_eq!(o.error_class, Some(ErrorClass::MalformedOutput), "{o:?}");
     }
 }
+
+#[test]
+fn a_version_probe_that_times_out_is_a_timeout() {
+    support::temp_home();
+    let scratch = tempfile::tempdir().unwrap();
+    let fake = script(scratch.path(), "python", "sleep 60");
+    let fx = fixture::load(
+        RuntimeKind::PythonPytest,
+        "standard",
+        &FixtureSource::Embedded,
+    )
+    .unwrap();
+    let rt = Python::with_runner(fake, Duration::from_secs(1));
+    let obs = rt.run_suite(&fx, fx.production("base"), fx.suite("old"));
+    assert_eq!(
+        obs.error_class,
+        Some(ErrorClass::Timeout),
+        "{:?}",
+        obs.remedy
+    );
+}
+
+#[test]
+fn an_unwritable_journal_names_the_directory_and_the_variable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join("data")).unwrap();
+    fs::write(home.join("data/journal"), "not a directory").unwrap();
+    let (_, report) = demo("python", tmp.path(), &[]);
+    let dir = home.join("data/journal").display().to_string();
+    for o in &report.observations {
+        let remedy = o.remedy.as_deref().unwrap_or_default();
+        assert!(
+            remedy.contains(&dir) && remedy.contains("BLINDHUNK_HOME"),
+            "{remedy}"
+        );
+        assert!(!remedy.contains("uv venv"), "{remedy}");
+    }
+}

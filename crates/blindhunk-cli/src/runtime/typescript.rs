@@ -104,6 +104,7 @@ impl Runtime for Typescript {
 
 #[cfg(unix)]
 mod imp {
+    use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -117,6 +118,7 @@ mod imp {
     use super::Typescript;
     use crate::fixture::{Fixture, Source};
     use crate::prepare::{invoke, lacking};
+    use crate::runtime::read_probe;
     use crate::runtime::runner::{self, Invocation, RunOutcome, Unavailable};
     use crate::runtime::{
         ProbeResult, blank, cancel_requested, cancelled, failed, finish, probe_failed,
@@ -554,7 +556,7 @@ mod imp {
             Ok(o) => o,
             Err(e) => return failed(obs, ErrorClass::Internal, e),
         };
-        let mut class = match runner::forced(&outcome) {
+        let mut class = match outcome.class {
             Some(ErrorClass::Cancelled) => return cancelled(&production.name, Some(&suite.name)),
             Some(class) => Some(class),
             None => classify(
@@ -766,28 +768,13 @@ mod imp {
             Ok(o) => o,
             Err(e) => return broken(obs, &production.name, count, ErrorClass::Internal, e),
         };
-        if let Some(class) = runner::forced(&outcome) {
-            if class == ErrorClass::Cancelled {
-                return crate::runtime::cancelled_probe(&production.name, count);
-            }
-            let why = outcome.remedy.clone();
-            let why = why.unwrap_or_else(|| format!("probe ended early ({class:?})"));
-            return broken(obs, &production.name, count, class, why);
-        }
-        let report = match runner::probe_report(&outcome, work.path()) {
-            Ok(report) => report,
-            Err((class, why)) => {
-                let (class, why) = match lacking(ts.isolated.as_ref(), Some(class), &[&why]) {
-                    Some(remedy) => (ErrorClass::Dependency, remedy),
-                    None => (class, why),
-                };
-                return broken(obs, &production.name, count, class, why);
-            }
+        let inputs = (production.name.as_str(), count);
+        let isolated = ts.isolated.as_ref();
+        let (obs, report) = match read_probe(obs, &outcome, work.path(), isolated, inputs, broken) {
+            ControlFlow::Continue(read) => read,
+            ControlFlow::Break(result) => return result,
         };
-        let results = match runner::probe_results(&report, count) {
-            Ok(results) => results,
-            Err((class, why)) => return broken(obs, &production.name, count, class, why),
-        };
+        let results = report["outputs"].as_array().map_or(&[][..], Vec::as_slice);
         probe_outputs(obs, results, unmeasured(&production.name, REASON))
     }
 

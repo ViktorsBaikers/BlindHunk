@@ -15,7 +15,7 @@ use blindhunk_cli::fixture::{self, FixtureSource};
 use blindhunk_cli::prepare;
 use blindhunk_cli::runtime::{self, Runtime, python::Python, typescript::Typescript};
 use blindhunk_core::report::{
-    CapStatus, CheckStatus, ErrorClass, RefusalCode, Report, RuntimeKind, TrustTier,
+    CapStatus, CheckStatus, ErrorClass, RefusalCode, Report, RuntimeKind, Stage, TrustTier,
 };
 use blindhunk_repo::store::Location;
 use blindhunk_runner::oci::{PREPARED_STAMP, images};
@@ -139,7 +139,7 @@ fn clean(tmp: &Path, command: &mut Command) -> Output {
         .unwrap();
     let pid = child.id();
     let out = child.wait_with_output().unwrap();
-    assert_eq!(owned_by(pid), Vec::<String>::new());
+    assert_eq!(owned_by(pid), Vec::<String>::new(), "{}", text(&out.stderr));
     assert_eq!(bh_work(tmp), Vec::<String>::new());
     out
 }
@@ -810,11 +810,11 @@ fn sigint_isolated_exits_130_and_removes_containers() {
     }
     let home = prepared_home();
     let tmp = tempfile::tempdir().unwrap();
-    let fixture = root().join("fixtures/retry/python");
+    let checkout = checkout("python");
     let mut before = Vec::new();
-    tree(&fixture, &mut before);
+    tree(&checkout.dir, &mut before);
     let child = blindhunk(tmp.path(), &home, &JSON)
-        .current_dir(&fixture)
+        .current_dir(&checkout.dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -824,17 +824,17 @@ fn sigint_isolated_exits_130_and_removes_containers() {
     let end = Instant::now() + Duration::from_secs(30);
     let docker = |args: &[&str]| Command::new("docker").args(args).output().unwrap();
     // Paused in the middle of a test run, so only the cancel can end it.
-    loop {
+    let owner = loop {
         let owned = owned_by(pid);
-        if let Some(id) = owned.first().and_then(|line| line.split(' ').next())
+        if let Some((id, owner)) = owned.first().and_then(|line| line.split_once(' '))
             && text(&docker(&["top", id]).stdout).contains("pytest")
             && docker(&["pause", id]).status.success()
         {
-            break;
+            break owner.to_owned();
         }
         assert!(Instant::now() < end, "no test ever ran in a container");
         sleep(Duration::from_millis(20));
-    }
+    };
     assert!(!bh_work(tmp.path()).is_empty());
     let sent = Instant::now();
     let kill = Command::new("kill")
@@ -850,11 +850,31 @@ fn sigint_isolated_exits_130_and_removes_containers() {
     );
     assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
     assert!(out.stdout.is_empty(), "stdout: {}", text(&out.stdout));
-    assert_eq!(owned_by(pid), Vec::<String>::new());
+    // This run's own owner label, pid and start time: other test processes share the host.
+    let left: Vec<String> = owned_by(pid)
+        .into_iter()
+        .filter(|line| line.ends_with(&owner))
+        .collect();
+    assert_eq!(left, Vec::<String>::new(), "{}", text(&out.stderr));
     assert_eq!(bh_work(tmp.path()), Vec::<String>::new());
     let mut after = Vec::new();
-    tree(&fixture, &mut after);
-    assert!(before == after, "the fixture changed");
+    tree(&checkout.dir, &mut after);
+    assert!(before == after, "the checkout changed");
+}
+
+/// A committed copy of the runtime's fixture, to run from and compare, `.git` included.
+fn checkout(runtime: &str) -> support::GitRepo {
+    let fixture = root().join("fixtures/retry").join(runtime);
+    let mut files = Vec::new();
+    tree(&fixture, &mut files);
+    let repo = support::GitRepo::new();
+    for (path, bytes) in files {
+        let copy = repo.dir.join(path.strip_prefix(&fixture).unwrap());
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(copy, bytes).unwrap();
+    }
+    repo.commit_all("fixture");
+    repo
 }
 
 /// Everything a tier must not change.
@@ -879,12 +899,24 @@ fn matrix(report: &Report) -> serde_json::Value {
         .collect();
     serde_json::json!({
         "matrix": report.matrix,
-        "stages": report.stages,
+        "stages": without_isolated_tier(report),
         "observations": observations,
         "coverage": report.coverage,
         "verdict": report.demo_verdict,
         "exit": report.process_exit_code,
     })
+}
+
+/// The stages with the one argument a tier adds to a reproduce command taken out.
+fn without_isolated_tier(report: &Report) -> Vec<Stage> {
+    let mut stages = report.stages.clone();
+    for f in stages.iter_mut().flat_map(|s| &mut s.findings) {
+        let argv = &mut f.reproduce.argv;
+        if let Some(at) = argv.windows(2).position(|w| w == ["--tier", "isolated"]) {
+            argv.drain(at..at + 2);
+        }
+    }
+    stages
 }
 
 fn isolated_equals_trusted_local(runtime: &str, image: &str, test: &str) {
@@ -917,11 +949,23 @@ fn isolated_equals_trusted_local(runtime: &str, image: &str, test: &str) {
             .chain(std::env::split_paths(&path)),
     )
     .unwrap();
+    let checkout = checkout(runtime);
+    let mut before = Vec::new();
+    tree(&checkout.dir, &mut before);
     let started = Instant::now();
     let mut command = blindhunk(tmp.path(), &home, &args);
-    command.env("PATH", path);
+    command.env("PATH", path).current_dir(&checkout.dir);
     let isolated = report(&clean(tmp.path(), &mut command), 0);
     println!("isolated {runtime} demo: {:.1?}", started.elapsed());
+    let mut after = Vec::new();
+    tree(&checkout.dir, &mut after);
+    assert!(before == after, "the checkout changed");
+    let findings: Vec<_> = isolated.stages.iter().flat_map(|s| &s.findings).collect();
+    assert!(!findings.is_empty());
+    for f in findings {
+        let tail = &f.reproduce.argv[f.reproduce.argv.len() - 2..];
+        assert_eq!(tail, ["--tier", "isolated"], "{}", f.id);
+    }
     // Every observation ran inside a container: none was answered from the host.
     let probe = if runtime == "python" {
         " probe.py "

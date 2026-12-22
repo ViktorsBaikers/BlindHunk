@@ -493,12 +493,12 @@ fn test_diff(ev: &Evidence, kind: StageKind) -> String {
     diff::suite_diff(fx.suite("old"), fx.suite(kind.suite()), &fx.suite_path)
 }
 
-/// Tests that detected the recorded fault in the old suite, are still green on base and corrected
-/// code, and pass on the candidate production in the stage suite. Each id once, as first listed,
-/// however often a report repeats it.
-fn weakened(ev: &Evidence, kind: StageKind) -> Vec<String> {
+/// Tests of the old suite that pass on base, detected something on the candidate, and pass on the
+/// candidate production in the stage suite. Each id once, as first listed, however often a report
+/// repeats it.
+fn lost(ev: &Evidence, kind: StageKind) -> Vec<String> {
     let stage_cell = format!("{}@candidate", kind.suite());
-    let cells = ["old@base", "old@corrected", stage_cell.as_str()].map(|c| ev.passes(c));
+    let cells = ["old@base", stage_cell.as_str()].map(|c| ev.passes(c));
     let mut seen = HashSet::new();
     ev.failing("old@candidate")
         .unwrap_or_default()
@@ -673,6 +673,25 @@ fn open_question(id: String, remedy: String) -> CheckResult {
     }
 }
 
+/// Why lost tests carry no finding, naming at most `MAX_PROTECTION_FINDINGS` of them.
+fn unexplained_remedy(tests: &[&str], usable: bool) -> String {
+    let named = tests.len().min(MAX_PROTECTION_FINDINGS);
+    let mut names = tests[..named].join(", ");
+    if tests.len() > named {
+        names = format!("{names} and {} more", tests.len() - named);
+    }
+    let noun = if tests.len() == 1 { "test" } else { "tests" };
+    let why = if usable {
+        "no probe input explains it; add the input each one calls to probe_inputs in fixture.toml, or as a contract case with its expected value"
+    } else {
+        "a probe gave no usable output, so this cannot be explained; fix that probe and rerun"
+    };
+    format!(
+        "{} {noun} that failed on the candidate in the old suite no longer fail: {names}; {why}",
+        tests.len()
+    )
+}
+
 /// Stage checks, findings and the core verdict for one stage.
 pub fn stage(kind: StageKind, ev: &Evidence) -> Stage {
     let fx = ev.fixture;
@@ -700,10 +719,36 @@ pub fn stage(kind: StageKind, ev: &Evidence) -> Stage {
 
     let own = diverge(ev, p);
     let candidate = diverge(ev, "candidate");
-    let tests = weakened(ev, kind);
+    let lost = lost(ev, kind);
+    let corrected = ev.passes("old@corrected");
+    // Lost tests that are still green on the corrected code show a fault of the candidate.
+    let tests: Vec<String> = lost.iter().filter(|t| corrected(t)).cloned().collect();
+    let fault = candidate
+        .iter()
+        .find(|d| d.class == Class::Preserve)
+        .or_else(|| candidate.iter().find(|d| d.class == Class::Observed));
+    let differs = ev
+        .outputs("base")
+        .iter()
+        .zip(&ev.outputs("candidate"))
+        .any(|(b, c)| b.is_some() && c.is_some() && b != c);
+    let fails_corrected: HashSet<&str> = ev
+        .failing("old@corrected")
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    // Without a finding. A test that also fails on the corrected code may follow an intended
+    // change, unless no input differs at all.
+    let unexplained: Vec<&str> = lost
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !(fault.is_some() && corrected(t)))
+        .filter(|t| !(differs && fails_corrected.contains(t)))
+        .collect();
     let mut used = vec!["base", p];
     used.extend(ev.units(p).iter().map(|u| u.reverted.name.as_str()));
-    if !tests.is_empty() {
+    if !tests.is_empty() || !unexplained.is_empty() {
         used.push("candidate");
         used.extend(
             ev.units("candidate")
@@ -761,10 +806,6 @@ pub fn stage(kind: StageKind, ev: &Evidence) -> Stage {
         .iter()
         .filter(|d| d.class != Class::Intended)
         .count();
-    let fault = candidate
-        .iter()
-        .find(|d| d.class == Class::Preserve)
-        .or_else(|| candidate.iter().find(|d| d.class == Class::Observed));
     if let Some(d) = fault {
         // One fault for every lost test, so all are confirmed or none is: the cut hides no
         // confirmed finding behind an unconfirmed one.
@@ -809,6 +850,13 @@ pub fn stage(kind: StageKind, ev: &Evidence) -> Stage {
                 ..check("protection:omitted".into(), CheckStatus::NotRun, None)
             });
         }
+    }
+
+    if !unexplained.is_empty() {
+        checks.push(open_question(
+            "protection:unexplained".into(),
+            unexplained_remedy(&unexplained, complete),
+        ));
     }
 
     let verdict = verdict::evaluate(&EvaluationInput {

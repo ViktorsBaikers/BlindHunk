@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -9,7 +11,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use blindhunk_core::report::{Backend, Cap, CapStatus, ErrorClass, Report, State, TrustTier};
-use blindhunk_runner::outcome::TRUSTED_LOCAL_NOTE;
+use blindhunk_runner::outcome::{TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS};
 
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 const REMEDY: &str =
@@ -117,7 +119,7 @@ fn matrix_unchanged_with_execution(runtime: &str, provisioned: &str) {
         assert_eq!((execution.image, execution.capability_check), (None, None));
         assert_eq!(execution.containment_note, TRUSTED_LOCAL_NOTE);
         assert!(execution.refusals.is_empty());
-        assert_eq!(execution.residual_risks.len(), 3);
+        assert_eq!(execution.residual_risks, TRUSTED_LOCAL_RISKS);
         assert_eq!(execution.recovered_runs, 0);
         let caps: Vec<_> = execution
             .caps
@@ -193,19 +195,20 @@ fn sigint_trusted_local_exits_130_and_cleans_up() {
     let python = root().join("fixtures/retry/python/.venv/bin/python");
     assert!(python.is_file(), "pytest is not provisioned");
     // `--fixture-dir` is native-only, so the checkout the run could touch is the directory it is
-    // started from: a copy of the fixture.
-    let checkout = tempfile::tempdir().unwrap();
+    // started from: a committed copy of the fixture, `.git` included in the comparison.
+    let checkout = support::GitRepo::new();
     let mut source = Vec::new();
     let fixture = root().join("fixtures/retry/python");
     tree(&fixture, &mut source);
     for (path, bytes) in &source {
-        let copy = checkout.path().join(path.strip_prefix(&fixture).unwrap());
+        let copy = checkout.dir.join(path.strip_prefix(&fixture).unwrap());
         fs::create_dir_all(copy.parent().unwrap()).unwrap();
         fs::write(copy, bytes).unwrap();
     }
+    checkout.commit_all("fixture");
     let mut before = Vec::new();
-    tree(checkout.path(), &mut before);
-    assert_eq!(before.len(), source.len());
+    tree(&checkout.dir, &mut before);
+    assert!(before.len() > source.len());
     let scratch = tempfile::tempdir().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let pidfile = scratch.path().join("pids");
@@ -223,7 +226,7 @@ fn sigint_trusted_local_exits_130_and_cleans_up() {
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     let child = blindhunk(tmp.path(), &["demo", "--runtime", "python", "--json"])
         .env("BLINDHUNK_PYTHON", &wrapper)
-        .current_dir(checkout.path())
+        .current_dir(&checkout.dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -264,7 +267,7 @@ fn sigint_trusted_local_exits_130_and_cleans_up() {
     assert_eq!(survivors(tmp.path()), Vec::<String>::new());
     assert_eq!(bh_work(tmp.path()), Vec::<String>::new());
     let mut after = Vec::new();
-    tree(checkout.path(), &mut after);
+    tree(&checkout.dir, &mut after);
     assert!(before == after, "the checkout changed");
     let mut real = Vec::new();
     tree(&fixture, &mut real);

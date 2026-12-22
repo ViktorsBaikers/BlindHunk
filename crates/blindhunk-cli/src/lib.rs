@@ -192,7 +192,10 @@ pub fn color_for(args: &DemoArgs, stdout_is_terminal: bool, no_color_env: Option
 fn run_isolated(args: &DemoArgs) -> Result<Report, CliError> {
     let opts = args.options();
     let source = source(args)?;
-    let fixture = fixture::load(opts.runtime, &opts.variant, &source)?;
+    let mut fixture = fixture::load(opts.runtime, &opts.variant, &source)?;
+    // Following a finding's reproduce command must not lower the tier.
+    let tier = ["--tier", "isolated"].map(String::from);
+    fixture.reproduce_args.extend(tier);
     let expected = fixture::load_expected(opts.runtime, &source)?;
     #[cfg(unix)]
     let rt: Box<dyn runtime::Runtime> = {

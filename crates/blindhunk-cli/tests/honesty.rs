@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use blindhunk_cli::native;
-use blindhunk_core::report::{CheckStatus, ErrorClass, MismatchKind, Report};
+use blindhunk_core::report::{CheckStatus, ErrorClass, MismatchKind, Report, Stage, State};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -1055,5 +1055,137 @@ fn reproduce_argv_replays_same_finding_on_directory() {
             .unwrap_or_else(|| panic!("finding {} not reproduced", f.id));
         assert!(f.failing_assertion.is_some());
         assert_eq!(again.failing_assertion, f.failing_assertion);
+    }
+}
+
+/// Differs from the corrected code only at 3, which no probe input calls.
+const HIDDEN: &str = "fn retries(value)\nlet count = if value == 3 then 0 else (if value == null then 3 else value)\nmin(count, 5)\n";
+
+/// Adds `tests` to the old and restored suites and writes `candidate`.
+fn losing(copy: &Path, candidate: &str, tests: &str) {
+    fs::write(copy.join("production/candidate/retries.bhx"), candidate).unwrap();
+    for suite in ["old", "restored"] {
+        let path = copy.join(format!("suites/{suite}/retries.bhxt"));
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{}\n{tests}\n", text.trim_end())).unwrap();
+    }
+}
+
+fn unexplained(stage: &Stage) -> Option<&str> {
+    let check = stage
+        .checks
+        .iter()
+        .find(|c| c.check_id == "protection:unexplained")?;
+    assert_eq!(
+        (check.required, check.status),
+        (true, CheckStatus::Inconclusive)
+    );
+    check.remedy.as_deref()
+}
+
+/// The broken and code-only stages lost `lost` without an explanation; neither may pass.
+fn assert_unexplained(copy: &Path, lost: &str) -> Vec<String> {
+    let report = report(&demo_dir(copy, &[]));
+    report.stages[..2]
+        .iter()
+        .map(|stage| {
+            assert_eq!(stage.verdict.state, State::Inconclusive, "{}", stage.stage);
+            assert!(
+                stage
+                    .findings
+                    .iter()
+                    .all(|f| f.rule != "BH.TESTS.PROTECTION_LOSS"),
+                "{}",
+                stage.stage
+            );
+            let remedy = unexplained(stage).expect("protection:unexplained");
+            assert!(remedy.contains(lost), "{remedy}");
+            remedy.to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn lost_tests_that_no_probe_explains_are_not_a_pass() {
+    let (_tmp, copy) = temp_copy();
+    losing(&copy, HIDDEN, "test test_three: retries(3) == 3");
+    for remedy in assert_unexplained(&copy, "test_three") {
+        assert!(remedy.contains("probe_inputs"), "{remedy}");
+    }
+    let out = Command::new(BIN)
+        .env("BLINDHUNK_HOME", tempfile::tempdir().unwrap().path())
+        .args(["demo", "--fixture-dir"])
+        .arg(&copy)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let notes = text
+        .lines()
+        .filter(|l| l.starts_with("  note: ") && l.contains("test_three"))
+        .count();
+    assert_eq!(notes, 2, "{text}");
+}
+
+/// A test that also fails on the corrected code counts when no probe input differs at all.
+#[test]
+fn lost_tests_count_without_any_divergence() {
+    let (_tmp, copy) = temp_copy();
+    let changed = "fn retries(value)\nlet count = if value == 3 then 0 else (if value == null then 3 else value)\ncount\n";
+    losing(&copy, changed, "test test_three: retries(3) == 3");
+    fs::write(copy.join("production/corrected/retries.bhx"), changed).unwrap();
+    for file in ["candidate", "restored"] {
+        edit(
+            &copy.join(format!("suites/{file}/retries.bhxt")),
+            "retries(9) == 5",
+            "retries(9) == 9",
+        );
+    }
+    edit(&copy.join("requirements.toml"), "expect = 5", "expect = 9");
+    assert_unexplained(&copy, "test_three");
+}
+
+/// The corrected code breaks the old test too, and a probe shows the intended change.
+#[test]
+fn an_intended_change_that_breaks_old_tests_is_explained() {
+    let (_tmp, copy) = temp_copy();
+    let corrected = fs::read_to_string(copy.join("production/corrected/retries.bhx")).unwrap();
+    losing(&copy, &corrected, "");
+    edit(
+        &copy.join("suites/old/retries.bhxt"),
+        "test test_five",
+        "test test_uncapped: retries(9) == 9\ntest test_five",
+    );
+    let report = report(&demo_dir(&copy, &[]));
+    for stage in &report.stages {
+        assert_eq!(unexplained(stage), None, "{}", stage.stage);
+        assert_eq!(stage.verdict.state, State::Pass, "{}", stage.stage);
+    }
+}
+
+#[test]
+fn lost_tests_beside_an_unusable_probe_say_so() {
+    let (_tmp, copy) = temp_copy();
+    let failing = "fn retries(value)\nlet count = if value == 20 then min(null, 1) else (if value == 3 then 0 else (if value == null then 3 else value))\nmin(count, 5)\n";
+    losing(&copy, failing, "test test_three: retries(3) == 3");
+    edit(&copy.join("fixture.toml"), "\"9\"]", "\"9\", \"20\"]");
+    let report = report(&demo_dir(&copy, &[]));
+    let broken = &report.stages[0];
+    let remedy = unexplained(broken).expect("protection:unexplained");
+    assert!(remedy.contains("no usable output"), "{remedy}");
+    assert!(remedy.contains("test_three"), "{remedy}");
+    assert_ne!(broken.verdict.state, State::Pass);
+}
+
+#[test]
+fn unexplained_tests_are_named_up_to_a_hundred() {
+    let (_tmp, copy) = temp_copy();
+    let tests: Vec<String> = (0..150)
+        .map(|i| format!("test lost_{i:03}: retries(3) == 3"))
+        .collect();
+    losing(&copy, HIDDEN, &tests.join("\n"));
+    for remedy in assert_unexplained(&copy, "150 tests") {
+        assert!(remedy.contains("lost_099"), "{remedy}");
+        assert!(!remedy.contains("lost_100"), "{remedy}");
+        assert!(remedy.contains("and 50 more"), "{remedy}");
     }
 }

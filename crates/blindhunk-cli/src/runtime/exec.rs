@@ -18,6 +18,9 @@ pub struct Ending {
     pub remedy: Option<String>,
 }
 
+/// How the runner's reason starts when it could not write its journal.
+pub(crate) const JOURNAL_FAILED: &str = "cannot journal the run";
+
 /// Runs a caller-built plan the way the adapters' runs go: cancellable, under the observer in
 /// `ctx` (`runtime::context()` supplies the bridge's).
 pub fn run_plan(plan: Plan, ctx: &Context) -> RunResult {
@@ -40,6 +43,18 @@ fn cap_of(cap: Cap) -> (report::Cap, &'static str) {
         Cap::ArtifactCount => (report::Cap::ArtifactCount, "artifact_count"),
         Cap::ArtifactBytes => (report::Cap::ArtifactBytes, "artifact_bytes"),
     }
+}
+
+/// `reason`, naming where the journal goes when writing it is what failed.
+fn journal_remedy(reason: &str) -> String {
+    let dir = super::journal_dir();
+    if !reason.starts_with(JOURNAL_FAILED) || dir.as_os_str().is_empty() {
+        return reason.to_owned();
+    }
+    format!(
+        "{reason}; make {} a writable directory, or set BLINDHUNK_HOME to one that can hold it",
+        dir.display()
+    )
 }
 
 pub fn ending(result: &RunResult) -> Ending {
@@ -115,7 +130,7 @@ pub fn ending(result: &RunResult) -> Ending {
         }
         Termination::Error(reason) => why(
             end(ExitKind::InProcess, None, Some(ErrorClass::Internal)),
-            reason.clone(),
+            journal_remedy(reason),
         ),
     }
 }
@@ -195,7 +210,7 @@ pub fn to_execution(execution: &outcome::Execution) -> report::Execution {
 }
 
 /// Folds one run's record into the adapter's: the first run that measured caps sets them, and
-/// each distinct refusal is kept once.
+/// each distinct refusal and residual risk is kept once.
 pub fn merge(total: &mut Option<report::Execution>, next: report::Execution) {
     let Some(total) = total else {
         *total = Some(next);
@@ -203,7 +218,11 @@ pub fn merge(total: &mut Option<report::Execution>, next: report::Execution) {
     };
     if total.caps.is_empty() {
         total.caps = next.caps;
-        total.residual_risks = next.residual_risks;
+    }
+    for risk in next.residual_risks {
+        if !total.residual_risks.contains(&risk) {
+            total.residual_risks.push(risk);
+        }
     }
     total.capability_check = total.capability_check.take().or(next.capability_check);
     for refusal in next.refusals {
@@ -211,56 +230,6 @@ pub fn merge(total: &mut Option<report::Execution>, next: report::Execution) {
             total.refusals.push(refusal);
         }
     }
-}
-
-/// One termination of every variant, cap and refusal code.
-pub fn every_termination() -> Vec<Termination> {
-    let mut all = vec![Termination::Exited(0)];
-    while let Some(next) = all.last().and_then(successor) {
-        all.push(next);
-    }
-    all
-}
-
-/// The list's order, spelled as an exhaustive match so a new variant must take a place in it.
-fn successor(termination: &Termination) -> Option<Termination> {
-    let refused = |code| {
-        Termination::Refused(Refusal {
-            code,
-            remedy: "remedy".into(),
-            diagnostics: Vec::new(),
-        })
-    };
-    let capped = Termination::CapExceeded;
-    Some(match termination {
-        Termination::Exited(_) => Termination::Signaled(9),
-        Termination::Signaled(_) => Termination::Timeout,
-        Termination::Timeout => capped(Cap::WallTime),
-        Termination::CapExceeded(cap) => match cap {
-            Cap::WallTime => capped(Cap::Stdout),
-            Cap::Stdout => capped(Cap::Stderr),
-            Cap::Stderr => capped(Cap::ScratchBytes),
-            Cap::ScratchBytes => capped(Cap::ScratchFiles),
-            Cap::ScratchFiles => capped(Cap::FileSize),
-            Cap::FileSize => capped(Cap::Memory),
-            Cap::Memory => capped(Cap::Processes),
-            Cap::Processes => capped(Cap::CpuTime),
-            Cap::CpuTime => capped(Cap::CpuRate),
-            Cap::CpuRate => capped(Cap::ArtifactCount),
-            Cap::ArtifactCount => capped(Cap::ArtifactBytes),
-            Cap::ArtifactBytes => Termination::Cancelled,
-        },
-        Termination::Cancelled => Termination::BudgetUnobservable("unreadable".into()),
-        Termination::BudgetUnobservable(_) => refused(RefusalCode::TierForbidsExecution),
-        Termination::Refused(refusal) => match refusal.code {
-            RefusalCode::TierForbidsExecution => refused(RefusalCode::RunnerNotApproved),
-            RefusalCode::RunnerNotApproved => refused(RefusalCode::IsolationUnavailable),
-            RefusalCode::IsolationUnavailable => refused(RefusalCode::IsolationRequired),
-            RefusalCode::IsolationRequired => refused(RefusalCode::UnsupportedPlatform),
-            RefusalCode::UnsupportedPlatform => Termination::Error("error".into()),
-        },
-        Termination::Error(_) => return None,
-    })
 }
 
 #[cfg(test)]
@@ -361,6 +330,73 @@ mod tests {
         assert_eq!(report.process_exit_code, 2);
     }
 
+    /// One termination of every variant, cap and refusal code.
+    fn every_termination() -> Vec<Termination> {
+        let mut all = vec![Termination::Exited(0)];
+        while let Some(next) = all.last().and_then(successor) {
+            all.push(next);
+        }
+        all
+    }
+
+    /// The list's order, spelled as an exhaustive match so a new variant must take a place in it.
+    fn successor(termination: &Termination) -> Option<Termination> {
+        let refused = |code| {
+            Termination::Refused(Refusal {
+                code,
+                remedy: "remedy".into(),
+                diagnostics: Vec::new(),
+            })
+        };
+        let capped = Termination::CapExceeded;
+        Some(match termination {
+            Termination::Exited(_) => Termination::Signaled(9),
+            Termination::Signaled(_) => Termination::Timeout,
+            Termination::Timeout => capped(Cap::WallTime),
+            Termination::CapExceeded(cap) => match cap {
+                Cap::WallTime => capped(Cap::Stdout),
+                Cap::Stdout => capped(Cap::Stderr),
+                Cap::Stderr => capped(Cap::ScratchBytes),
+                Cap::ScratchBytes => capped(Cap::ScratchFiles),
+                Cap::ScratchFiles => capped(Cap::FileSize),
+                Cap::FileSize => capped(Cap::Memory),
+                Cap::Memory => capped(Cap::Processes),
+                Cap::Processes => capped(Cap::CpuTime),
+                Cap::CpuTime => capped(Cap::CpuRate),
+                Cap::CpuRate => capped(Cap::ArtifactCount),
+                Cap::ArtifactCount => capped(Cap::ArtifactBytes),
+                Cap::ArtifactBytes => Termination::Cancelled,
+            },
+            Termination::Cancelled => Termination::BudgetUnobservable("unreadable".into()),
+            Termination::BudgetUnobservable(_) => refused(RefusalCode::TierForbidsExecution),
+            Termination::Refused(refusal) => match refusal.code {
+                RefusalCode::TierForbidsExecution => refused(RefusalCode::RunnerNotApproved),
+                RefusalCode::RunnerNotApproved => refused(RefusalCode::IsolationUnavailable),
+                RefusalCode::IsolationUnavailable => refused(RefusalCode::IsolationRequired),
+                RefusalCode::IsolationRequired => refused(RefusalCode::UnsupportedPlatform),
+                RefusalCode::UnsupportedPlatform => Termination::Error("error".into()),
+            },
+            Termination::Error(_) => return None,
+        })
+    }
+
+    #[test]
+    fn merged_runs_keep_every_distinct_residual_risk() {
+        let run = |risks: &[&str]| {
+            let mut execution =
+                to_execution(&run_plan(plan(&["/bin/true"]), &runtime::context()).execution);
+            execution.residual_risks = risks.iter().map(|r| (*r).to_owned()).collect();
+            execution
+        };
+        let mut total = None;
+        merge(&mut total, run(&["static", "left behind: a"]));
+        merge(&mut total, run(&["static", "left behind: b"]));
+        assert_eq!(
+            total.unwrap().residual_risks,
+            ["static", "left behind: a", "left behind: b"]
+        );
+    }
+
     #[test]
     fn every_termination_maps() {
         let all = every_termination();
@@ -433,7 +469,7 @@ mod tests {
             );
             if let Termination::CapExceeded(cap) = termination {
                 assert_eq!(obs.error_class, Some(ErrorClass::BudgetExhausted));
-                assert!(obs.cap.is_some(), "{cap:?}");
+                assert_eq!(format!("{:?}", obs.cap), format!("Some({cap:?})"));
                 assert!(obs.remedy.is_some());
             }
         }

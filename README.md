@@ -171,8 +171,9 @@ Without `--apply` the command prints what it would do and changes nothing; see
 
 External runners only ever see the bundled fixtures and run by default at the `trusted-local`
 tier: argv-only approved runner, sanitized environment, private scratch copy, time and output limits; this is not
-hostile-code containment: the network stays open, absolute paths outside scratch stay readable, a Git worktree alone
-provides checkout separation only, and polled caps may overshoot by one poll interval before the kill. At
+hostile-code containment: the network stays open, absolute paths outside scratch stay readable and writable, with your
+user's rights, a Git worktree alone provides checkout separation only, and polled caps may overshoot by one poll
+interval before the kill. At
 `isolated` they run in an OCI container from a digest-pinned image with no network, read-only inputs and
 dependencies, private tmpfs scratch, all capabilities dropped, no-new-privileges and a non-root user; the host
 kernel is shared, so this is not a hostile multi-tenant sandbox. Tiers, caps

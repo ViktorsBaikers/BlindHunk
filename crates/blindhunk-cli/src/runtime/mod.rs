@@ -6,9 +6,11 @@ pub mod python;
 pub mod runner;
 pub mod typescript;
 
-#[cfg(unix)]
 use blindhunk_runner::journal::{self, Journal};
 use std::io::Write;
+#[cfg(unix)]
+#[cfg(unix)]
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use blindhunk_core::report::{
@@ -86,7 +88,7 @@ pub(crate) fn context_staged(staging: &std::path::Path) -> blindhunk_runner::pla
 
 /// `<data>/journal`; empty when there is no store location, and the journal then refuses the run.
 #[cfg(unix)]
-fn journal_dir() -> std::path::PathBuf {
+pub(crate) fn journal_dir() -> std::path::PathBuf {
     blindhunk_repo::store::Location::from_env()
         .map(|l| l.data.join("journal"))
         .unwrap_or_default()
@@ -258,6 +260,42 @@ pub fn probe_failed(
         observation: failed(obs, class, remedy),
         outputs: vec![None; inputs],
         coverage: unmeasured(production, coverage_reason),
+    }
+}
+
+/// A finished probe run's report, its `outputs` counted against the inputs; else the probe result
+/// that says why there is none. What an isolated run lacked is a `dependency` problem.
+#[cfg(unix)]
+pub(crate) fn read_probe(
+    obs: Observation,
+    outcome: &runner::RunOutcome,
+    work: &std::path::Path,
+    isolated: Option<&blindhunk_runner::plan::RunnerMapping>,
+    (production, inputs): (&str, usize),
+    broken: fn(Observation, &str, usize, ErrorClass, String) -> ProbeResult,
+) -> ControlFlow<ProbeResult, (Observation, Value)> {
+    let broke = |obs, class, why| ControlFlow::Break(broken(obs, production, inputs, class, why));
+    if let Some(class) = outcome.class {
+        if class == ErrorClass::Cancelled {
+            return ControlFlow::Break(cancelled_probe(production, inputs));
+        }
+        let why = outcome.remedy.clone();
+        let why = why.unwrap_or_else(|| format!("probe ended early ({class:?})"));
+        return broke(obs, class, why);
+    }
+    let report = match runner::probe_report(outcome, work) {
+        Ok(report) => report,
+        Err((class, why)) => {
+            let (class, why) = match crate::prepare::lacking(isolated, Some(class), &[&why]) {
+                Some(remedy) => (ErrorClass::Dependency, remedy),
+                None => (class, why),
+            };
+            return broke(obs, class, why);
+        }
+    };
+    match runner::probe_results(&report, inputs) {
+        Ok(_) => ControlFlow::Continue((obs, report)),
+        Err((class, why)) => broke(obs, class, why),
     }
 }
 
