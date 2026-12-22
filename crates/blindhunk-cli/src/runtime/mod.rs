@@ -6,9 +6,9 @@ pub mod python;
 pub mod runner;
 pub mod typescript;
 
+#[cfg(unix)]
 use blindhunk_runner::journal::{self, Journal};
 use std::io::Write;
-#[cfg(unix)]
 #[cfg(unix)]
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU32, Ordering};

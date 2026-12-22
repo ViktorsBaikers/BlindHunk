@@ -538,6 +538,19 @@ fn plan(inv: &Invocation) -> io::Result<Plan> {
     })
 }
 
+/// A result file that could not be written ends the run, so it is never read as absent or cut.
+pub(crate) fn unwritten(ending: &mut exec::Ending, rel: &Path, error: &io::Error) {
+    if ending.class.is_none() {
+        ending.exit = ExitState {
+            kind: ExitKind::InProcess,
+            code: None,
+        };
+        ending.class = Some(ErrorClass::Internal);
+        let rel = rel.display();
+        ending.remedy = Some(format!("result file `{rel}` could not be written: {error}"));
+    }
+}
+
 pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
     let argv: Vec<String> = inv.argv.iter().map(|a| rewrite(a, &inv.cwd)).collect();
     if super::cancel_requested() {
@@ -561,7 +574,7 @@ pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
         });
     }
     let mut result = exec::run_plan(plan(inv)?, &super::context_staged(&inv.cwd));
-    let ending = exec::ending(&result);
+    let mut ending = exec::ending(&result);
     // A refused run has no work directory, and rewriting an empty path would mangle every string.
     let work = (!result.work_path.as_os_str().is_empty()).then_some(result.work_path.as_path());
     // `HOME`, `TMPDIR` and `XDG_*` sit beside the work directory, under the scratch root.
@@ -569,11 +582,14 @@ pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
     // Written as collected: the adapters hide run paths in the strings they parse out.
     // By value: a result file can be far over `RESULT_CAP`, so only one copy of it is held.
     for artifact in std::mem::take(&mut result.artifacts) {
-        OpenOptions::new()
+        let written = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(inv.cwd.join(&artifact.rel))?
-            .write_all(&artifact.bytes)?;
+            .open(inv.cwd.join(&artifact.rel))
+            .and_then(|mut file| file.write_all(&artifact.bytes));
+        if let Err(e) = written {
+            unwritten(&mut ending, &artifact.rel, &e);
+        }
     }
     let mut outcome = RunOutcome::finished(&result, ending, argv, scratch);
     if let Some(work) = work {

@@ -122,7 +122,7 @@ A run that does not exit by itself is inconclusive, never a pass or a fail:
 
 | Ending | `error_class` | Also set |
 | --- | --- | --- |
-| wall time reached | `timeout`, also for the version probe | `cap: wall_time` |
+| wall time reached | `timeout`, also for the version probe | `cap: wall_time`, `remedy` |
 | any other cap | `budget_exhausted` | `cap`, `remedy` |
 | a cap could not be measured | `budget_unobservable` | `remedy` |
 | refused before anything started | `refused`, or `unsupported_platform` | `remedy`, `run.execution.refusals[]` |
@@ -189,7 +189,9 @@ reliable sign of a cut: a test name can imitate the last entry.
 
 A test that catches the candidate in the old suite, no longer fails in the stage's suite and has no protection finding
 gets the stage the required check `protection:unexplained`, so the stage cannot pass. The check names at most 100 such
-tests and their total. One that also fails on the corrected code counts only when no probe input differs.
+tests and their total; a renamed test counts as lost. A test must pass on the old base to count. One that also fails on
+the corrected code counts only when no probe input differs. So when a probe input shows an intended change, a removed
+test that the corrected code breaks too is not listed: it cannot be told from a test that the change made obsolete.
 
 BlindHunk checks that a report agrees with itself and with the exit code, not that the tests ran: a runner that
 lies consistently can still pass, and so can a suite that stops pytest early with its own subclass of `Exit`.

@@ -89,10 +89,24 @@ pub fn ending(result: &RunResult) -> Ending {
             Some(*signal),
             Some(ErrorClass::NonAssertionFailure),
         ),
-        Termination::Timeout => Ending {
-            cap: Some(report::Cap::WallTime),
-            ..end(ExitKind::Timeout, None, Some(ErrorClass::Timeout))
-        },
+        Termination::Timeout => {
+            let limit = result
+                .execution
+                .caps
+                .iter()
+                .find(|r| r.cap == Cap::WallTime);
+            let limit = limit.map_or_else(String::new, |r| format!(" of {} ms", r.limit));
+            let remedy = format!(
+                "the run reached its wall_time cap{limit}; fix the test or code that hangs or is too slow, then rerun"
+            );
+            Ending {
+                cap: Some(report::Cap::WallTime),
+                ..why(
+                    end(ExitKind::Timeout, None, Some(ErrorClass::Timeout)),
+                    remedy,
+                )
+            }
+        }
         Termination::CapExceeded(cap) => {
             let limit = result.execution.caps.iter().find(|r| r.cap == *cap);
             let limit = limit.map_or_else(String::new, |r| format!(" of {}", r.limit));
@@ -470,7 +484,11 @@ mod tests {
             if let Termination::CapExceeded(cap) = termination {
                 assert_eq!(obs.error_class, Some(ErrorClass::BudgetExhausted));
                 assert_eq!(format!("{:?}", obs.cap), format!("Some({cap:?})"));
-                assert!(obs.remedy.is_some());
+            }
+            // A capped run, the wall time included, says what to do.
+            if obs.cap.is_some() {
+                let said = obs.remedy.as_deref().is_some_and(|r| !r.is_empty());
+                assert!(said, "{termination:?}");
             }
         }
         result.termination = Termination::Exited(0);

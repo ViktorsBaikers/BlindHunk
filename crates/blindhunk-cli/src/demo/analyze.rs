@@ -680,14 +680,18 @@ fn unexplained_remedy(tests: &[&str], usable: bool) -> String {
     if tests.len() > named {
         names = format!("{names} and {} more", tests.len() - named);
     }
-    let noun = if tests.len() == 1 { "test" } else { "tests" };
+    let (noun, verb) = if tests.len() == 1 {
+        ("test", "fails")
+    } else {
+        ("tests", "fail")
+    };
     let why = if usable {
         "no probe input explains it; add the input each one calls to probe_inputs in fixture.toml, or as a contract case with its expected value"
     } else {
         "a probe gave no usable output, so this cannot be explained; fix that probe and rerun"
     };
     format!(
-        "{} {noun} that failed on the candidate in the old suite no longer fail: {names}; {why}",
+        "{} {noun} that failed on the candidate in the old suite no longer {verb} (a renamed test counts as lost): {names}; {why}",
         tests.len()
     )
 }

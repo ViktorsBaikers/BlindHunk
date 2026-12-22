@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 mod support;
 
 use blindhunk_cli::runtime::runner::{self, Invocation};
-use blindhunk_core::report::{ExitKind, Report};
+use blindhunk_core::report::{ErrorClass, ExitKind, Report};
 
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 const LIMIT: Duration = Duration::from_secs(30);
@@ -272,4 +272,27 @@ fn running_oversize_kills_group_without_waiting_for_timeout() {
     );
     let pid = wait_for(&pidfile);
     wait_gone(&[pid.trim()]);
+}
+
+/// A directory sits where the result file goes back, so the write fails after the run.
+#[test]
+fn an_unwritable_result_file_is_an_internal_ending_that_keeps_the_record() {
+    support::temp_home();
+    let work = runner::work_dir().unwrap();
+    let cwd = work.path().to_path_buf();
+    fs::create_dir(cwd.join("junit.xml")).unwrap();
+    let inv = Invocation {
+        argv: ["/bin/sh", "-c", "echo result > junit.xml"]
+            .map(String::from)
+            .to_vec(),
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        cwd,
+        timeout: LIMIT,
+    };
+    let outcome = runner::run(&inv).expect("an ending, not an error");
+    assert_eq!(outcome.class, Some(ErrorClass::Internal));
+    assert_eq!(outcome.exit.kind, ExitKind::InProcess);
+    let remedy = outcome.remedy.unwrap_or_default();
+    assert!(remedy.contains("junit.xml"), "{remedy}");
+    assert!(outcome.execution.is_some());
 }

@@ -1111,6 +1111,7 @@ fn lost_tests_that_no_probe_explains_are_not_a_pass() {
     losing(&copy, HIDDEN, "test test_three: retries(3) == 3");
     for remedy in assert_unexplained(&copy, "test_three") {
         assert!(remedy.contains("probe_inputs"), "{remedy}");
+        assert!(remedy.contains("renamed"), "{remedy}");
     }
     let out = Command::new(BIN)
         .env("BLINDHUNK_HOME", tempfile::tempdir().unwrap().path())

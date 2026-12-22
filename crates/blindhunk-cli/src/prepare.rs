@@ -540,7 +540,9 @@ mod unix {
         let result = exec::run_plan(plan, &runtime::context_staged(&inv.cwd));
         let mut ending = exec::ending(&result);
         for artifact in &result.artifacts {
-            write_new(&inv.cwd.join(&artifact.rel), &artifact.bytes)?;
+            if let Err(e) = write_new(&inv.cwd.join(&artifact.rel), &artifact.bytes) {
+                runner::unwritten(&mut ending, &artifact.rel, &e);
+            }
         }
         // A result file that was refused is never read as an empty result.
         if ending.class.is_none()
