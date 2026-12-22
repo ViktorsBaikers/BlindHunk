@@ -90,9 +90,16 @@ fn invocation_errors_and_help_name_the_next_step() {
         "{stderr}"
     );
     let (help, _) = run(dir.path(), &["demo", "--help"], 0);
-    for (tier, needs) in [("trusted-local:", "pytest"), ("isolated:", "Docker 29")] {
+    // Each tier names its risk and what it needs.
+    for (tier, risk, needs) in [
+        ("trusted-local:", "with your permissions", "pytest"),
+        ("isolated:", "shares the host kernel", "Docker 29"),
+    ] {
         let line = help.lines().find(|l| l.trim().starts_with(tier));
-        assert!(line.is_some_and(|l| l.contains(needs)), "{help}");
+        assert!(
+            line.is_some_and(|l| l.contains(risk) && l.contains(needs)),
+            "{help}"
+        );
     }
 }
 

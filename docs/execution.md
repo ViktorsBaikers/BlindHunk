@@ -99,13 +99,15 @@ disposable. `blindhunk data purge --all` does not remove it: while `<cache>/deps
 | `--apply` failed because | What to do, then run the same `--apply` command again |
 | --- | --- |
 | Docker is not installed or not running | install Docker 29 or newer, or start it, until `docker version` succeeds |
-| your user may not use the Docker socket | join the `docker` group (root-equivalent) or run rootless Docker |
+| your user may not use the Docker socket | join the `docker` group (root-equivalent) |
 | the image or a package cannot be downloaded, or a step reached 600 s | check the network and the registry; see the proxy note above |
 | `pip` or `npm` reported another error | fix what it reported |
 | no space is left | free disk space for Docker and for `<cache>` |
 | another Docker step failed: `the <step> step failed ("<message>")` | fix what Docker reports |
 | the lockfile is refused | restore the reviewed lockfile of the checkout |
 | the checkout the binary was built from is gone | rebuild blindhunk from your current checkout |
+
+Rootless Docker is not supported yet.
 
 ## Errors and refusals
 
@@ -119,6 +121,8 @@ There are two shapes:
    lines into the file; JSON prints nothing there. The CLI
    can reach `isolation_unavailable` and `unsupported_platform`; the other codes are for library callers. A cap is no
    refusal: the observations it ended carry `cap` and `remedy`, and the exit is 1 or 2 by what could still be compared.
+   The CLI has no option to raise a cap, so the code under test must use less. The `refused:` line names the program as
+   you called it; the report says `blindhunk`.
 
 Text output lists every check that did not finish, and every failed one that no finding explains, once per reason:
 `check <id>: <status> <error_class>: <remedy>`, or for several `checks <ids> and <n> more (<total> in all): ...` with
@@ -193,11 +197,12 @@ A run that does not exit by itself is inconclusive, never a pass or a fail:
 | a result file that cannot be trusted: not well formed, over 16777216 bytes, a DTD, a JUnit tag with over 64 attributes or an `xmlns` name; a repeated JSON key; a wrong probe result count; probe or version probe stdout that is not UTF-8; a probe value nested deeper than 100 levels; a probe report over 4 MiB once indented | `malformed_output` | `remedy` |
 | a result file that was not collected (a symlink or another file that is not regular); a missing report, or one that contradicts itself or the exit code; probe stdout that is not JSON; a pytest or Vitest run that stopped before it ran every test | `protocol` | `remedy` |
 
-pytest stopped early when, at exit 0 or 1, a test case has no name, or pytest closes its output with a `!` banner,
-directly before the final stats line or after it: `pytest.exit`, `-x`, `--maxfail` and `session.shouldfail` print one.
-Without a stats line, any `!` line after the last "short test summary info" heading counts. What a test prints or
-raises comes before these closing lines. `session.shouldstop` ends pytest with exit 2, which is `collection`. Vitest
-stopped early when a test is `pending`, as after `bail`; a lost test worker is `non_assertion_failure`.
+pytest stopped early when, at exit 0 or 1, a test case has no name, or a line of its output starts with `!`:
+`pytest.exit`, `-x`, `--maxfail` and `session.shouldfail` print such a banner. pytest runs with `--no-summary`, so its
+output holds no failure message and no captured output. A test can still print past the capture, with
+`capsys.disabled()` or `atexit`. A line of its own that starts with `!` makes the run inconclusive, never conclusive.
+`session.shouldstop` ends pytest with exit 2, which is `collection`. Vitest stopped early when a test is `pending`, as
+after `bail`; a lost test worker is `non_assertion_failure`.
 
 The result file is written by the process under test, so code that forges it consistently can mislead BlindHunk;
 checks on the report alone cannot prevent that.
@@ -222,7 +227,8 @@ gets the stage the required check `protection:unexplained`, so the stage cannot 
 tests and their total; a renamed or moved test counts as lost. The id of a pytest test is its name for a module-level
 test of the suite file, and is qualified by its class, or by its module in another file, otherwise; Vitest uses the
 full name. Tests that share an id are counted: the id is lost when fewer of them fail. Each failed pytest or
-`unittest` subtest counts as one. A test must pass on the old base to count. One that also fails on the corrected code
+`unittest` subtest counts as one. The `contains N failed subtests` failure that pytest adds to the test counts only
+when the test has no other failure. A test must pass on the old base to count. One that also fails on the corrected code
 is left out only when a probe input shows an intended change. So with such an input, a removed test that the corrected
 code breaks too is not listed: it cannot be told from a test that the change made obsolete.
 
@@ -327,7 +333,7 @@ Recorded for `isolated`:
   it stores the dump.
 
 Both tiers set a core limit of 1 byte, the value at which the kernel does not even start a piped `core_pattern`
-helper. Rootless Docker whose own hard limit is 0 refuses isolated runs.
+helper. Rootless Docker is not supported yet.
 
 At both tiers: the result file is written by the process under test, so code that forges it consistently can mislead
 BlindHunk; checks on the report alone cannot prevent that.
@@ -336,4 +342,8 @@ Recovery also leaves behind:
 
 - a journaled process that changed its process group, or a descendant whose parent already exited unjournaled;
 - the `bh-work-*` staging directory of a process killed while no journal entry named it: before the run started, or
-  between the end of the run, which removes the entry, and the CLI's own removal of the directory.
+  between the end of the run, which removes the entry, and the CLI's own removal of the directory;
+- the scratch directory of a process killed between creating it and writing its journal entry.
+
+Two machines without a machine id, or clones with the same one, that share a home and a Docker daemon are not told
+apart.

@@ -81,10 +81,11 @@ The JSON record follows `schemas/snapshot.v1.schema.json`; fields are described 
 
 ## Errors
 
-There are two error shapes. A refused or capped execution of `--runtime python` or `typescript` exits 2 with a
-normal report: its observations are inconclusive, `run.execution.refusals[]` carries each refusal's `code`, `remedy`
-and `diagnostics`, and the text format also prints one `refused: <code>: <remedy>` line per distinct refusal on stderr
-and lists every unfinished check with its class and remedy (see [docs/execution.md](docs/execution.md)). Everything else below is the `error` object.
+There are two error shapes. A refused execution of `--runtime python` or `typescript` exits 2 with a normal report:
+its observations are inconclusive, `run.execution.refusals[]` carries each refusal's `code`, `remedy` and
+`diagnostics`, and the text format also prints one `refused: <code>: <remedy>` line per distinct refusal on stderr and
+lists every unfinished check with its class and remedy (see [docs/execution.md](docs/execution.md)). A capped run also
+has a normal report, and exits 1 or 2. Everything else below is the `error` object.
 
 Every invalid invocation exits 3, except `store_busy`, which exits 2. With `--format json` or `--json`, stderr is
 one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.

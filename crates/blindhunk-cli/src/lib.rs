@@ -169,7 +169,8 @@ fn refusal_lines(report: &Report) -> Vec<String> {
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
-        let line = format!("refused: {code}: {}", render::cell(&refusal.remedy));
+        let remedy = prepare::as_called(&render::cell(&refusal.remedy));
+        let line = format!("refused: {code}: {remedy}");
         if !lines.contains(&line) {
             lines.push(line);
         }
@@ -391,6 +392,10 @@ mod tests {
                     "use Linux\x1b[0m\nforged: line",
                 ),
                 refusal(RefusalCode::IsolationRequired, "rerun with --tier isolated"),
+                refusal(
+                    RefusalCode::IsolationUnavailable,
+                    "run blindhunk demo prepare",
+                ),
             ],
             residual_risks: Vec::new(),
             recovered_runs: 0,
@@ -400,10 +405,14 @@ mod tests {
             emit(&report, format, &mut out, &mut err);
             String::from_utf8(err).unwrap()
         };
+        let program = std::env::args().next().unwrap();
         assert_eq!(
             printed(Format::Text),
-            "refused: unsupported_platform: use Linux\\u{1b}[0m\\u{a}forged: line\nrefused: isolation_required: rerun with --tier isolated\n"
+            format!(
+                "refused: unsupported_platform: use Linux\\u{{1b}}[0m\\u{{a}}forged: line\nrefused: isolation_required: rerun with --tier isolated\nrefused: isolation_unavailable: run {program} demo prepare\n"
+            )
         );
+        assert!(render::json(&report).contains("run blindhunk demo prepare"));
         assert_eq!(printed(Format::Json), "");
     }
 

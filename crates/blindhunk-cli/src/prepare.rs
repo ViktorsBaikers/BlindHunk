@@ -271,7 +271,7 @@ mod unix {
     pub fn advice(why: &str) -> &'static str {
         let has = |signs: &[&str]| signs.iter().any(|s| why.contains(s));
         if has(&["permission denied while trying to connect"]) {
-            "let your user use the Docker socket (join the `docker` group, which is root-equivalent, or use rootless Docker)"
+            "let your user use the Docker socket (join the `docker` group, which is root-equivalent)"
         } else if has(&[
             "connect to the docker API",
             "Cannot connect to the Docker daemon",
@@ -653,6 +653,26 @@ mod unix {
 mod tests {
     use super::*;
 
+    /// A refused lockfile line is quoted, and no earlier layer has redacted it.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_in_a_refused_lockfile_line_is_never_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = "x @ https://alice:hunter2-sentinel@registry.invalid/x.whl\n";
+        for name in Runtime::Python.files() {
+            std::fs::write(dir.path().join(name), line).unwrap();
+        }
+        let location = blindhunk_repo::store::Location {
+            data: dir.path().join("data"),
+            cache: dir.path().join("cache"),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = unix::apply(Runtime::Python, dir.path(), &location, &mut out, &mut err);
+        let err = String::from_utf8(err).unwrap();
+        assert!(code == 2 && err.contains("@registry.invalid"), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
     #[test]
     fn lockfile_without_hashes_is_refused() {
         let hashed = "# header --hash=x\na==1 ; python_version < '3' \\\n    --hash=sha256:aa \\\n    --hash=sha256:bb\n    # via b\n\nb==2 --hash=sha256:cc  # note\n";
@@ -778,7 +798,9 @@ mod tests {
                 "pip reported",
             ),
         ] {
-            assert!(advice(why).contains(todo), "{why}: {}", advice(why));
+            let said = advice(why);
+            assert!(said.contains(todo), "{why}: {said}");
+            assert!(!said.contains("rootless"), "{why}: {said}");
         }
     }
 

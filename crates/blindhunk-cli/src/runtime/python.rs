@@ -127,8 +127,7 @@ mod imp {
     const TIMEOUT: Duration = Duration::from_secs(60);
     const UV: &str = "uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv --require-hashes -r fixtures/retry/python/requirements-dev.txt";
     const PIP: &str = "python3 -m venv fixtures/retry/python/.venv && fixtures/retry/python/.venv/bin/pip install --require-hashes -r fixtures/retry/python/requirements-dev.txt";
-    const CELL: &str =
-        "{python} -I -B -m pytest -q -pno:cacheprovider --junitxml={work}/junit.xml {tests}";
+    const CELL: &str = "{python} -I -B -m pytest -q --no-summary -pno:cacheprovider --junitxml={work}/junit.xml {tests}";
     const PROBE_ARGS: &str = "probe.py {source_path} {function} inputs.json";
 
     pub struct Interpreter {
@@ -186,6 +185,7 @@ mod imp {
             argv: vec![
                 python.display().to_string(),
                 "-I".into(),
+                "-B".into(),
                 "-c".into(),
                 PROBE.into(),
             ],
@@ -387,6 +387,7 @@ mod imp {
             "-m".into(),
             "pytest".into(),
             "-q".into(),
+            "--no-summary".into(),
             // Attached: DEC-006 redacts what follows a lone `-p`.
             "-pno:cacheprovider".into(),
             format!("--junitxml={}", junit.display()),
@@ -424,12 +425,25 @@ mod imp {
                 runner::cause(&outcome, paths)
             ));
         }
-        // What was thrown, its type first: the failed tests' messages, else pytest's `E` lines.
+        // What was thrown, its type first: the failed tests' messages, else the `E` lines of the
+        // report's tracebacks.
+        let report = match class {
+            Some(ErrorClass::Collection) => runner::result_text(&junit)
+                .and_then(|xml| runner::parse_junit(&xml))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let said: Vec<&str> = match class {
             Some(ErrorClass::NonAssertionFailure) => thrown.iter().map(String::as_str).collect(),
-            _ => outcome
-                .stdout
-                .lines()
+            _ => report
+                .iter()
+                .filter_map(|c| match &c.outcome {
+                    CaseOutcome::Errored { text, .. } | CaseOutcome::Failed { text, .. } => {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .flat_map(|text| text.lines())
                 .filter_map(|l| l.strip_prefix("E "))
                 .map(str::trim_start)
                 .collect(),
@@ -462,42 +476,6 @@ mod imp {
         );
         assert_eq!(id("tests.test_ab"), "tests.test_ab.t");
         assert_eq!(id("tests.other.TestB"), "tests.other.TestB.t");
-    }
-
-    /// Whether pytest closed its output with a `!` banner: right before the final stats line, or
-    /// after it. What a test printed, and the failure messages of the summary, lie further up.
-    fn stop_banner(stdout: &str) -> bool {
-        let lines: Vec<&str> = stdout.lines().collect();
-        let heading =
-            |l: &&str| l.starts_with('=') && l.trim_matches('=') == " short test summary info ";
-        let lines = &lines[lines.iter().rposition(heading).unwrap_or(0)..];
-        let Some(stats) = lines.iter().rposition(|l| is_stats(l)) else {
-            return lines.iter().any(|l| l.starts_with('!'));
-        };
-        let (before, after) = lines.split_at(stats);
-        // A banner of several lines ends in the `!` run its first line starts with, or one more.
-        let closed = before.last().is_some_and(|last| {
-            let text = last.trim_end_matches('!');
-            let end = last.len() - text.len();
-            text.ends_with(' ')
-                && before.iter().any(|l| {
-                    let rest = l.trim_start_matches('!');
-                    let start = l.len() - rest.len();
-                    start > 0 && rest.starts_with(' ') && (start..=start + 1).contains(&end)
-                })
-        });
-        closed || after.iter().any(|l| l.starts_with('!'))
-    }
-
-    /// pytest's final stats line, as `1 failed in 0.09s`: between `=` unless quiet.
-    fn is_stats(line: &str) -> bool {
-        line.trim_matches('=')
-            .trim()
-            .rsplit_once(" in ")
-            .and_then(|(_, time)| time.split_once('s'))
-            .is_some_and(|(seconds, rest)| {
-                seconds.parse::<f64>().is_ok() && (rest.is_empty() || rest.starts_with(" ("))
-            })
     }
 
     fn classify(
@@ -559,9 +537,10 @@ mod imp {
         runner::note_omitted(obs);
         // An early stop drops the tests pytest had not reached. pytest names it on a `!` banner
         // (`pytest.exit`, `-x`, `--maxfail`, `session.shouldfail`), and `pytest.exit` in a test
-        // leaves a nameless case. Output past the cap, or not read to its end, ends the run
-        // inconclusive before this, so the banner is never lost unnoticed.
-        let stopped = nameless || stop_banner(&outcome.stdout);
+        // leaves a nameless case. `--no-summary` keeps failure messages and captured output off
+        // stdout, so no other line starts with `!`; one written past the capture only makes the
+        // run inconclusive. Output past the cap, or not read to its end, ends it before this.
+        let stopped = nameless || outcome.stdout.lines().any(|l| l.starts_with('!'));
         if errored {
             Some(ErrorClass::Collection)
         } else if stopped {

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod support;
 
+use blindhunk_cli::demo;
 use blindhunk_cli::fixture::{self, FixtureSource, Source};
 use blindhunk_cli::runtime::{self, Runtime, python::Python};
 use blindhunk_core::report::{
@@ -184,7 +185,10 @@ fn python_matrix_from_junit_matches_prd() {
     }
     for line in cells {
         assert!(line.contains("-I -B -m pytest") && line.contains("--junitxml="));
-        assert!(line.contains("-pno:cacheprovider"), "{line}");
+        assert!(
+            line.contains("-q --no-summary -pno:cacheprovider"),
+            "{line}"
+        );
     }
     assert_eq!(bh_work_entries(tmp.path()), 0);
 }
@@ -565,6 +569,18 @@ fn an_early_stop_of_pytest_is_never_conclusive() {
     ] {
         assert_eq!(run("0 == 1", stop), early(ErrorClass::Protocol), "{stop}");
     }
+    // Printed after pytest's capture ended, so it follows the final stats line.
+    let late = run(
+        "0 == 1",
+        "request.session.shouldfail = \"enough\"\n    import atexit\n    atexit.register(print, \"cleanup done in 0.01s\")",
+    );
+    assert_eq!(late, early(ErrorClass::Protocol));
+    // The last test fails with a message that ends as a banner does.
+    let banner = run_custom("def test_a():\n    raise AssertionError(\"diff:\\n!!! x !!!\")\n");
+    assert_eq!(
+        (banner.status, banner.error_class),
+        (CheckStatus::Fail, None)
+    );
     let own = run("0 == 0", "raise Mine(\"x\", returncode=0)");
     assert_eq!(own, early(ErrorClass::Protocol));
     // pytest ends this one with exit 2.
@@ -588,10 +604,73 @@ fn each_failed_subtest_counts_under_its_test() {
         "import unittest\n\n\nclass TestS(unittest.TestCase):\n    def test_two(self):\n        for i in (1, 2, 3):\n            with self.subTest(i=i):\n                self.assertEqual(i, 3)\n\n\ndef test_fixture(subtests):\n    for i in (1, 2, 0):\n        with subtests.test(i=i):\n            assert i == 0\n",
     );
     let (two, fixture) = ("TestS.test_two", "test_fixture");
-    // pytest adds a failure of its own for the test whose `subtests` failed.
-    assert_eq!(obs.failing_test_ids, [two, two, fixture, fixture, fixture]);
-    assert_eq!((obs.tests_failed, obs.tests_collected), (5, 5));
+    // The failure pytest adds for the test whose `subtests` failed is not one of them.
+    assert_eq!(obs.failing_test_ids, [two, two, fixture, fixture]);
+    assert_eq!((obs.tests_failed, obs.tests_collected), (4, 4));
     assert_eq!((obs.status, obs.error_class), (CheckStatus::Fail, None));
+}
+
+/// A stage that keeps a failing test but loses one of its failures is told, although pytest adds a
+/// failure of its own for a test whose subtests failed.
+#[test]
+fn a_dropped_assert_or_subtest_is_a_lost_test() {
+    support::temp_home();
+    require_pytest();
+    let kind = RuntimeKind::PythonPytest;
+    let mut fx = fixture::load(kind, "standard", &FixtureSource::Embedded).unwrap();
+    let old = "\n\nimport unittest\n\n\ndef test_later(subtests):\n    with subtests.test(i=0):\n        assert retries(0) == 0\n    assert retries(0) == 0\n\n\nclass TestMove(unittest.TestCase):\n    def test_move(self):\n        for i in (1, 2):\n            with self.subTest(i=i):\n                self.assertEqual(retries(0), 0)\n";
+    let fewer = "\n\ndef test_later(subtests):\n    with subtests.test(i=0):\n        assert retries(0) == 0\n\n\nclass TestMove:\n    def test_move(self, subtests):\n        with subtests.test(i=1):\n            assert retries(0) == 0\n";
+    for suite in &mut fx.suites {
+        let added = if suite.name == "candidate" {
+            fewer
+        } else {
+            old
+        };
+        suite.text.push_str(added);
+    }
+    let expected = fixture::load_expected(kind, &FixtureSource::Embedded).unwrap();
+    let opts = demo::Options {
+        runtime: kind,
+        stages: vec![demo::StageKind::Broken],
+        variant: "standard".into(),
+    };
+    let report = demo::run_with(&*runtime::registry(kind), &fx, &expected, &opts).unwrap();
+    let stage = &report.stages[0];
+    let findings = stage.findings.iter().map(|f| f.message.as_str());
+    let checks = stage.checks.iter().filter_map(|c| c.remedy.as_deref());
+    let said: Vec<&str> = findings.chain(checks).collect();
+    for id in ["test_later", "TestMove.test_move"] {
+        let lost = format!("test {id} lost protection");
+        assert!(said.iter().any(|s| s.starts_with(&lost)), "{id}: {said:?}");
+    }
+}
+
+/// INV-001: no start of the user's interpreter may write into its environment.
+#[test]
+fn a_run_writes_no_bytecode_into_the_environment() {
+    require_pytest();
+    let tmp = tempfile::tempdir().unwrap();
+    let venv = tmp.path().join("venv");
+    let sh = |script: &str| {
+        let run = Command::new("sh")
+            .args(["-ec", script, "sh"])
+            .args([fixture_dir().join(".venv"), venv.clone()])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{script}");
+        let mut lines: Vec<String> = String::from_utf8_lossy(&run.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    sh("cp -a \"$1\" \"$2\"; find \"$2\" -name __pycache__ -prune -exec rm -rf {} +");
+    let before = sh("find \"$2\"");
+    let python = venv.join("bin/python");
+    let (out, _) = demo("python", tmp.path(), &[("BLINDHUNK_PYTHON", &python)]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(sh("find \"$2\""), before);
 }
 
 #[test]

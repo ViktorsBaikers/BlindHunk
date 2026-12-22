@@ -110,7 +110,9 @@ pub fn ending(result: &RunResult) -> Ending {
             let limit = result.execution.caps.iter().find(|r| r.cap == *cap);
             let limit = limit.map_or_else(String::new, |r| format!(" of {}", r.limit));
             let (cap, name) = cap_of(*cap);
-            let remedy = format!("the run exceeded its {name} cap{limit}");
+            let remedy = format!(
+                "the run exceeded its {name} cap{limit}; the CLI has no option to raise it, so the code that ran must use less"
+            );
             Ending {
                 cap: Some(cap),
                 ..why(
@@ -621,7 +623,7 @@ mod tests {
         );
         let remedy = ending(&result).remedy.unwrap();
         assert!(
-            remedy.contains("artifact_bytes") && remedy.contains('5'),
+            remedy.contains("artifact_bytes cap of 5") && remedy.ends_with("must use less"),
             "{remedy}"
         );
 

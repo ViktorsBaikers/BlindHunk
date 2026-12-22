@@ -203,6 +203,13 @@ const JSON: [&str; 6] = [
 ];
 const PLAIN: [&str; 5] = ["demo", "--runtime", "python", "--tier", "isolated"];
 
+/// The stderr line names the program as it was called; the report keeps `blindhunk`.
+fn refused_line(remedy: &str) -> String {
+    let program = format!("{} demo", env!("CARGO_BIN_EXE_blindhunk"));
+    let remedy = remedy.replacen("blindhunk demo", &program, 1);
+    format!("refused: isolation_unavailable: {remedy}\n")
+}
+
 #[test]
 fn isolated_demo_refuses_without_prepared_deps() {
     if !docker_gate() {
@@ -218,7 +225,7 @@ fn isolated_demo_refuses_without_prepared_deps() {
     assert_eq!(failed[0].name, "deps");
     let out = run_clean(tmp.path(), home.path(), &PLAIN);
     assert_eq!(out.status.code(), Some(2));
-    let line = format!("refused: isolation_unavailable: {REMEDY}\n");
+    let line = refused_line(REMEDY);
     assert!(text(&out.stderr).contains(&line), "{}", text(&out.stderr));
     assert!(
         !home.path().join("cache").exists(),
@@ -280,7 +287,7 @@ fn isolated_demo_refuses_without_docker_or_daemon() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2));
-        let line = format!("refused: isolation_unavailable: {remedy}\n");
+        let line = refused_line(&remedy);
         assert!(text(&out.stderr).contains(&line), "{}", text(&out.stderr));
         assert_eq!(bh_work(tmp.path()), Vec::<String>::new());
     }

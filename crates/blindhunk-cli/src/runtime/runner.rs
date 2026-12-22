@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -169,7 +170,11 @@ fn hide_json(value: &mut Value, scratch: Option<&Path>) {
 }
 
 pub fn work_dir() -> io::Result<TempDir> {
-    tempfile::Builder::new().prefix("bh-work-").tempdir()
+    tempfile::Builder::new()
+        .prefix("bh-work-")
+        // Other local users must not read the staged inputs.
+        .permissions(PermissionsExt::from_mode(0o700))
+        .tempdir()
 }
 
 /// The repository root this binary was built from; remedies name it as the required cwd.
@@ -789,6 +794,17 @@ fn check_totals(doc: &roxmltree::Document) -> Result<(), ErrorClass> {
     Ok(())
 }
 
+/// The message of the failure pytest adds to a test whose subtests failed.
+fn counts_subtests(message: &str) -> bool {
+    message
+        .strip_prefix("contains ")
+        .and_then(|m| {
+            m.strip_suffix(" failed subtest")
+                .or_else(|| m.strip_suffix(" failed subtests"))
+        })
+        .is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
 /// Every `testcase` in a JUnit XML document. XML that does not parse (a DTD is refused, so no
 /// entity ever expands) or would be costly to parse is `malformed_output`; another document, or
 /// totals that contradict the cases, is `protocol`.
@@ -825,9 +841,12 @@ pub fn parse_junit(xml: &str) -> Result<Vec<Case>, ErrorClass> {
         let outcomes = if let Some((message, text)) = children("error").next().map(detail) {
             vec![CaseOutcome::Errored { message, text }]
         } else {
-            // One per failed subtest, so that a dropped one is noticed.
+            // One per failed subtest, so that a dropped one is noticed. The one pytest adds for
+            // the test itself would stand in for a failure that is gone, so it counts only alone.
+            let alone = children("failure").nth(1).is_none();
             let failed: Vec<_> = children("failure")
                 .map(detail)
+                .filter(|(message, _)| alone || !counts_subtests(message))
                 .map(|(message, text)| CaseOutcome::Failed { message, text })
                 .collect();
             if !failed.is_empty() {
@@ -1031,6 +1050,8 @@ mod tests {
             assert!(stage(&[(rel, "t")]).is_err(), "{rel}");
         }
         let work = stage(&[("a/b.txt", "t")]).unwrap();
+        let mode = fs::metadata(work.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
         assert_eq!(
             fs::read_to_string(work.path().join("a/b.txt")).unwrap(),
             "t"
