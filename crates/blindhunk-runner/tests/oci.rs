@@ -38,7 +38,11 @@ fn run_id(tag: &str) -> String {
 }
 
 fn ctx(root: &Path, id: &str) -> Context {
+    let mut docker = Context::default().docker;
+    // No time is measured: a stalled daemon gets longer than the 30 s default.
+    docker.limit = Duration::from_secs(300);
     Context {
+        docker,
         parent_env: sentinel_env(root),
         temp_root: root.to_path_buf(),
         run_id: id.into(),
@@ -789,7 +793,8 @@ fn isolated_stuck_child_container_removed() {
     let mut stuck = iso(
         "trap '' TERM\nsetsid sh -c 'trap \"\" TERM; echo grandchild; while :; do sleep 1; done' &\nwhile :; do sleep 1; done",
     );
-    stuck.caps.wall_time = Duration::from_secs(2);
+    // Time enough on a slow machine for the grandchild to print before the cap.
+    stuck.caps.wall_time = Duration::from_secs(10);
     let r = execute(&stuck, &ctx(tmp.path(), &id));
     assert_eq!(r.termination, Termination::Timeout, "{}", text(&r));
     // Its line is in the run's output, so the grandchild ran before the wall cap ended the run.
@@ -1316,7 +1321,7 @@ fn a_failed_removal_does_not_hide_why_the_run_failed() {
         panic!("{:?}", r.termination);
     };
     for part in [
-        "cannot remove the container",
+        &format!("cannot remove the container bh-{id}:"),
         "cannot prepare the container",
         "no mkdir",
     ] {
@@ -1347,7 +1352,7 @@ fn a_failed_late_create_sweep_keeps_the_refusal_diagnostics() {
         panic!("{:?}", r.termination);
     };
     for part in [
-        "cannot remove a container the failed create left",
+        &format!("cannot remove a container the failed create left (bh-{id}):"),
         "ps broke",
         "create broke",
     ] {
@@ -1391,7 +1396,7 @@ fn failed_removal_on_a_refusal_path_is_an_error() {
             panic!("{name}: {:?}", r.termination);
         };
         assert!(
-            message.contains("cannot remove the container"),
+            message.contains(&format!("cannot remove the container bh-{id}:")),
             "{name}: {message}"
         );
         assert!(
@@ -1610,6 +1615,7 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, slow);
         ctx.observer = Some(ending.clone());
         ctx.cancel_cleanup = Context::default().cancel_cleanup;
+        ctx.docker.limit = Context::default().docker.limit;
         let raised: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
         let (seen, at, due) = (ending.clone(), raised.clone(), *ends == cancel);
         ctx.cancel = Arc::new(move || {
@@ -1644,20 +1650,21 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         plan.caps.stdout = 1000;
         let r = execute(&plan, &ctx);
         // From the cancel; otherwise from the first poll, one second before the run is stopped.
+        // A cap found late also waits for the 5 s that the `df` calls share.
         let (from, allowed) = match *raised.lock().unwrap() {
             Some(at) => (at, Duration::from_secs(5)),
             None => (
                 ending.polled.lock().unwrap().unwrap(),
-                Duration::from_secs(6),
+                Duration::from_secs(if late { 11 } else { 6 }),
             ),
         };
         let took = from.elapsed();
         println!("{tag}: {took:?}");
-        // The attribution comes before the deadline there, so the reason is what bounds it.
-        assert!(late || took < allowed, "{tag}: {took:?}");
+        assert!(took < allowed, "{tag}: {took:?}");
         assert_eq!(&r.termination, ends, "{tag}");
         let risks = &r.execution.residual_risks;
-        let told = |r: &String| r.starts_with("left behind: cannot remove the container");
+        let named = format!("left behind: cannot remove the container bh-{id}:");
+        let told = |r: &String| r.starts_with(&named);
         assert!(risks.iter().any(told), "{tag}: {risks:?}");
         // The reason shows that the deadline, not the hung call's own end, stopped the cleanup,
         // and one deadline starts no second call.
@@ -1670,6 +1677,76 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         // A listing that was not read whole fails before the deadline, so it is made again.
         assert!(tag == "cancel-unread" || made <= 1, "{tag}: {made} calls");
         assert!(!ending.ended.load(Ordering::SeqCst), "{tag}: the run ended");
+        assert!(!labelled(&id).is_empty(), "{tag}: nothing was left");
+    }
+}
+
+/// A cancel that arrives in a setup call or a `df` call, and a budget found unreadable after the
+/// plan, start the same deadline: with a hung `rm` the run ends in the product's time.
+#[test]
+fn the_cleanup_deadline_starts_outside_the_poll_loop() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    // `$4` of an `exec` is the program: only the `df` calls carry the reader's user.
+    let df = "*65533:65533*";
+    for (tag, hangs, then, cancelled) in [
+        ("held-start", "start\\ *", "exec sleep 20", true),
+        ("held-df", df, "exec sleep 20", true),
+        ("unread-df", df, "echo 'df broke' >&2; exit 1", false),
+    ] {
+        let id = run_id(tag);
+        let _cleanup = Labelled(id.clone());
+        let reached = tmp.path().join(format!("{tag}-reached"));
+        let slow = script(
+            &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
+            &format!(
+                "case \"$*\" in {hangs}) : > '{}'; {then};; rm\\ *) exec sleep 20;; esac\nexec docker \"$@\"\n",
+                reached.display()
+            ),
+        );
+        let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, slow);
+        ctx.cancel_cleanup = Context::default().cancel_cleanup;
+        ctx.docker.limit = Context::default().docker.limit;
+        let raised: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
+        let (at, marker) = (raised.clone(), reached.clone());
+        ctx.cancel = Arc::new(move || {
+            let due = cancelled && marker.exists();
+            if due {
+                at.lock()
+                    .unwrap()
+                    .get_or_insert_with(std::time::Instant::now);
+            }
+            due
+        });
+        let r = execute(&iso("true"), &ctx);
+        // From the cancel; otherwise from the failed `df`.
+        let took = raised.lock().unwrap().map_or_else(
+            || {
+                let failed = std::fs::metadata(&reached).unwrap().modified().unwrap();
+                failed.elapsed().unwrap()
+            },
+            |at| at.elapsed(),
+        );
+        println!("{tag}: {took:?}");
+        assert!(took < Duration::from_secs(5), "{tag}: {took:?}");
+        if cancelled {
+            assert_eq!(r.termination, Termination::Cancelled, "{tag}");
+        } else {
+            // The leftover takes the run's ending, and the unreadable budget stays beside it.
+            let Termination::Error(why) = &r.termination else {
+                panic!("{tag}: {:?}", r.termination);
+            };
+            assert!(why.contains("df broke"), "{tag}: {why}");
+        }
+        let risks = &r.execution.residual_risks;
+        let named = format!("left behind: cannot remove the container bh-{id}:");
+        assert!(
+            risks.iter().any(|r| r.starts_with(&named)),
+            "{tag}: {risks:?}"
+        );
         assert!(!labelled(&id).is_empty(), "{tag}: nothing was left");
     }
 }
@@ -1724,8 +1801,11 @@ fn a_cancelled_create_that_may_still_land_is_told() {
         assert!(!failed.exists(), "{tag}: `docker create` failed: {why}");
         assert_eq!(r.termination, Termination::Cancelled, "{tag}");
         let risks = &r.execution.residual_risks;
-        let may = "left behind: a cancelled `docker create` may still land, and the next start removes it";
-        assert_eq!(risks.iter().any(|r| r == may), told, "{tag}: {risks:?}");
+        let may = format!(
+            "left behind: a cancelled `docker create` may still land as container bh-{id}, \
+             and the next start removes it"
+        );
+        assert_eq!(risks.contains(&may), told, "{tag}: {risks:?}");
         assert!(labelled(&id).is_empty(), "{tag}");
     }
 }

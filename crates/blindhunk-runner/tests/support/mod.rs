@@ -36,6 +36,7 @@ pub fn context(temp_root: &Path, parent_env: Vec<(String, String)>) -> Context {
         docker: DockerCli {
             program: "/nonexistent/docker".into(),
             env: Vec::new(),
+            limit: Context::default().docker.limit,
         },
         cgroup_root: "/nonexistent/cgroup".into(),
         proc_root: "/proc".into(),

@@ -335,10 +335,13 @@ pub fn probe_outputs(mut obs: Observation, results: &[Value], coverage: Coverage
 
 #[cfg(all(test, unix))]
 mod tests {
-    /// The 5 s of REQ-007 hold for the CLI only while it keeps the runner's cleanup time.
+    /// The 5 s of REQ-007 hold for the CLI only while it keeps the runner's cleanup time, and a
+    /// stalled daemon is given up only while it keeps the runner's limit of one call.
     #[test]
     fn the_cli_keeps_the_default_cleanup_time() {
         let default = blindhunk_runner::plan::Context::default().cancel_cleanup;
         assert_eq!(super::context().cancel_cleanup, default);
+        let limit = blindhunk_runner::plan::Context::default().docker.limit;
+        assert_eq!(super::context().docker.limit, limit);
     }
 }

@@ -48,7 +48,11 @@ fn dir_in(root: &Path, name: &str) -> PathBuf {
 }
 
 fn ctx(temp_root: &Path) -> Context {
+    let mut docker = Context::default().docker;
+    // No time is measured: a stalled daemon gets longer than the 30 s default.
+    docker.limit = Duration::from_secs(300);
     Context {
+        docker,
         temp_root: temp_root.to_path_buf(),
         // Real removals can be slow on a busy host; the 4 s default has its own tests.
         cancel_cleanup: Duration::from_secs(60),
@@ -849,6 +853,8 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
             told("container") == *stuck || (!*stuck && overran),
             "run {number}: {risks:?}"
         );
+        let name = format!("container bh-{run}:");
+        assert!(!told("container") || told(&name), "run {number}: {risks:?}");
         let path = journal.join(format!("{run}.jsonl"));
         assert!(path.exists(), "the entry of a leftover is gone");
         let target = observer.mounted.lock().unwrap().clone().unwrap();
@@ -898,17 +904,14 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
         );
 
         unmount(&target);
-        // The daemon may still be at an `rm` whose client a deadline cut off.
-        let filter = format!("label=blindhunk.run={run}");
-        let removing = [
-            "ps",
-            "-aq",
-            "--filter",
-            &filter,
-            "--filter",
-            "status=removing",
-        ];
-        while plan.tier == Tier::Isolated && !docker(&removing).is_empty() {
+        // The daemon may still be at an `rm` whose client a deadline cut off, also while the
+        // container still shows as running. An `rm` without `-f` leaves a running container as
+        // it is and says whether a removal of it is under way.
+        let under_way = |id: &String| {
+            let out = Command::new("docker").args(["rm", id]).output().unwrap();
+            String::from_utf8_lossy(&out.stderr).contains("already in progress")
+        };
+        while plan.tier == Tier::Isolated && labelled.ids().iter().any(under_way) {
             std::thread::sleep(Duration::from_millis(100));
         }
         let report = recover(&journal, &ctx(&tmp));
@@ -1281,6 +1284,7 @@ fn a_hung_docker_holds_recovery_briefly_and_leaves_no_client() {
     let path = isolated_entry("run-hung-a", &tmp, &journal);
     let mut context = ctx(&tmp);
     context.cancel_cleanup = Context::default().cancel_cleanup;
+    context.docker.limit = Context::default().docker.limit;
     context.docker.program = hung.clone();
     let seen = pid_file.clone();
     context.cancel = Arc::new(move || fs::metadata(&seen).is_ok_and(|m| m.len() > 0));
@@ -1297,12 +1301,17 @@ fn a_hung_docker_holds_recovery_briefly_and_leaves_no_client() {
     let second = isolated_entry("run-hung-b", &tmp, &journal);
     let mut context = ctx(&tmp);
     context.cancel_cleanup = Context::default().cancel_cleanup;
+    context.docker.limit = Context::default().docker.limit;
     context.docker.program = hung;
     let begun = Instant::now();
     let report = recover(&journal, &context);
     let took = begun.elapsed();
     assert!((14..25).contains(&took.as_secs()), "{took:?}");
     assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    for name in ["bh-run-hung-a", "bh-run-hung-b"] {
+        let told = report.warnings.iter().any(|w| w.contains(name));
+        assert!(told, "{name}: {:?}", report.warnings);
+    }
     assert!(path.exists() && second.exists());
     assert_eq!(clients().len(), 1, "a second call to a hung daemon");
     assert!(!clients().into_iter().any(live), "a client was orphaned");
@@ -1539,6 +1548,7 @@ fn a_cancel_ends_every_hung_docker_call() {
         };
         let mut context = ctx(&tmp);
         context.cancel_cleanup = Context::default().cancel_cleanup;
+        context.docker.limit = Context::default().docker.limit;
         context.run_id = run.clone();
         context.observer = Some(Arc::new(Journal::new(journal.clone())));
         context.docker.program = script(
@@ -1572,7 +1582,8 @@ fn a_cancel_ends_every_hung_docker_call() {
         }
         assert!(path.exists(), "the entry is what catches a late container");
         let risks = &result.execution.residual_risks;
-        let may = |r: &String| r.contains("`docker create` may still land");
+        let may = format!("`docker create` may still land as container bh-{run},");
+        let may = |r: &String| r.contains(&may);
         assert!(risks.iter().any(may), "{risks:?}");
         // Bounded by the watchdog alone: a slow daemon is waited for, a refusal is told at once.
         while !landed.exists() {

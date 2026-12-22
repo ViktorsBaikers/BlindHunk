@@ -73,8 +73,10 @@ then `nothing changed` and the `--apply` command. It starts nothing and writes n
 With `--apply` it pulls the pinned image if it is not there, then builds in a container that has a network:
 
 - `python`: a venv, then `pip install --require-hashes --only-binary=:all: --no-deps` of
-  `fixtures/retry/python/requirements-dev.txt`. An entry without `--hash=`, or one that names a URL or a path other than a `.whl` file
-  (`pip` would build it despite `--only-binary`), is refused before anything starts;
+  `fixtures/retry/python/requirements-dev.txt`. That file is printable ASCII with LF line ends and no `coding` comment;
+  each entry is `name[extras]==version` or `name @ http(s)://…/<file>.whl`, an optional ` ; marker`, then only
+  `--hash=sha256:<64 hex>`. Anything else, which `pip` might build from source despite `--only-binary`, is refused before
+  anything starts;
 - `typescript`: `npm ci --ignore-scripts` from `fixtures/retry/typescript/package-lock.json`. A registry entry
   whose `integrity` is not one or more well-formed `sha512` hashes is refused before anything starts.
 

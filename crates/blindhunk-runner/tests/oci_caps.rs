@@ -137,8 +137,12 @@ fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration) {
     if !left.is_empty() {
         // Only a run that says its deadline cut the cleanup may leave its container.
         let risks = &r.execution.residual_risks;
-        let told =
-            |r: &String| r.starts_with("left behind: ") && LATE.iter().any(|why| r.contains(why));
+        let name = format!("bh-{}", ctx.run_id);
+        let told = |r: &String| {
+            r.starts_with("left behind: ")
+                && r.contains(&name)
+                && LATE.iter().any(|why| r.contains(why))
+        };
         assert!(risks.iter().any(told), "container left: {risks:?}");
         for id in left.lines() {
             remove_container(id);
@@ -779,6 +783,7 @@ fn on_end_is_called_once_and_only_when_the_container_is_gone() {
         ctx.docker.program = env.wrapper(name, before).0;
         // A removal cut short would hide the `on_end` call asserted here; nothing is timed.
         ctx.cancel_cleanup = Duration::from_secs(60);
+        ctx.docker.limit = Duration::from_secs(300);
         let seen = Arc::new(Ends::default());
         ctx.observer = Some(seen.clone());
         let _cleanup = Labelled(ctx.run_id.clone());
@@ -909,6 +914,7 @@ fn isolated_cleanup_after_a_cap_leaves_nothing() {
         let mut ctx = env.ctx();
         // Strict removal, not timed: a busy Docker gets longer than the 4 s default.
         ctx.cancel_cleanup = Duration::from_secs(60);
+        ctx.docker.limit = Duration::from_secs(300);
         let _cleanup = Labelled(ctx.run_id.clone());
         let r = execute(&plan, &ctx);
         assert_eq!(r.termination, Termination::CapExceeded(cap), "{}", text(&r));

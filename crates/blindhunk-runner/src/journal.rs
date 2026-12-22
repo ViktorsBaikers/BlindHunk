@@ -676,7 +676,9 @@ fn recover_one(
 fn named(start: &Begin) -> String {
     let staging = start.staging.as_ref();
     let staging = staging.map_or_else(String::new, |d| format!(", its staging directory {d:?}"));
-    format!("its scratch is {:?}{staging}", start.scratch)
+    let container = start.container.as_ref();
+    let container = container.map_or_else(String::new, |c| format!("its container is {c:?}, "));
+    format!("{container}its scratch is {:?}{staging}", start.scratch)
 }
 
 /// Appends the `recovered` record to the locked entry `file`, which holds `bytes`. A record that

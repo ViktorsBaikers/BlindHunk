@@ -544,20 +544,29 @@ fn a_cancel_on_the_last_check_with_a_stuck_container_exits_130() {
         let _left = Owned(child.id());
         let out = child.wait_with_output().unwrap();
         let made = fs::read_to_string(&calls).unwrap().lines().count();
-        let entries = fs::read_dir(sandbox.journal()).map_or(0, |d| d.count());
+        // The run ids the journal still holds, one per entry.
+        let entries: Vec<String> = fs::read_dir(sandbox.journal()).map_or_else(
+            |_| Vec::new(),
+            |d| {
+                d.map(|e| e.unwrap().path())
+                    .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                    .collect()
+            },
+        );
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         (out.status.code(), made, entries, stderr)
     };
     let (_, calls, entries, stderr) = demo(0);
-    assert_eq!(entries, 0, "{stderr}");
+    assert!(entries.is_empty(), "{entries:?} {stderr}");
     let (code, made, entries, stderr) = demo(calls);
     assert_eq!(made, calls, "{stderr}");
     assert_eq!(code, Some(130), "{stderr}");
-    assert!(
-        stderr.contains("warning: left behind: cannot remove the container"),
-        "{stderr}"
+    assert_eq!(entries.len(), 1, "{stderr}");
+    let told = format!(
+        "warning: left behind: cannot remove the container bh-{}:",
+        entries[0]
     );
-    assert_eq!(entries, 1, "{stderr}");
+    assert!(stderr.contains(&told), "{stderr}");
 }
 
 #[test]

@@ -156,6 +156,10 @@ pub struct DockerCli {
     pub program: PathBuf,
     /// The complete environment of every docker call; nothing else is forwarded.
     pub env: Vec<(String, String)>,
+    /// How long one setup or cleanup call may take before its client is killed. A longer value
+    /// lets a stalled daemon hold a run that much longer; a shorter one fails calls a busy daemon
+    /// would have answered, and may leave containers.
+    pub limit: Duration,
 }
 
 /// Everything the runner reads from its surroundings; tests inject each field.
@@ -177,8 +181,8 @@ pub struct Context {
     pub proc_root: PathBuf,
     pub cancel: Arc<dyn Fn() -> bool + Send + Sync>,
     /// How long the cleanup calls of a cancelled, timed-out or capped run have, together (REQ-007).
-    /// Only the isolated tier uses it; a longer value gives up the 5 s promise, a shorter one
-    /// leaves containers to the next start.
+    /// Only the isolated tier uses it; a longer value gives up the 5 s promise, a shorter one may
+    /// leave containers to the next start.
     pub cancel_cleanup: Duration,
     pub observer: Option<Arc<dyn RunObserver>>,
     pub run_id: String,
@@ -191,6 +195,7 @@ impl Default for Context {
             docker: DockerCli {
                 program: "docker".into(),
                 env: docker_env(&parent_env),
+                limit: Duration::from_secs(30),
             },
             parent_env,
             temp_root: std::env::temp_dir(),

@@ -77,6 +77,7 @@ fn ctx(temp: &Path, os: &str, parent: &[(&str, &str)]) -> Context {
         docker: DockerCli {
             program: "/nonexistent/docker".into(),
             env: Vec::new(),
+            limit: Context::default().docker.limit,
         },
         ..Context::default()
     }
@@ -377,6 +378,7 @@ fn platform_support_table() {
 #[test]
 fn a_cancelled_run_has_four_seconds_to_clean_up_by_default() {
     assert_eq!(Context::default().cancel_cleanup, Duration::from_secs(4));
+    assert_eq!(Context::default().docker.limit, Duration::from_secs(30));
 }
 
 /// Stable rustdoc ignores the E0603 of the `compile_fail` tests, so the declarations are read.

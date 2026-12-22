@@ -1195,7 +1195,9 @@ fn sigint_isolated_exits_130_and_removes_containers() {
         ];
         let err = text(&out.stderr);
         let told = |l: &str| {
-            l.starts_with("warning: left behind: ") && late.iter().any(|why| l.contains(why))
+            l.starts_with("warning: left behind: ")
+                && l.contains("bh-")
+                && late.iter().any(|why| l.contains(why))
         };
         assert!(err.lines().any(told), "{left:?}: {err}");
         // The daemon may still be at the cancelled run's `rm`, which no start can repeat.

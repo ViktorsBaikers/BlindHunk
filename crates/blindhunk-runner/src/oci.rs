@@ -137,12 +137,15 @@ fn pipes(child: &mut Child, out_cap: u64, err_cap: u64) -> io::Result<(Drain, Dr
     ))
 }
 
-/// When the cleanup calls that start now must all have ended. A time too large for the clock is
-/// limited, not a panic.
-fn cleanup_end(ctx: &Context) -> Instant {
+/// `time` from now. A time too large for the clock is limited, not a panic.
+fn after(time: Duration) -> Instant {
     let now = Instant::now();
-    now.checked_add(ctx.cancel_cleanup)
-        .unwrap_or(now + CONTROL_LIMIT)
+    now.checked_add(time).unwrap_or(now + CONTROL_LIMIT)
+}
+
+/// When the cleanup calls that start now must all have ended.
+fn cleanup_end(ctx: &Context) -> Instant {
+    after(ctx.cancel_cleanup)
 }
 
 /// What may end a docker call before its own limit.
@@ -190,7 +193,7 @@ fn call(
     watch.check(ctx)?;
     let mut child = Proc(spawn(ctx, args)?);
     let (out, err) = pipes(&mut child.0, cap, ERR_CAP)?;
-    let end = Instant::now() + limit;
+    let end = after(limit);
     let status = loop {
         if let Some(status) = child.0.try_wait()? {
             break status;
@@ -227,11 +230,11 @@ fn call(
     })
 }
 
-/// Runs one docker control call: argv only, the injected control env, a 30 s limit (the child is
-/// killed and reaped past it, or on cancel) and one `tool:docker` spawn-log line.
+/// Runs one docker control call: argv only, the injected control env, the `DockerCli::limit` (the
+/// child is killed and reaped past it, or on cancel) and one `tool:docker` spawn-log line.
 pub fn docker<S: AsRef<str>>(ctx: &Context, args: &[S]) -> io::Result<Output> {
     let args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
-    call(ctx, &args, CONTROL_LIMIT, CONTROL_CAP, Watch::Cancel)
+    call(ctx, &args, ctx.docker.limit, CONTROL_CAP, Watch::Cancel)
 }
 
 // A copy of blindhunk-repo's `redact_url`: the runner depends on no workspace crate (DEC-007).
@@ -282,7 +285,7 @@ fn describe(out: &Output) -> String {
 
 /// A setup call: it must succeed, and cancellation interrupts it.
 fn control(ctx: &Context, args: &[String]) -> Result<Output, String> {
-    match call(ctx, args, CONTROL_LIMIT, CONTROL_CAP, Watch::Cancel) {
+    match call(ctx, args, ctx.docker.limit, CONTROL_CAP, Watch::Cancel) {
         // Said as the setup call's, so it does not read as the run's own output cap.
         Ok(out) if out.truncated => Err(format!(
             "the setup call `docker {}` printed more than {} MiB",
@@ -551,7 +554,7 @@ fn quiesce(container: &Container) -> io::Result<bool> {
 /// `remove_by_label`, reporting whether anything was removed.
 fn sweep(ctx: &Context, run_id: &str, watch: Watch) -> Result<bool, Unswept> {
     sweep_with(run_id, |args| {
-        call(ctx, args, CONTROL_LIMIT, CONTROL_CAP, watch)
+        call(ctx, args, ctx.docker.limit, CONTROL_CAP, watch)
     })
 }
 
@@ -1206,12 +1209,13 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
             let mut done = settle(ctx, done, &mut container, refused);
             // Nothing seen to remove. The journal keeps the entry of a run that named no container.
             if (cancelled || cut_short) && !container.found.get() {
-                let may =
-                    "a cancelled `docker create` may still land, and the next start removes it";
-                done.leftover.push(may.into());
+                done.leftover.push(format!(
+                    "a cancelled `docker create` may still land as container {name}, \
+                     and the next start removes it"
+                ));
             }
             if let Err(e) = quiet {
-                let why = format!("cannot remove a container the failed create left: {e}");
+                let why = format!("cannot remove a container the failed create left ({name}): {e}");
                 if !matches!(
                     done.termination,
                     Termination::Error(_) | Termination::Cancelled
@@ -1427,8 +1431,12 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
     if exited && (ctx.cancel)() {
         done.termination = Termination::Cancelled;
     }
-    // A cap found only now starts the same deadline as one that stopped the plan.
-    if matches!(done.termination, Termination::CapExceeded(_)) && container.cut.get().is_none() {
+    // A cap or an unreadable budget found only now starts the same deadline as a stopped plan.
+    if matches!(
+        done.termination,
+        Termination::CapExceeded(_) | Termination::BudgetUnobservable(_)
+    ) && container.cut.get().is_none()
+    {
         container.cut.set(Some(cleanup_end(ctx)));
     }
     finish(done, &mut container)
@@ -1466,7 +1474,8 @@ fn settle(
 /// a clean run, and a refusal that left one is not just a refusal.
 fn finish(mut done: Done, container: &mut Container) -> Done {
     if let Err(e) = container.remove() {
-        let why = format!("cannot remove the container: {e}");
+        let name = container_name(&container.ctx.run_id);
+        let why = format!("cannot remove the container {name}: {e}");
         if !matches!(
             done.termination,
             Termination::Timeout | Termination::Cancelled | Termination::CapExceeded(_)
@@ -1732,6 +1741,7 @@ mod tests {
                 docker: DockerCli {
                     program: fake.into(),
                     env: Vec::new(),
+                    limit: CONTROL_LIMIT,
                 },
                 temp_root: temp.path().into(),
                 ..Context::default()
@@ -1784,6 +1794,7 @@ mod tests {
             docker: DockerCli {
                 program: fake_docker(tmp.path(), &body),
                 env: Vec::new(),
+                limit: CONTROL_LIMIT,
             },
             cancel: Arc::new(move || started.exists()),
             ..Context::default()
@@ -1802,6 +1813,7 @@ mod tests {
                 docker: DockerCli {
                     program: fake.into(),
                     env: Vec::new(),
+                    limit: CONTROL_LIMIT,
                 },
                 ..Context::default()
             };
@@ -1900,6 +1912,7 @@ mod tests {
             docker: DockerCli {
                 program: fake,
                 env: vec![("DOCKER_CONTEXT".into(), "mine".into())],
+                limit: CONTROL_LIMIT,
             },
             ..Context::default()
         };
@@ -1958,6 +1971,7 @@ mod tests {
             docker: DockerCli {
                 program: "/nonexistent/docker".into(),
                 env: Vec::new(),
+                limit: CONTROL_LIMIT,
             },
             ..Context::default()
         };
@@ -1980,6 +1994,7 @@ mod tests {
             docker: DockerCli {
                 program: fake,
                 env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                limit: CONTROL_LIMIT,
             },
             ..Context::default()
         };
@@ -2053,6 +2068,7 @@ mod tests {
             docker: DockerCli {
                 program: fake_docker(dir.path(), body),
                 env: Vec::new(),
+                limit: CONTROL_LIMIT,
             },
             temp_root: temp.clone(),
             observer: Some(Arc::new(Stuck)),
