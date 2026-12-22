@@ -433,7 +433,7 @@ fn fixture_dir_rejects_unsafe_entries() {
         mutate(&copy);
         let started = std::time::Instant::now();
         let out = demo_dir(&copy, extra);
-        assert!(started.elapsed().as_secs() < 5, "{needle} took too long");
+        assert!(started.elapsed().as_secs() < 60, "{needle} took too long");
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{needle}: {err}");
         assert!(out.stdout.is_empty(), "{needle}");

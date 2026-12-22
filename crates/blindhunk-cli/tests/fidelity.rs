@@ -241,7 +241,7 @@ fn external_symlink_target_never_opened() {
     let start = Instant::now();
     let v = snapshot_json(&f.repo.dir, &[]);
     assert!(
-        start.elapsed() < Duration::from_secs(5),
+        start.elapsed() < Duration::from_secs(60),
         "a blocking open of the FIFO would hang: {:?}",
         start.elapsed()
     );

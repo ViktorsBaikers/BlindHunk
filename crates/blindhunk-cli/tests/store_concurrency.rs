@@ -184,7 +184,7 @@ fn sigkill_mid_write_leaves_no_partial_entry() {
     fs::create_dir(&hook).unwrap();
     let shared = fixture_copy(tmp.path());
     let mut child = spawn_demo(&shared, &home, Some(&hook));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !hook.join("in-write").exists() {
         assert!(
             Instant::now() < deadline,

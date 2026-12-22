@@ -185,6 +185,40 @@ pub fn docker_gate() -> bool {
     up
 }
 
+/// `docker`'s trimmed stdout; a failed call fails the test with Docker's message.
+pub fn docker(args: &[&str]) -> String {
+    let out = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .unwrap();
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "docker {args:?}: {why}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Best effort, for `Drop`: a panic there would abort the whole test binary.
+pub fn remove_container(id: &str) {
+    let _ = std::process::Command::new("docker")
+        .args(["rm", "-f", id])
+        .output();
+}
+
+/// `remove_container` for whatever carries the run's label.
+pub fn remove_labelled(run_id: &str) {
+    let filter = format!("label=blindhunk.run={run_id}");
+    let listed = std::process::Command::new("docker")
+        .args(["ps", "-aq", "--filter", &filter])
+        .output();
+    for id in listed
+        .map_or_else(|_| Vec::new(), |out| out.stdout)
+        .split(|b| *b == b'\n')
+    {
+        if !id.is_empty() {
+            remove_container(&String::from_utf8_lossy(id));
+        }
+    }
+}
+
 pub fn flag() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
@@ -195,11 +229,17 @@ pub struct Watchdog(std::sync::mpsc::Sender<()>);
 
 pub fn watchdog() -> Watchdog {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let test = std::thread::current().name().unwrap_or("?").to_owned();
     std::thread::spawn(move || {
         if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-            rx.recv_timeout(std::time::Duration::from_secs(90))
+            // A busy Docker daemon takes minutes over a test of many runs.
+            rx.recv_timeout(std::time::Duration::from_secs(600))
         {
-            eprintln!("watchdog: a test ran past 90 s; aborting the test process");
+            // Not `eprintln!`: libtest would keep the message, and the abort would lose it.
+            let _ = io::Write::write_all(
+                &mut io::stderr(),
+                format!("watchdog: {test} ran past 600 s; aborting the test process\n").as_bytes(),
+            );
             std::process::abort();
         }
     });

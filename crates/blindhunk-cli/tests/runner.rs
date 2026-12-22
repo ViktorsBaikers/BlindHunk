@@ -13,7 +13,7 @@ use blindhunk_cli::runtime::runner::{self, Invocation};
 use blindhunk_core::report::{ErrorClass, ExitKind, Report};
 
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
-const LIMIT: Duration = Duration::from_secs(30);
+const LIMIT: Duration = Duration::from_secs(60);
 
 fn alive(pid: &str) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok();
@@ -31,7 +31,7 @@ fn alive(pid: &str) -> bool {
 }
 
 fn wait_gone(pids: &[&str]) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + LIMIT;
     while pids.iter().any(|p| alive(p)) {
         assert!(Instant::now() < end, "survivors among {pids:?}");
         sleep(Duration::from_millis(20));
@@ -73,7 +73,7 @@ fn timeout_kills_process_group() {
     let pidfile = scratch.path().join("pids");
     let work = runner::work_dir().unwrap();
     let cwd = work.path().to_path_buf();
-    let body = format!("sleep 60 & echo \"$$ $!\" > {}; wait", pidfile.display());
+    let body = format!("sleep 600 & echo \"$$ $!\" > {}; wait", pidfile.display());
     let started = Instant::now();
     let outcome = runner::run(&Invocation {
         argv: vec![
@@ -84,10 +84,11 @@ fn timeout_kills_process_group() {
         ],
         env: runner::sanitized_env(Path::new("/usr/bin"), &cwd),
         cwd: cwd.clone(),
-        timeout: Duration::from_secs(1),
+        // The shell must have written its pids by then, and only the timeout ends the run.
+        timeout: Duration::from_secs(10),
     })
     .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(started.elapsed() < LIMIT);
     assert_eq!(outcome.exit.kind, ExitKind::Timeout);
     assert!(!outcome.oversized);
     assert_eq!(outcome.argv[3], "{work}/probe");

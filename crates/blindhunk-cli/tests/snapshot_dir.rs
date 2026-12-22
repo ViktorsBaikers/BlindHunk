@@ -44,9 +44,9 @@ fn mkfifo(path: &Path) {
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
 }
 
-/// Runs the binary and fails the test when it does not finish within five seconds.
+/// Runs the binary and fails the test when it does not finish: a blocking open would hang.
 fn run(args: &[&str], cwd: Option<&Path>) -> Output {
-    support::run_with_timeout(args, cwd, &[], Duration::from_secs(5))
+    support::run_with_timeout(args, cwd, &[], Duration::from_secs(60))
 }
 
 fn snapshot_json(dir: &Path) -> Value {

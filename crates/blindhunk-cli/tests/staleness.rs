@@ -80,7 +80,7 @@ fn start(prepare: impl FnOnce(&Path), load_pause: bool) -> Paused {
 impl Paused {
     /// Waits until the demo signals `signal`.
     fn wait_for(&self, signal: &str) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !self.hook.join(signal).exists() {
             assert!(
                 Instant::now() < deadline,

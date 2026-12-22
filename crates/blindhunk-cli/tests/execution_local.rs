@@ -57,7 +57,7 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 /// The line `path` holds once a child has written it.
 fn wait_for(path: &Path) -> String {
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         match fs::read_to_string(path) {
             Ok(text) if text.ends_with('\n') => return text,
@@ -233,7 +233,7 @@ fn sigint_trusted_local_exits_130_and_cleans_up() {
         .spawn()
         .unwrap();
     sleep(Duration::from_secs(1));
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     let pids = loop {
         match fs::read_to_string(&pidfile) {
             Ok(text) if text.ends_with('\n') => break text,
@@ -381,7 +381,7 @@ fn sigterm_ends_snapshot_by_the_signal() {
     let checkout = tempfile::tempdir().unwrap();
     let marker = bin.path().join("held");
     // A `git` that never answers in time, so the signal lands mid-run.
-    let body = format!("echo $$ > {}\nexec /bin/sleep 5", marker.display());
+    let body = format!("echo $$ > {}\nexec /bin/sleep 120", marker.display());
     script(bin.path(), "git", &body);
     let mut child = blindhunk(tmp.path(), &["snapshot"])
         .env("PATH", bin.path())

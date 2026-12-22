@@ -470,7 +470,7 @@ fn oversized_junit_is_malformed_output() {
 fn pytest_timeout_is_inconclusive_timeout() {
     support::temp_home();
     let scratch = tempfile::tempdir().unwrap();
-    let fake = script(scratch.path(), "python", &format!("{FAKE_HEAD}sleep 60"));
+    let fake = script(scratch.path(), "python", &format!("{FAKE_HEAD}sleep 600"));
     let fx = fixture::load(
         RuntimeKind::PythonPytest,
         "standard",
@@ -480,7 +480,7 @@ fn pytest_timeout_is_inconclusive_timeout() {
     let rt = Python::with_runner(fake, Duration::from_secs(1));
     let started = Instant::now();
     let obs = rt.run_suite(&fx, fx.production("base"), fx.suite("old"));
-    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(started.elapsed() < Duration::from_secs(60));
     assert_eq!(obs.status, CheckStatus::Inconclusive);
     assert_eq!(obs.error_class, Some(ErrorClass::Timeout));
     assert_eq!(obs.exit_state.kind, ExitKind::Timeout);

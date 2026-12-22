@@ -22,7 +22,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use support::{docker_gate, script, sh, watchdog};
+use support::{docker, docker_gate, remove_container, remove_labelled, script, sh, watchdog};
 
 fn temp() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
@@ -218,14 +218,9 @@ struct Containers(Vec<String>);
 impl Drop for Containers {
     fn drop(&mut self) {
         for id in &self.0 {
-            let _ = docker(&["rm", "-f", id]);
+            remove_container(id);
         }
     }
-}
-
-fn docker(args: &[&str]) -> String {
-    let out = Command::new("docker").args(args).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 impl Containers {
@@ -241,7 +236,15 @@ impl Containers {
 }
 
 fn running(id: &str) -> bool {
-    docker(&["inspect", "--format", "{{.State.Running}}", id]) == "true"
+    let out = Command::new("docker")
+        .args(["inspect", "--format", "{{.State.Running}}", id])
+        .output()
+        .unwrap();
+    let gone = String::from_utf8_lossy(&out.stderr)
+        .to_lowercase()
+        .contains("no such");
+    assert!(out.status.success() || gone, "docker inspect {id}: {out:?}");
+    out.stdout.starts_with(b"true")
 }
 
 #[test]
@@ -321,6 +324,7 @@ impl RunObserver for Watched {
     }
     fn on_proc(&self, pid: u32, starttime: u64, pgid: u32) {
         self.journal.on_proc(pid, starttime, pgid);
+        fs::write(self.marker.with_extension("proc"), "").unwrap();
     }
     fn on_container(&self, id: &str) {
         self.journal.on_container(id);
@@ -407,7 +411,11 @@ fn journal_holds_no_argv_or_env_values() {
     let (_tmp, tmp) = temp();
     let source = tmp.join("source");
     fs::write(&source, "INPUTSENTINEL").unwrap();
-    let mut plan = sh("sleep 1 & wait; echo ARGVSENTINEL $SECRETNAME; cat in >&2");
+    // Up until a child of the run has been journaled.
+    let mut plan = sh(&format!(
+        "until [ -e {} ]; do sleep 0.05; done; echo ARGVSENTINEL $SECRETNAME; cat in >&2",
+        tmp.join("marker.proc").display()
+    ));
     plan.env.push(("SECRETNAME".into(), "VALUESENTINEL".into()));
     plan.inputs = vec![Input {
         rel: "in".into(),
@@ -772,7 +780,7 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
     let ways = [
         (sh("true"), None),
         (wall, Some(Termination::Timeout)),
-        (sh("sleep 30"), Some(Termination::Cancelled)),
+        (sh("sleep 90"), Some(Termination::Cancelled)),
         (loud, Some(Termination::CapExceeded(Cap::Stdout))),
     ];
     let mut plans: Vec<_> = ways.iter().map(|w| (w.clone(), false)).collect();
@@ -890,6 +898,19 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
         );
 
         unmount(&target);
+        // The daemon may still be at an `rm` whose client a deadline cut off.
+        let filter = format!("label=blindhunk.run={run}");
+        let removing = [
+            "ps",
+            "-aq",
+            "--filter",
+            &filter,
+            "--filter",
+            "status=removing",
+        ];
+        while plan.tier == Tier::Isolated && !docker(&removing).is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let report = recover(&journal, &ctx(&tmp));
         assert_eq!(count(&report), 1 - first, "run {number}");
         assert!(!scratch.exists() && victim.join("keep").exists());
@@ -1192,7 +1213,10 @@ fn an_unfinished_listing_keeps_the_entry() {
     // Exits at once with its output still held open: what was read is not the whole listing.
     context.docker.program = script(
         &tmp.join("docker"),
-        "case \"$1\" in ps) sleep 6 & exit 0;; esac\nexec docker \"$@\"",
+        &format!(
+            "case \"$1\" in ps) while [ -d '{}' ]; do sleep 0.1; done & exit 0;; esac\nexec docker \"$@\"",
+            tmp.display()
+        ),
     );
     let report = recover(&journal, &context);
     assert_eq!((report.recovered, report.warnings.len()), (0, 1));
@@ -1497,7 +1521,7 @@ impl Labelled {
 
 impl Drop for Labelled {
     fn drop(&mut self) {
-        drop(Containers(self.ids()));
+        remove_labelled(&self.0);
     }
 }
 
@@ -1517,12 +1541,15 @@ fn a_cancel_ends_every_hung_docker_call() {
         let left = Labelled(run.clone());
         let hung = tmp.join(format!("hung-{call}"));
         let landed = tmp.join("landed");
+        let (status, error) = (tmp.join("create-status"), tmp.join("create-error"));
         // The daemon may finish a `create` whose client is gone: this one does, 5 s later, past
         // the cleanup deadline.
         let late = match call {
             "create" => format!(
-                "(sleep 5; docker create --pull never --label blindhunk.run={run} {image} true; : > {landed}) </dev/null >/dev/null 2>&1 &",
+                "(sleep 5; docker create --pull never --label blindhunk.run={run} {image} true >/dev/null 2>{error}; s=$?; echo $s > {status}; [ $s -eq 0 ] && : > {landed}) </dev/null >/dev/null 2>&1 &",
                 image = BUSYBOX.reference,
+                error = error.display(),
+                status = status.display(),
                 landed = landed.display()
             ),
             _ => String::new(),
@@ -1534,7 +1561,7 @@ fn a_cancel_ends_every_hung_docker_call() {
         context.docker.program = script(
             &tmp.join(format!("docker-{call}")),
             &format!(
-                "case \"$1\" in {call}) : > {hung}\n{late}\nexec sleep 40;; esac\nexec docker \"$@\"",
+                "case \"$1\" in {call}) {late}\n: > {hung}\nexec sleep 40;; esac\nexec docker \"$@\"",
                 hung = hung.display()
             ),
         );
@@ -1564,8 +1591,13 @@ fn a_cancel_ends_every_hung_docker_call() {
         let risks = &result.execution.residual_risks;
         let may = |r: &String| r.contains("`docker create` may still land");
         assert!(risks.iter().any(may), "{risks:?}");
-        let until = Instant::now() + Duration::from_secs(20);
-        while !landed.exists() && Instant::now() < until {
+        // Bounded by the watchdog alone: a slow daemon is waited for, a refusal is told at once.
+        while !landed.exists() {
+            let code = fs::read_to_string(&status).unwrap_or_default();
+            if code.ends_with('\n') && code != "0\n" {
+                let why = fs::read_to_string(&error).unwrap_or_default();
+                panic!("the late `docker create` exited {}: {why}", code.trim());
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(left.ids().len(), 1, "nothing landed late");

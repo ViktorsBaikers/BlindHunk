@@ -204,7 +204,8 @@ fn setsid_grandchild_ignoring_sigterm_is_killed() {
         gpid.display()
     );
     let mut p = sh(&script);
-    p.caps.wall_time = Duration::from_millis(1500);
+    // The grandchild must be up before this ends, and only the wall cap ends a `Timeout`.
+    p.caps.wall_time = Duration::from_secs(10);
     let r = execute(&p, &ctx);
     assert_eq!(r.termination, Termination::Timeout, "{}", text(&r));
     assert!(
@@ -247,7 +248,7 @@ fn concurrent_runs_disjoint_scratch_and_cleanup() {
                     // the two runs are guaranteed to overlap before either looks around.
                     let script = format!(
                         "echo {me} > marker; touch {b}/{me}; \
-                         i=0; until [ -e {b}/a ] && [ -e {b}/b ] || [ $i -ge 500 ]; do i=$((i+1)); sleep 0.02; done; \
+                         until [ -e {b}/a ] && [ -e {b}/b ]; do sleep 0.02; done; \
                          echo marker=$(cat marker); ls",
                         b = bar.display()
                     );
@@ -361,22 +362,18 @@ fn cancel_flag_kills_tree_within_five_seconds() {
     let (_tmp, dir) = canonical_tmp();
     let temp_root = dir.join("temp");
     std::fs::create_dir_all(&temp_root).unwrap();
-    let cancel = support::flag();
-    let c = cancel.clone();
-    let recorder = Arc::new(Recorder {
-        on_poll: Some(Box::new(move |tick| {
-            if tick >= 3 {
-                c.store(true, Ordering::SeqCst);
-            }
-        })),
-        ..Default::default()
-    });
+    let recorder = Arc::new(Recorder::default());
     let mut ctx = context(&temp_root, Vec::new());
     ctx.observer = Some(recorder.clone());
-    let flag = cancel.clone();
-    ctx.cancel = Arc::new(move || flag.load(Ordering::SeqCst));
+    // Cancelled once both sleeps are started and tracking has begun.
+    let ready = dir.join("ready");
+    let (up, seen) = (ready.clone(), recorder.clone());
+    ctx.cancel = Arc::new(move || up.exists() && seen.identities().len() >= 3);
     let r = execute(
-        &sh("trap '' TERM; sleep 1000 & sleep 1000 & while :; do sleep 1; done"),
+        &sh(&format!(
+            "trap '' TERM; sleep 1000 & sleep 1000 & : > {}; while :; do sleep 1; done",
+            ready.display()
+        )),
         &ctx,
     );
     assert_eq!(r.termination, Termination::Cancelled);
@@ -582,7 +579,7 @@ fn concurrent_double_fork_orphans_do_not_survive_either_run() {
                 s.spawn(move || {
                     // Both roots leave their orphan and exit together, so neither run is the last.
                     let script = format!(
-                        "touch {b}/{me}; i=0; until [ -e {b}/a ] && [ -e {b}/b ] || [ $i -ge 500 ]; do i=$((i+1)); sleep 0.01; done; (sleep {orphan} &)",
+                        "touch {b}/{me}; until [ -e {b}/a ] && [ -e {b}/b ]; do sleep 0.01; done; (sleep {orphan} &)",
                         b = round_bar.display(),
                         orphan = mark(if me == "a" { 201 } else { 202 })
                     );
@@ -605,15 +602,11 @@ fn fork_loops_are_stopped_before_they_are_killed() {
     std::fs::create_dir_all(&temp_root).unwrap();
 
     // Cancelled mid-run, the loop is still forking while the tree is signalled.
-    let cancel = support::flag();
-    let c = cancel.clone();
-    let recorder = Arc::new(Recorder {
-        on_poll: Some(Box::new(move |_| c.store(true, Ordering::SeqCst))),
-        ..Default::default()
-    });
+    let recorder = Arc::new(Recorder::default());
     let mut ctx = context(&temp_root, Vec::new());
     ctx.observer = Some(recorder.clone());
-    ctx.cancel = Arc::new(move || cancel.load(Ordering::SeqCst));
+    let seen = recorder.clone();
+    ctx.cancel = Arc::new(move || seen.identities().len() > 2);
     let r = execute(
         &sh(&format!("while :; do sleep {} & done", mark(301))),
         &ctx,

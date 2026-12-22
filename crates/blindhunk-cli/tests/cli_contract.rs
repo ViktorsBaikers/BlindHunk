@@ -438,7 +438,7 @@ fn sigint_with_output_creates_no_file() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     while !fs::read_to_string(&pidfile).is_ok_and(|t| t.ends_with('\n')) {
         assert!(Instant::now() < end, "fake interpreter never started");
         std::thread::sleep(Duration::from_millis(20));

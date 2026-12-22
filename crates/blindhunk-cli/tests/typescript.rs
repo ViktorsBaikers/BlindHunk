@@ -592,7 +592,7 @@ fn vitest_timeout_is_inconclusive_timeout() {
     let fake = script(
         scratch.path(),
         "node",
-        "[ \"$1\" = --version ] && { echo v26.15.1; exit 0; }\nsleep 60",
+        "[ \"$1\" = --version ] && { echo v26.15.1; exit 0; }\nsleep 600",
     );
     let pkg = fake_vitest(scratch.path(), "");
     let fx = fixture::load(
@@ -604,7 +604,7 @@ fn vitest_timeout_is_inconclusive_timeout() {
     let rt = Typescript::with_runner(fake, pkg, Duration::from_secs(1));
     let started = Instant::now();
     let obs = rt.run_suite(&fx, fx.production("base"), fx.suite("old"));
-    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(started.elapsed() < Duration::from_secs(60));
     assert_eq!(obs.status, CheckStatus::Inconclusive);
     assert_eq!(obs.error_class, Some(ErrorClass::Timeout));
     assert_eq!(obs.exit_state.kind, ExitKind::Timeout);

@@ -29,6 +29,7 @@ use support::{
     AWS_SENTINEL, GITHUB_SENTINEL, SOCK_SENTINEL, docker_gate, script, sentinel_env, survivors,
     watchdog,
 };
+use support::{docker, remove_labelled};
 
 const REMEDY: &str = "blindhunk demo prepare --runtime python --apply";
 
@@ -88,11 +89,6 @@ fn iso(script: &str) -> Plan {
     iso_on(&BUSYBOX, script)
 }
 
-fn docker(args: &[&str]) -> String {
-    let out = Command::new("docker").args(args).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 fn labelled(id: &str) -> Vec<String> {
     let filter = format!("label=blindhunk.run={id}");
     let ids = docker(&["ps", "-aq", "--filter", &filter]);
@@ -134,6 +130,13 @@ struct Listener {
 }
 
 impl Listener {
+    /// The accept thread may run well after the client is gone.
+    fn wait_hit(&self) {
+        while self.hits() == 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn bind(address: &str) -> Self {
         let socket = TcpListener::bind((address, 0)).unwrap();
         socket.set_nonblocking(true).unwrap();
@@ -183,9 +186,7 @@ struct ControlLabel(String);
 
 impl Drop for ControlLabel {
     fn drop(&mut self) {
-        for id in labelled(&self.0) {
-            docker(&["rm", "-f", &id]);
-        }
+        remove_labelled(&self.0);
     }
 }
 
@@ -203,7 +204,12 @@ struct Spy {
     /// mounts them read-write: a write that fails in the run then fails only for the read-only mount.
     open_inputs: bool,
     control: Mutex<String>,
+    /// Lets a plan that waits `UNTIL_POLLED` end, once the second poll has looked at it.
+    release: bool,
 }
+
+/// A plan that stays up until `Spy` has seen it, however late its polls come.
+const UNTIL_POLLED: &str = "until [ -e /dev/shm/go ]; do sleep 0.02; done";
 
 impl Spy {
     fn name(&self) -> String {
@@ -263,6 +269,7 @@ impl RunObserver for Spy {
                 .args([BUSYBOX.reference, "sh", "-c", write])
                 .output()
                 .unwrap();
+            assert!(out.status.success(), "the control run failed: {out:?}");
             *self.control.lock().unwrap() = String::from_utf8_lossy(&out.stdout).into_owned();
         }
         if tick == 1 {
@@ -270,6 +277,9 @@ impl RunObserver for Spy {
             *self.inspect.lock().unwrap() = serde_json::from_str::<Value>(&json)
                 .ok()
                 .map(|v| v[0].clone());
+        }
+        if tick == 2 && self.release {
+            docker(&["exec", &self.name(), "touch", "/dev/shm/go"]);
         }
         if Some(tick) == self.panic_at {
             panic!("observer panic at tick {tick}");
@@ -311,7 +321,7 @@ fn isolated_probe_every_escape_fails() {
          [ -e /var/run/docker.sock ] && echo sock=OPEN || echo sock=fail\n\
          echo uid=$(id -u)\n\
          env | sed 's/^/env:/'\n\
-         sleep 1",
+         {UNTIL_POLLED}",
         port = listener.port,
         marker = marker.display()
     );
@@ -323,6 +333,7 @@ fn isolated_probe_every_escape_fails() {
     }];
     let spy = Arc::new(Spy {
         open_inputs: true,
+        release: true,
         ..Spy::default()
     });
     let control = format!("{id}-control");
@@ -415,11 +426,7 @@ fn isolated_probe_every_escape_fails() {
         String::from_utf8_lossy(&out.stdout).contains("tcp=OPEN"),
         "{out:?}"
     );
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(
-        listener.hits() >= 1,
-        "the control never reached the listener"
-    );
+    listener.wait_hit();
     // The DNS control: the same probe from the bridge container has a route, so it is refused by
     // the (resolver-less) gateway instead of being unreachable. Nothing leaves the host.
     let out = Command::new("docker")
@@ -578,10 +585,13 @@ fn isolated_observer_polls_after_start() {
     let _watchdog = watchdog();
     let tmp = tempfile::tempdir().unwrap();
     let id = run_id("polls");
-    let spy = Arc::new(Spy::default());
+    let spy = Arc::new(Spy {
+        release: true,
+        ..Spy::default()
+    });
     let mut ctx = ctx(tmp.path(), &id);
     ctx.observer = Some(spy.clone());
-    let r = execute(&iso("sleep 1; echo done"), &ctx);
+    let r = execute(&iso(&format!("{UNTIL_POLLED}; echo done")), &ctx);
     assert_eq!(r.termination, Termination::Exited(0), "{}", text(&r));
     assert_eq!(String::from_utf8_lossy(&r.stdout), "done\n");
     let events = spy.events();
@@ -747,10 +757,13 @@ fn capability_failures_refuse_isolation_unavailable() {
     assert!(labelled(&id).is_empty());
 
     // The daemon itself reports the dependencies of a `Run` plan as read-only.
-    let spy = Arc::new(Spy::default());
+    let spy = Arc::new(Spy {
+        release: true,
+        ..Spy::default()
+    });
     let mut held = ctx(&dir_in(tmp.path(), "held"), &run_id("deps-held"));
     held.observer = Some(spy.clone());
-    let mut long = iso("sleep 1");
+    let mut long = iso(UNTIL_POLLED);
     long.mapping.deps = Some(deps.clone());
     assert_eq!(execute(&long, &held).termination, Termination::Exited(0));
     let inspect = spy.inspect.lock().unwrap().clone().expect("inspected");
@@ -803,7 +816,7 @@ fn isolated_cancel_and_panic_remove_the_container() {
     let ending = Arc::new(Ending::default());
     ctx_c.observer = Some(ending.clone());
     ctx_c.cancel = Arc::new(move || ending.polled.lock().unwrap().is_some());
-    let r = execute(&iso("sleep 30"), &ctx_c);
+    let r = execute(&iso("sleep 90"), &ctx_c);
     assert_eq!(r.termination, Termination::Cancelled, "{}", text(&r));
     assert!(labelled(&id).is_empty());
 
@@ -815,7 +828,7 @@ fn isolated_cancel_and_panic_remove_the_container() {
     let mut ctx_p = ctx(tmp.path(), &id);
     ctx_p.observer = Some(spy.clone());
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        execute(&iso("sleep 30"), &ctx_p)
+        execute(&iso("sleep 90"), &ctx_p)
     }));
     assert!(caught.is_err(), "the observer panic must propagate");
     assert!(labelled(&id).is_empty(), "a panic left the container");
@@ -1042,7 +1055,7 @@ fn prepare_plan_runs_with_bridge_network_rw_deps_and_ro_lock() {
          echo x > /etc/z 2>/dev/null && echo rootfs=rw || echo rootfs=ro\n\
          echo uid=$(id -u) gid=$(id -g) home=$HOME\n\
          pwd\n\
-         sleep 1",
+         {UNTIL_POLLED}",
         listener.port
     );
     let mut prepare = iso(&script);
@@ -1053,7 +1066,10 @@ fn prepare_plan_runs_with_bridge_network_rw_deps_and_ro_lock() {
         root: host.clone(),
         source: host.join("requirements.txt"),
     }];
-    let spy = Arc::new(Spy::default());
+    let spy = Arc::new(Spy {
+        release: true,
+        ..Spy::default()
+    });
     let mut ctx_p = ctx(&root, &id);
     ctx_p.observer = Some(spy.clone());
     let r = execute(&prepare, &ctx_p);
@@ -1071,10 +1087,7 @@ fn prepare_plan_runs_with_bridge_network_rw_deps_and_ro_lock() {
     ] {
         assert!(out.lines().any(|l| l == line), "missing {line}: {out}");
     }
-    assert!(
-        listener.hits() >= 1,
-        "the bridge network never reached the host listener"
-    );
+    listener.wait_hit();
     assert_eq!(
         std::fs::read_to_string(deps.join("out.txt")).unwrap(),
         "installed\n"
@@ -1147,7 +1160,7 @@ struct RemoveIds(Vec<String>);
 impl Drop for RemoveIds {
     fn drop(&mut self) {
         for id in &self.0 {
-            docker(&["rm", "-f", id]);
+            support::remove_container(id);
         }
     }
 }
@@ -1506,7 +1519,7 @@ fn a_create_that_lands_after_the_call_failed_is_removed() {
         .args([BUSYBOX.reference, "true"])
         .output()
         .unwrap();
-    assert!(made.status.success());
+    assert!(made.status.success(), "{made:?}");
     let late = script(
         &dir_in(tmp.path(), "bin").join("docker"),
         &format!(
@@ -1565,6 +1578,11 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
     let late_df = Termination::CapExceeded(Cap::ScratchBytes);
     let late_tar = Termination::CapExceeded(Cap::ArtifactBytes);
     let hung = "exec sleep 20";
+    // Holds the listing's pipes for as long as the test's directory is there.
+    let held = format!(
+        "while [ -d '{}' ]; do sleep 0.1; done & exit 0",
+        tmp.path().display()
+    );
     for (tag, hangs, body, exec, ends) in [
         ("cancel-rm", "rm", hung, "exec ", &cancel),
         ("cancel-ps", "ps", hung, "exec ", &cancel),
@@ -1574,7 +1592,7 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         ("late-df-rm", "rm", hung, "exec ", &late_df),
         ("late-tar-rm", "rm", hung, "exec ", &late_tar),
         ("cancel-wrapped", "rm", "sleep 20; exit 1", "", &cancel),
-        ("cancel-unread", "ps", "sleep 6 & exit 0", "exec ", &cancel),
+        ("cancel-unread", "ps", &held, "exec ", &cancel),
     ] {
         let id = run_id(tag);
         let _cleanup = ControlLabel(id.clone());
@@ -1599,7 +1617,7 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         } else if *ends == late_tar {
             "sleep 1; echo 0123456789 > big"
         } else {
-            "sleep 30"
+            "sleep 90"
         });
         if *ends == late_df {
             plan.caps.scratch_bytes = 1 << 20;
@@ -1640,8 +1658,13 @@ fn a_cancelled_create_that_may_still_land_is_told() {
     }
     let _watchdog = watchdog();
     let tmp = tempfile::tempdir().unwrap();
-    let made = "docker \"$@\" >/dev/null\n";
-    for (tag, before, told) in [("create-unseen", "", true), ("create-seen", made, false)] {
+    // A failed create would read as a wrong risk note, so its message is kept.
+    let failed = tmp.path().join("create-failed");
+    let made = format!(
+        "docker \"$@\" >/dev/null 2>'{0}.err' || cp '{0}.err' '{0}'\n",
+        failed.display()
+    );
+    for (tag, before, told) in [("create-unseen", "", true), ("create-seen", &*made, false)] {
         let id = run_id(tag);
         let _cleanup = ControlLabel(id.clone());
         let started = tmp.path().join(format!("{tag}-started"));
@@ -1655,6 +1678,8 @@ fn a_cancelled_create_that_may_still_land_is_told() {
         let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, hung);
         ctx.cancel = Arc::new(move || started.exists());
         let r = execute(&iso("true"), &ctx);
+        let why = std::fs::read_to_string(&failed).unwrap_or_default();
+        assert!(!failed.exists(), "{tag}: `docker create` failed: {why}");
         assert_eq!(r.termination, Termination::Cancelled, "{tag}");
         let risks = &r.execution.residual_risks;
         let may = "left behind: a cancelled `docker create` may still land, and the next start removes it";
@@ -1802,7 +1827,10 @@ fn isolated_output_held_open_is_not_a_pass() {
     // Only the plan's own `docker exec` leaves a process holding its pipes.
     let held = script(
         &dir_in(tmp.path(), "bin").join("docker"),
-        "case \"$*\" in *'/env -i '*) sleep 4 & ;; esac\nexec docker \"$@\"\n",
+        &format!(
+            "case \"$*\" in *'/env -i '*) while [ -d '{}' ]; do sleep 0.1; done & ;; esac\nexec docker \"$@\"\n",
+            tmp.path().display()
+        ),
     );
     let r = execute(
         &iso("echo done"),

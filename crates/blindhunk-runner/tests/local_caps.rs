@@ -763,10 +763,9 @@ mod linux {
             // In a new session; `dd` keeps 100 MiB until `sleep` ends, so nothing outlives it.
             let mut p = sh(&format!(
                 "n=$(printf '{name}'); cp \"$(command -v dd)\" \"./$n\"; \
-                 setsid sh -c '\"./$0\" if=/dev/zero bs=100M count=1 | sleep 8' \"$n\" & sleep 8"
+                 setsid sh -c '\"./$0\" if=/dev/zero bs=100M count=1 | sleep 75' \"$n\" & sleep 75"
             ));
             p.caps.memory = 64 << 20;
-            p.caps.wall_time = Duration::from_secs(12);
             let r = run_clean(&p, &root);
             assert_eq!(
                 r.termination,
@@ -804,8 +803,7 @@ mod linux {
         let mut ctx = context(&root, Vec::new());
         ctx.proc_root = tmp.path().join("proc");
         ctx.observer = Some(Arc::new(Blind(tmp.path().into())));
-        let mut p = sh(&format!("exec sleep {}", mark(30)));
-        p.caps.wall_time = Duration::from_secs(4);
+        let p = sh(&format!("exec sleep {}", mark(30)));
         let r = execute(&p, &ctx);
         assert!(
             matches!(&r.termination, Termination::BudgetUnobservable(why) if why.contains("4000000")),
@@ -838,6 +836,10 @@ mod linux {
             }
             self.blind.on_root(pid, starttime, pgid)
         }
+
+        fn on_poll(&self, _: u64) {
+            std::fs::write(self.blind.0.join("polled"), "").unwrap();
+        }
     }
 
     /// DEC-042: what was unreadable before the root started is not the run's evidence; a later
@@ -856,7 +858,10 @@ mod linux {
                 blind: Blind(tmp.path().into()),
                 reused,
             }));
-            let r = execute(&sh("sleep 0.5"), &ctx);
+            // Up until one poll has read `/proc`.
+            let polled = tmp.path().join("polled");
+            let script = format!("until [ -e {} ]; do sleep 0.01; done", polled.display());
+            let r = execute(&sh(&script), &ctx);
             let blinded = matches!(&r.termination, Termination::BudgetUnobservable(_));
             assert_eq!(blinded, reused, "{:?}", r.termination);
             assert!(reused || r.termination == Termination::Exited(0));
@@ -877,7 +882,6 @@ mod linux {
         ctx.observer = Some(Arc::new(Blind(tmp.path().into())));
         let mut p = sh(&format!("exec sleep {}", mark(31)));
         p.caps.processes = 0;
-        p.caps.wall_time = Duration::from_secs(4);
         let r = execute(&p, &ctx);
         assert_eq!(r.termination, Termination::CapExceeded(Cap::Processes));
     }
@@ -930,8 +934,9 @@ mod linux {
         ctx.observer = Some(hides.clone());
         // In its own session, so the root's group kill misses it.
         let p = sh(&format!(
-            "setsid sleep {} >/dev/null 2>&1 & exec sleep 2",
-            mark(32)
+            "setsid sleep {} >/dev/null 2>&1 & exec sleep {}",
+            mark(32),
+            mark(33)
         ));
         let r = execute(&p, &ctx);
         for pid in survivors(&mark(32)) {

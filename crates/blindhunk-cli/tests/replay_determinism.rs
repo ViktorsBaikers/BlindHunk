@@ -212,7 +212,7 @@ fn replay_rejects_malformed_and_wrong_version() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while child.try_wait().unwrap().is_none() {
             if std::time::Instant::now() > end {
                 child.kill().unwrap();

@@ -552,6 +552,7 @@ fn registry(files: BTreeMap<String, Vec<u8>>) -> (String, Arc<Mutex<Vec<String>>
         .args(["network", "inspect", "bridge", "--format", format])
         .output()
         .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
     let socket = TcpListener::bind((text(&out.stdout).trim(), 0)).unwrap();
     let url = format!("http://{}", socket.local_addr().unwrap());
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -1134,18 +1135,29 @@ fn sigint_isolated_exits_130_and_removes_containers() {
         .spawn()
         .unwrap();
     let pid = child.id();
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     let docker = |args: &[&str]| Command::new("docker").args(args).output().unwrap();
+    // What Docker last refused, so that it does not read as a test that never ran.
+    let mut refused = String::new();
     // Paused in the middle of a test run, so only the cancel can end it.
     let owner = loop {
         let owned = owned_by(pid);
-        if let Some((id, owner)) = owned.first().and_then(|line| line.split_once(' '))
-            && text(&docker(&["top", id]).stdout).contains("pytest")
-            && docker(&["pause", id]).status.success()
-        {
-            break owner.to_owned();
+        if let Some((id, owner)) = owned.first().and_then(|line| line.split_once(' ')) {
+            let top = docker(&["top", id]);
+            if !top.status.success() {
+                refused = text(&top.stderr);
+            } else if text(&top.stdout).contains("pytest") {
+                let paused = docker(&["pause", id]);
+                if paused.status.success() {
+                    break owner.to_owned();
+                }
+                refused = text(&paused.stderr);
+            }
         }
-        assert!(Instant::now() < end, "no test ever ran in a container");
+        assert!(
+            Instant::now() < end,
+            "no test ever ran in a container; {refused}"
+        );
         sleep(Duration::from_millis(20));
     };
     assert!(!bh_work(tmp.path()).is_empty());
@@ -1180,6 +1192,20 @@ fn sigint_isolated_exits_130_and_removes_containers() {
             l.starts_with("warning: left behind: ") && late.iter().any(|why| l.contains(why))
         };
         assert!(err.lines().any(told), "{left:?}: {err}");
+        // The daemon may still be at the cancelled run's `rm`, which no start can repeat.
+        let removing = || {
+            let filter = ["--filter", "status=removing", "--no-trunc"];
+            let out = docker(&[&["ps", "-aq"][..], &filter].concat());
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            let ids = text(&out.stdout);
+            left.iter()
+                .any(|line| line.split_once(' ').is_some_and(|(id, _)| ids.contains(id)))
+        };
+        let end = Instant::now() + Duration::from_secs(60);
+        while removing() {
+            assert!(Instant::now() < end, "{left:?} is still being removed");
+            sleep(Duration::from_millis(100));
+        }
         let next = blindhunk(tmp.path(), &home, &JSON)
             .current_dir(&checkout.dir)
             .output()

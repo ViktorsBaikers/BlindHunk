@@ -709,7 +709,8 @@ fn script(path: &Path, body: &str) {
 /// is being written leaves the file briefly "text file busy" (os error 26), which passes in a moment.
 #[cfg(unix)]
 fn until_spawned<T>(mut spawn: impl FnMut() -> Option<T>) -> Option<T> {
-    for _ in 0..50 {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < end {
         if let Some(done) = spawn() {
             return Some(done);
         }
@@ -725,7 +726,7 @@ fn runner_identity_tracks_interpreter_node_and_versions() {
     use blindhunk_cli::runtime::{Runtime, python::Python, typescript::Typescript};
     use std::time::Duration;
     let tmp = tempfile::tempdir().unwrap();
-    let t = Duration::from_secs(10);
+    let t = Duration::from_secs(60);
     // A fake interpreter whose "installed distributions" are the `*.dist-info` names in `site`.
     let site = tmp.path().join("site");
     fs::create_dir(&site).unwrap();
@@ -855,7 +856,7 @@ fn python_runner_disables_plugin_autoload() {
         &FixtureSource::Embedded,
     )
     .unwrap();
-    let rt = Python::with_runner(fake, std::time::Duration::from_secs(10));
+    let rt = Python::with_runner(fake, std::time::Duration::from_secs(60));
     rt.run_suite(&fx, fx.production("base"), fx.suite("old"));
     assert_eq!(fs::read_to_string(seen).unwrap(), "autoload=1\n");
 }

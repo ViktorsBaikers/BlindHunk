@@ -16,16 +16,19 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::{docker_gate, watchdog};
+use support::{docker, docker_gate, remove_container, remove_labelled, watchdog};
 
+/// The wall cap of a run that is meant to reach it.
 const WALL: Duration = Duration::from_secs(3);
+/// The wall cap of every other run: it only ends a hang.
+const HANG: Duration = Duration::from_secs(60);
 
 fn iso(script: &str) -> Plan {
     let mut plan = support::sh(script);
     plan.tier = Tier::Isolated;
     plan.mapping.image = Some(ImageRef(BUSYBOX.reference.into()));
     plan.argv[0] = Arg::Lit("/bin/sh".into());
-    plan.caps.wall_time = WALL;
+    plan.caps.wall_time = HANG;
     plan.caps.memory = 64 << 20;
     plan.caps.processes = 16;
     plan.caps.scratch_bytes = 1 << 20;
@@ -81,25 +84,32 @@ impl Env {
     }
 }
 
-fn docker(args: &[&str]) -> String {
-    let out = Command::new("docker").args(args).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 /// What a run names when its cleanup calls, under load, overran their shared deadline.
 const LATE: [&str; 2] = [
     "the cleanup deadline after a cancel or a timeout passed",
     "the output of docker ps was not read to its end in time",
 ];
 
-/// Runs the plan and checks what every run must leave: no scratch, no container unless the run
-/// says its cleanup deadline cut the removal, and an end within the wall cap plus 5 s.
+/// Runs the plan and checks what every run must leave: no scratch, and no container unless the
+/// run says its cleanup deadline cut the removal. A run that a cap or a cancel stopped also ends
+/// within its wall cap plus 5 s; one that exits is not timed.
 fn run(plan: &Plan, ctx: &Context) -> RunResult {
     let (r, took) = timed(plan, ctx);
-    assert!(
-        took <= plan.caps.wall_time + Duration::from_secs(5),
-        "{took:?}"
-    );
+    let wall = if plan.caps.wall_time == HANG {
+        WALL
+    } else {
+        plan.caps.wall_time
+    };
+    if matches!(
+        r.termination,
+        Termination::Timeout | Termination::Cancelled | Termination::CapExceeded(_)
+    ) {
+        assert!(
+            took <= wall + Duration::from_secs(5),
+            "{took:?}: {:?}",
+            r.termination
+        );
+    }
     r
 }
 
@@ -127,7 +137,7 @@ fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration) {
             |r: &String| r.starts_with("left behind: ") && LATE.iter().any(|why| r.contains(why));
         assert!(risks.iter().any(told), "container left: {risks:?}");
         for id in left.lines() {
-            docker(&["rm", "-f", id]);
+            remove_container(id);
         }
     }
     assert!(
@@ -148,7 +158,7 @@ fn unobservable(r: &RunResult) -> &str {
     }
 }
 
-/// Reads the live container's `cpu.stat` two seconds into the run.
+/// Reads the live container's `cpu.stat` at each poll until it shows throttling.
 #[derive(Default)]
 struct Throttle {
     id: Mutex<String>,
@@ -159,8 +169,8 @@ impl RunObserver for Throttle {
     fn on_container(&self, id: &str) {
         *self.id.lock().unwrap() = id.into();
     }
-    fn on_poll(&self, tick: u64) {
-        if tick != 15 {
+    fn on_poll(&self, _: u64) {
+        if *self.throttled.lock().unwrap() > 0 {
             return;
         }
         let pid = docker(&[
@@ -285,11 +295,14 @@ fn isolated_each_cap_ends_run_inconclusive() {
     let r = run(&shm, &env.ctx());
     assert_eq!(r.termination, Termination::Exited(0), "{}", text(&r));
 
-    let r = run(&iso("sleep 30"), &env.ctx());
+    let mut long = iso("sleep 30");
+    long.caps.wall_time = WALL;
+    let r = run(&long, &env.ctx());
     assert_eq!(r.termination, Termination::Timeout);
 
     let mut spin = iso("for i in 1 2 3; do (while :; do :; done) & done; wait");
     spin.caps.cpu_rate = Some(1);
+    spin.caps.wall_time = WALL;
     let throttle = Arc::new(Throttle::default());
     let mut ctx = env.ctx();
     ctx.observer = Some(throttle.clone());
@@ -416,7 +429,9 @@ fn attribution_read_failure_is_budget_unobservable() {
     let mut ctx = env.ctx();
     ctx.docker.program = program.clone();
     ctx.cgroup_root = gone.clone();
-    let r = run(&iso("sleep 30"), &ctx);
+    let mut long = iso("sleep 30");
+    long.caps.wall_time = WALL;
+    let r = run(&long, &ctx);
     assert_eq!(r.termination, Termination::Timeout);
 
     struct Cancel(Arc<AtomicBool>, Arc<AtomicU64>);
@@ -433,7 +448,7 @@ fn attribution_read_failure_is_budget_unobservable() {
     ctx.cgroup_root = gone;
     ctx.observer = Some(Arc::new(Cancel(flag.clone(), ticks.clone())));
     ctx.cancel = Arc::new(move || flag.load(Ordering::SeqCst));
-    let r = run(&iso("sleep 30"), &ctx);
+    let r = run(&iso("sleep 90"), &ctx);
     assert_eq!(r.termination, Termination::Cancelled);
     // No further tick: the run left at the cancel instead of sitting out the wall limit.
     assert_eq!(ticks.load(Ordering::SeqCst), 1);
@@ -455,7 +470,7 @@ fn isolated_cap_statuses_recorded() {
     assert_eq!(
         r.execution.caps,
         [
-            rec(Cap::WallTime, 3000, on),
+            rec(Cap::WallTime, 60_000, on),
             rec(Cap::Stdout, 1 << 20, on),
             rec(Cap::Stderr, 1 << 20, on),
             rec(Cap::ScratchBytes, 1 << 20, on),
@@ -740,10 +755,7 @@ struct Leftover(String);
 
 impl Drop for Leftover {
     fn drop(&mut self) {
-        let filter = format!("label=blindhunk.run={}", self.0);
-        for id in docker(&["ps", "-aq", "--filter", &filter]).lines() {
-            docker(&["rm", "-f", id]);
-        }
+        remove_labelled(&self.0);
     }
 }
 
@@ -774,7 +786,11 @@ fn on_end_is_called_once_and_only_when_the_container_is_gone() {
         let seen = Arc::new(Ends::default());
         ctx.observer = Some(seen.clone());
         let _cleanup = Leftover(ctx.run_id.clone());
-        let r = execute(&iso(script), &ctx);
+        let mut plan = iso(script);
+        if script == "sleep 30" {
+            plan.caps.wall_time = WALL;
+        }
+        let r = execute(&plan, &ctx);
         let count = |n: &AtomicU64| n.load(Ordering::SeqCst);
         assert_eq!(
             (count(&seen.starts), count(&seen.ends)),

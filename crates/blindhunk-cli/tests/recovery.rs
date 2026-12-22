@@ -186,7 +186,7 @@ fn sleeper(dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn wait_for(path: &Path) -> String {
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         match fs::read_to_string(path) {
             Ok(text) if text.ends_with('\n') => return text,
@@ -397,6 +397,7 @@ fn sigkill_mid_run_isolated_recovers_on_next_start() {
         .args(["-c", "command -v docker"])
         .output()
         .unwrap();
+    assert!(real.status.success(), "no docker on PATH: {real:?}");
     let real = String::from_utf8(real.stdout).unwrap();
     script(
         &bin.join("docker"),
@@ -513,6 +514,7 @@ fn a_cancel_on_the_last_check_with_a_stuck_container_exits_130() {
         .args(["-c", "command -v docker"])
         .output()
         .unwrap();
+    assert!(real.status.success(), "no docker on PATH: {real:?}");
     let real = String::from_utf8(real.stdout).unwrap();
     // Cancels at the start of runner call number `last`, and counts the calls.
     let demo = |last: usize| {
@@ -601,7 +603,7 @@ fn preparation_recovers_again_once_it_holds_its_lock() {
                 .any(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == lock))
         })
     };
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     while !waits() {
         assert!(
             Instant::now() < end,
