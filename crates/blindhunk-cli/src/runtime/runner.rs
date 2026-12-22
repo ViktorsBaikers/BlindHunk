@@ -120,13 +120,20 @@ pub fn hide(text: &str, scratch: Option<&Path>) -> String {
     replace_path(&text, &root.display().to_string(), "{scratch}")
 }
 
-/// `text` with `path` replaced by `name` where it stands as whole path components: a neighbour
-/// such as `<path>-data` or `/data<path>` is another path.
+/// `text` with `path` replaced by `name`. The isolated mount point is short enough to be part of
+/// another path (`/scratch-data`), so only whole components of it match. Every other path is long
+/// and unique, and matches anywhere: escaped output glues letters to it (`\n/tmp/...`).
 pub fn replace_path(text: &str, path: &str, name: &str) -> String {
+    if path.is_empty() {
+        return text.to_owned();
+    }
+    if !Path::new(path).starts_with(SCRATCH) {
+        return text.replace(path, name);
+    }
     let part = |c: char| c.is_alphanumeric() || "_-~".contains(c);
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
-    for (at, found) in text.match_indices(path).filter(|_| !path.is_empty()) {
+    for (at, found) in text.match_indices(path) {
         let before = text[..at].chars().next_back();
         let mut after = text[at + found.len()..].chars();
         let ends = match after.next() {
@@ -908,6 +915,10 @@ mod tests {
         let kept = "/scratch-data/x /data/scratch /scratched /scratch.bak /scratch_1 é/scratch";
         assert_eq!(hide(kept, Some(root)), kept);
         assert_eq!(hide("/scratch/workshop", Some(root)), "{scratch}/workshop");
+        // A trusted-local root is unique, so escaped output (`\n/tmp/...`) hides it too.
+        let root = Path::new("/tmp/bh-work-a1");
+        let said = r"\n/tmp/bh-work-a1/work/x /tmp/bh-work-a1s";
+        assert_eq!(hide(said, Some(root)), r"\n{work}/x {scratch}s");
     }
 
     fn probe_outcome(code: i32, stdout: &str) -> RunOutcome {

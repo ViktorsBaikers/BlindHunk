@@ -148,16 +148,8 @@ pub fn ending(result: &RunResult) -> Ending {
     }
 }
 
-/// The report's refusal. Its text quotes Docker, which may name a URL with a login. The remedy
-/// quotes 240 characters of a diagnostic, so that is quoted again after redaction: a cut before
-/// the `@` would hide the login from `redact_url`.
+/// The report's refusal. Its text quotes Docker, which may name a URL with a login.
 pub(crate) fn refusal_of(refusal: &Refusal) -> report::Refusal {
-    let quote = |s: &str| format!("{:?}", s.chars().take(240).collect::<String>());
-    let diagnostics = refusal.diagnostics.iter();
-    let remedy = diagnostics.fold(refusal.remedy.clone(), |remedy, d| {
-        let said = d.split_once(": ").map_or(d.as_str(), |(_, said)| said);
-        remedy.replace(&quote(said), &quote(&redact_url(said)))
-    });
     report::Refusal {
         code: match refusal.code {
             RefusalCode::TierForbidsExecution => report::RefusalCode::TierForbidsExecution,
@@ -166,7 +158,7 @@ pub(crate) fn refusal_of(refusal: &Refusal) -> report::Refusal {
             RefusalCode::IsolationRequired => report::RefusalCode::IsolationRequired,
             RefusalCode::UnsupportedPlatform => report::RefusalCode::UnsupportedPlatform,
         },
-        remedy: redact_url(&remedy),
+        remedy: redact_url(&refusal.remedy),
         diagnostics: refusal.diagnostics.iter().map(|d| redact_url(d)).collect(),
     }
 }

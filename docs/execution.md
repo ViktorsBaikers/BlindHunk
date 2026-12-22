@@ -280,7 +280,10 @@ Recorded in `run.execution.residual_risks` for `trusted-local`:
 - the network stays open and absolute paths outside scratch stay readable and writable, with your user's rights;
 - a descendant whose parent exited before it was journaled can survive a crash;
 - polled caps may overshoot by one poll interval before the kill;
-- a scratch tree deeper than 128 levels cannot be measured and ends the run as `budget_unobservable`.
+- a scratch tree deeper than 128 levels cannot be measured and ends the run as `budget_unobservable`;
+- only on a host whose `/proc` is mounted with `hidepid`: "/proc hides processes on this host (hidepid), so a
+  process that makes itself non-dumpable can escape the limits and outlive the run". The run states this. A process
+  known to survive is named as `left behind: process <pid> …` and makes the run an error. `isolated` is not affected.
 
 For `isolated`: the host kernel is shared, so this is not a hostile multi-tenant sandbox.
 

@@ -5,6 +5,7 @@ use std::fmt::{self, Write as _};
 use std::io::{ErrorKind, Write};
 
 use blindhunk_core::report::{CheckResult, CheckStatus, ErrorClass, Finding, Report, Stage};
+use blindhunk_runner::outcome::HIDEPID_RISK;
 use serde::Serialize;
 
 use crate::cli::{CliError, ErrorCode};
@@ -193,8 +194,8 @@ fn execution(out: &mut Out, report: &Report) {
         }
     }
     let risks = execution.residual_risks.iter();
-    for left in risks.filter(|r| r.starts_with("left behind: ")) {
-        let _ = writeln!(out, "  {}", cell(left));
+    for risk in risks.filter(|r| r.starts_with("left behind: ") || *r == HIDEPID_RISK) {
+        let _ = writeln!(out, "  {}", cell(risk));
     }
     // A `check` line already says what ended an observation; these are the ones without one.
     let listed: HashSet<&str> = report
@@ -396,7 +397,7 @@ pub fn text_with(report: &Report, color: bool) -> String {
 mod tests {
     use blindhunk_core::report::{Backend, Cap, CheckStatus, ErrorClass, Execution, TrustTier};
 
-    use super::{escape, shell_word, text_with};
+    use super::{HIDEPID_RISK, escape, shell_word, text_with};
     use crate::demo;
     use crate::fixture::FixtureSource;
 
@@ -417,7 +418,7 @@ mod tests {
             capability_check: None,
             containment_note: String::new(),
             refusals: Vec::new(),
-            residual_risks: Vec::new(),
+            residual_risks: vec![HIDEPID_RISK.into(), "a static risk".into()],
             recovered_runs: 0,
         });
         let long = format!("over the cap; {} then run blindhunk demo", "y".repeat(9000));
@@ -435,6 +436,8 @@ mod tests {
         check.error_class = Some(ErrorClass::BudgetExhausted);
         check.remedy = Some(long);
         let text = text_with(&report, false);
+        assert_eq!(text.matches(HIDEPID_RISK).count(), 1, "{text}");
+        assert!(!text.contains("a static risk"), "{text}");
         assert_eq!(text.matches("over the cap; ").count(), 1, "{text}");
         assert!(text.contains(" then run blindhunk demo\n"), "{text}");
         assert!(text.lines().all(|l| l.len() < 2200), "{text}");
