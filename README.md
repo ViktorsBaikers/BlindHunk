@@ -103,16 +103,18 @@ A text that starts with `^` or holds a `:` outside the braces of `@{…}` and `^
 not a revision: it exits 3 `invalid_revision` in every clone. So does a revision that git answers with a warning, such as
 a name that is both a tag and a branch (give the full ref name) or a date before the start of the reflog (give a commit
 ID); only a full ID alone is never questioned. A short hex name that is also the start of an object ID, and
-`HEAD@{<n>}` after a branch rename, can be refused this way too, and an entry past the reflog with a suffix
-(`HEAD@{99}^`) is `git_failed`. Git takes a ref before an abbreviated ID or `git describe` output and does not always
-warn: where others can push tags, give a full commit ID. To search history, use `<revision>^{/text}`, with `.` for a `{`
-or `}` of the text.
+`HEAD@{<n>}` after a branch rename, can be refused this way too, and an entry past the reflog with a parent suffix
+(`HEAD@{99}^`, `HEAD@{99}~1`) is `git_failed`, in a shallow clone too. Git takes a ref before an abbreviated ID or
+`git describe` output and does not always warn: where others can push tags, give a full commit ID. The record's
+`selection.base.commit` and `selection.head.commit` show what was compared; other cases git answers without a word are
+under "Accepted limits" in [docs/snapshot-record.md](docs/snapshot-record.md). To search history, use
+`<revision>^{/text}`, with `.` for a `{` or `}` of the text.
 `@{push}` and short IDs follow the repository's configuration, with `core.disambiguate=committish`, never the user's
 global one. As in the caller's shell, `^{/text}` matches by the character type (`LC_ALL`, `LC_CTYPE`, `LANG`, found
 through `LOCPATH` or `LOCALE_ARCHIVE`) and `<ref>@{<date>}` is read in `TZ` (with `TZDIR`). `HOME` is not passed to git,
-so a `~` path in the repository's configuration makes git fail (an `includeIf` condition with one does not match): write
-the whole path. A `blindhunk` that is killed outright does not end a git it started; that git ends by itself unless a
-file of the repository blocks it.
+so a `~/` path that git reads from the repository's configuration makes it fail (in an `includeIf` condition it just
+does not match): write the whole path. A `blindhunk` that is killed outright does not end a git it started; that git
+ends by itself unless a file of the repository blocks it.
 
 In a shallow clone these exit 3 `shallow_history`: a first parent that does not resolve to a commit, held or not; any
 revision that does not resolve (the forms above excepted); a revision that searches history (`^{/text}`); a missing

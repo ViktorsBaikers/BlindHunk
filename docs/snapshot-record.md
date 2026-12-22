@@ -81,10 +81,11 @@ resolves is asked about once more, with `core.warnAmbiguousRefs=true`: whatever 
 `invalid_revision`, with git's words. That covers a name that is both a tag and a branch (the full ref name works) and a
 date before the start of the reflog (only a commit ID does); a short hex name that is also the start of an object ID, and
 `HEAD@{<n>}` after a branch rename, can be refused too. Only a full object ID alone is not asked about. An entry past the
-reflog with a suffix (`HEAD@{99}^`) is `git_failed`. Git gets the caller's character type (`LC_CTYPE`, from `LC_ALL`,
-`LC_CTYPE` or `LANG`, found through `LOCPATH` or `LOCALE_ARCHIVE`), so `^{/text}` matches as in the shell, and `TZ` with
-`TZDIR` (`<ref>@{<date>}`). `LC_MESSAGES` is `C`, and `HOME` is not passed, so a `~` path in the repository's
-configuration makes git fail (an `includeIf` condition with one does not match): write the whole path.
+reflog with a parent suffix (`HEAD@{99}^`, `HEAD@{99}~1`) is `git_failed`, in a shallow clone too. Git gets the caller's
+character type (`LC_CTYPE`, from `LC_ALL`, `LC_CTYPE` or `LANG`, found through `LOCPATH` or `LOCALE_ARCHIVE`), so
+`^{/text}` matches as in the shell, and `TZ` with `TZDIR` (`<ref>@{<date>}`). `LC_MESSAGES` is `C`, and `HOME` is not
+passed, so a `~/` path that git reads from the repository's configuration (`include.path`, `core.excludesFile`) makes it
+fail, and an `includeIf` condition with one does not match: write the whole path.
 
 In a shallow clone, these are refused with `shallow_history`: a first parent that does not resolve to a commit, held or
 not; any revision that does not resolve (the forms above excepted); a revision that searches history (`^{/text}`); a
@@ -149,7 +150,13 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
   match, and a name can be a branch where the full clone also has a tag of that name.
 - `:/text` does not resolve; use `^{/text}`.
 - Git takes a ref before it reads a text as an abbreviated ID or as `git describe` output, and does not always warn:
-  where others can push tags, give a full commit ID.
+  where others can push tags, give a full commit ID. Without such a ref any `<text>-g<hex>` is read as that abbreviated
+  ID, whether or not `<text>` names anything, and `@{-1}` is whatever now has the name of the branch last left.
+- Of several best merge bases (a criss-cross history) `--merge-base` takes git's first without a word.
+- Git guesses at a date it cannot read (`main@{2026-12-32}`) without a word. Here and in the two cases above, the
+  record's commit IDs show what was compared.
+- A relative `LOCPATH`, `LOCALE_ARCHIVE` or `TZDIR` is looked up from the top of the work tree, not from the caller's
+  directory.
 - A `blindhunk` that is killed outright does not end a git it started; that git ends by itself unless a file of the
   repository blocks it.
 - Started from inside a linked `.git` directory without a path that shows it, or given a path that reaches into one

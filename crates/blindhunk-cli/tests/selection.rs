@@ -1126,6 +1126,17 @@ fn a_revision_past_the_reflog_is_invalid() {
         let e = refused(args, &f.repo.dir, f.home.path());
         assert_eq!(e["code"], "invalid_revision", "{args:?}: {e}");
     }
+    // With a parent suffix git says why it stops: that is a failed git, in a shallow clone too.
+    let clone = f.repo.tmp.path().join("clone");
+    clone_of(&f.repo, &clone, &["--depth", "1"]);
+    for dir in [&f.repo.dir, &clone] {
+        for spec in ["HEAD@{99}^", "HEAD@{99}~1"] {
+            let e = refused(&["--base", spec], dir, f.home.path());
+            assert_eq!(e["code"], "git_failed", "{spec}: {e}");
+            let message = e["message"].as_str().unwrap();
+            assert!(message.contains("log for 'HEAD' only has"), "{e}");
+        }
+    }
 }
 
 #[test]
@@ -1149,11 +1160,13 @@ fn a_revision_git_warns_about_is_refused() {
         f.repo
             .git(&["update-ref", &format!("refs/heads/{id}"), &f.b]);
     }
-    // Hex, and too short to be a full ID.
-    f.repo.git(&["tag", "cafe", &f.a]);
-    f.repo.git(&["branch", "cafe", &f.b]);
-    let e = refused(&["--base", "cafe"], &f.repo.dir, f.home.path());
-    assert_refusal(&e, "invalid_revision", "`refs/tags/<name>`");
+    // Hex, and short of a full ID, if only by one digit.
+    for name in ["cafe", &"c".repeat(39)] {
+        f.repo.git(&["tag", name, &f.a]);
+        f.repo.git(&["branch", name, &f.b]);
+        let e = refused(&["--base", name], &f.repo.dir, f.home.path());
+        assert_refusal(&e, "invalid_revision", "`refs/tags/<name>`");
+    }
     for warns in ["true", "false"] {
         f.repo.git(&["config", "core.warnAmbiguousRefs", warns]);
         for args in [
@@ -1191,6 +1204,23 @@ fn a_history_search_reads_characters_as_the_callers_shell_does() {
     let plain = r.commit_all("fix hello");
     r.write("a.txt", "2");
     let accented = r.commit_all("fix h\u{e9}llo");
+    let home = tempfile::tempdir().unwrap();
+    // This git answers only when it is told where the caller keeps the locale archive.
+    let archive = "/the/callers/locale-archive";
+    let stub = git_except(
+        "*rev-parse*",
+        &format!("[ \"$LOCALE_ARCHIVE\" = {archive} ] || {{ echo no archive >&2; exit 128; }}"),
+    );
+    let out = run_blindhunk_env(
+        &["snapshot", "--json", "--base", "HEAD"],
+        &r.dir,
+        &[
+            ("BLINDHUNK_HOME", home.path()),
+            ("PATH", stub.path()),
+            ("LOCALE_ARCHIVE", Path::new(archive)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     let probe = r
         .command()
         .env("LC_ALL", "C.UTF-8")
@@ -1203,7 +1233,6 @@ fn a_history_search_reads_characters_as_the_callers_shell_does() {
             .unwrap();
         return;
     }
-    let home = tempfile::tempdir().unwrap();
     let args = ["snapshot", "--json", "--base", "HEAD^{/fix h.llo}"];
     for (locale, expected) in [
         (&[("LC_ALL", "C.UTF-8")][..], &accented),
@@ -1237,19 +1266,29 @@ fn a_history_search_reads_characters_as_the_callers_shell_does() {
         ("LANG", Path::new("en_US.UTF-8")),
         ("LOCPATH", &nowhere),
     ];
-    let shell = r
-        .command()
-        .envs(locale)
-        .args(["rev-parse", "HEAD^{/fix h.llo}"])
-        .output()
-        .unwrap();
-    let shell = String::from_utf8(shell.stdout).unwrap();
+    let ask = |env: &[(&str, &Path)]| {
+        let out = r
+            .command()
+            .envs(env.iter().copied())
+            .args(["rev-parse", "HEAD^{/fix h.llo}"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    // Unless the locale is there without `LOCPATH`, hiding it changes nothing.
+    if ask(&locale[..3]) != accented {
+        std::io::stderr()
+            .write_all(b"SKIPPED: git has no en_US.UTF-8 locale here\n")
+            .unwrap();
+        return;
+    }
+    let shell = ask(&locale);
     let mut env = vec![("BLINDHUNK_HOME", home.path())];
     env.extend(locale);
     let out = run_blindhunk_env(&args, &r.dir, &env);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["selection"]["base"]["commit"], shell.trim(), "{v}");
+    assert_eq!(v["selection"]["base"]["commit"], shell, "{v}");
 }
 
 /// The silent exit 128 that means "no such revision" is the first step's alone, and the question
@@ -1257,13 +1296,24 @@ fn a_history_search_reads_characters_as_the_callers_shell_does() {
 #[test]
 fn a_failed_peel_is_not_an_unknown_revision() {
     let f = fixture();
-    for (pattern, then, spec) in [
-        (format!("*'{}^{{commit}}'", f.a), "exit 128", f.a.as_str()),
-        ("*warnAmbiguousRefs=true*".to_owned(), "kill -9 $$", "HEAD"),
+    for (pattern, then, spec, said) in [
+        (
+            format!("*'{}^{{commit}}'", f.a),
+            "exit 128",
+            f.a.as_str(),
+            "128",
+        ),
+        (
+            "*warnAmbiguousRefs=true*".to_owned(),
+            "kill -9 $$",
+            "HEAD",
+            "signal",
+        ),
         (
             "*warnAmbiguousRefs=true*".to_owned(),
             "echo fatal: cut short >&2; exit 128",
             "HEAD",
+            "fatal: cut short",
         ),
     ] {
         let stub = git_except(&pattern, then);
@@ -1275,6 +1325,8 @@ fn a_failed_peel_is_not_an_unknown_revision() {
         assert_eq!(out.status.code(), Some(3), "{pattern}: {out:?}");
         let e: Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(e["error"]["code"], "git_failed", "{pattern}: {e}");
+        let message = e["error"]["message"].as_str().unwrap();
+        assert!(message.contains(said), "{pattern}: {e}");
     }
 }
 
