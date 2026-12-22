@@ -21,6 +21,9 @@ impl From<Refusal> for CliError {
             Refusal::DamagedHead(_) => Some(
                 "run `git fsck` in the repository and repair the HEAD file, the branch ref or the file git names, then rerun `blindhunk snapshot`",
             ),
+            Refusal::InvalidRevision(rev) if rev.starts_with(":/") => Some(
+                "search from a revision instead, as `<revision>^{/text}` (`HEAD^{/text}`), then rerun `blindhunk snapshot`",
+            ),
             // The list it names is empty: say what fills it.
             Refusal::UnknownTaskStart { known, .. } if known.is_empty() => Some(
                 "no task start was captured here, so `details.task_start_ids` is empty: run `blindhunk snapshot --capture-task-start`, then use the ID it prints",
@@ -95,9 +98,12 @@ fn git_remedy(e: &GitError) -> Option<&'static str> {
             }
             DotGitFault::Inside => "run `blindhunk snapshot` on a directory of the work tree",
             DotGitFault::Other => {
-                "check that the `.git` named in the message is readable, and that a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree`, and run `git fsck`; an extension git does not know needs a newer git; then rerun `blindhunk snapshot`"
+                "check that the `.git` named in the message is readable, and that a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree` (if it names nothing, run, from outside the repository, `git config --file <config> --unset core.worktree`), and run `git fsck`; an extension git does not know needs a newer git; then rerun `blindhunk snapshot`"
             }
         }),
+        GitError::Repository(_) => {
+            Some("repair what the message names in the repository, then rerun `blindhunk snapshot`")
+        }
         GitError::ForeignWorkTree(_) => Some(
             "unset `core.worktree` (`git config --unset core.worktree`) in that repository, then rerun `blindhunk snapshot`",
         ),
@@ -184,10 +190,12 @@ pub fn text(record: &SnapshotRecord) -> String {
     out
 }
 
-fn in_work_tree(dir: &Path) -> bool {
-    Git::new(dir)
-        .and_then(|git| git.toplevel())
-        .is_ok_and(|top| top.is_some())
+/// Any other failure is left for the snapshot to report; after a time-out it would wait again.
+fn in_work_tree(dir: &Path) -> Result<bool, SnapshotError> {
+    match Git::new(dir).and_then(|git| git.toplevel()) {
+        Err(e @ GitError::TimedOut(_)) => Err(e.into()),
+        top => Ok(top.is_ok_and(|top| top.is_some())),
+    }
 }
 
 pub fn execute(args: &SnapshotArgs, out: &mut dyn Write) -> Result<u8, CliError> {
@@ -220,10 +228,9 @@ pub fn execute(args: &SnapshotArgs, out: &mut dyn Write) -> Result<u8, CliError>
     .map_err(CliError::from)?;
     // Only the task-start modes read or write the store, and only inside a Git work tree: a
     // refusal for anything else creates nothing.
-    let store = (query.capture_task_start || query.task_start.is_some())
-        .then(|| in_work_tree(dir))
-        .filter(|inside| *inside)
-        .map(|_| Store::open(&Location::from_env()?))
+    let task_start = query.capture_task_start || query.task_start.is_some();
+    let store = (task_start && in_work_tree(dir)?)
+        .then(|| Store::open(&Location::from_env()?))
         .transpose()?;
     let snapshot = snapshot::resolve(dir, &Selection::Query(query), store.as_ref())?;
     let body = match args.format() {

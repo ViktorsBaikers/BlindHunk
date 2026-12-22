@@ -527,6 +527,12 @@ fn a_dot_git_that_is_no_work_tree_is_never_a_plain_directory() {
             "{name}: {e}"
         );
         assert!(e["remedy"].as_str().unwrap().contains(fix), "{name}: {e}");
+        // Plain `git config` fails on a `core.worktree` that names nothing.
+        if name == "work tree that is nowhere" {
+            let unset =
+                "from outside the repository, `git config --file <config> --unset core.worktree`";
+            assert!(e["remedy"].as_str().unwrap().contains(unset), "{e}");
+        }
     }
     let r = GitRepo::new();
     r.write("a.txt", "a\n");
@@ -588,6 +594,11 @@ fn a_request_inside_a_dot_git_directory_is_refused() {
         }
     };
     inside();
+    // The current directory itself, and a link that leads in from outside.
+    assert_git_refused(&r.path(".git/hooks"), &[]);
+    let link = r.tmp.path().join("link");
+    std::os::unix::fs::symlink(r.path(".git/hooks"), &link).unwrap();
+    assert_git_refused(&r.dir, &[link.to_str().unwrap()]);
     // A linked worktree kept inside `.git` has a `.git` of its own.
     r.git(&["worktree", "add", "-q", ".git/wt"]);
     let v = snapshot_json(&r.path(".git/wt"), &[]);
@@ -597,6 +608,62 @@ fn a_request_inside_a_dot_git_directory_is_refused() {
     fs::rename(r.path(".git"), &store).unwrap();
     std::os::unix::fs::symlink(&store, r.path(".git")).unwrap();
     inside();
+}
+
+#[test]
+fn a_path_that_leads_out_of_a_dot_git_is_a_normal_request() {
+    let r = GitRepo::new();
+    r.write("hooks/pre-commit", "x\n");
+    r.write("src/sub/a", "a\n");
+    r.write("src/deep/b", "b\n");
+    r.commit_all("base");
+    fs::remove_dir_all(r.path(".git/hooks")).unwrap();
+    std::os::unix::fs::symlink("../hooks", r.path(".git/hooks")).unwrap();
+    // By name `.git/dd/../sub` is `.git/sub`; the system goes through the link to `src/sub`.
+    std::os::unix::fs::symlink("../src/deep", r.path(".git/dd")).unwrap();
+    let record = |path: &str| {
+        let mut v = snapshot_json(&r.dir, &[path]);
+        v["created_at"] = serde_json::Value::Null;
+        v
+    };
+    assert_eq!(record(".git/hooks"), record("hooks"));
+    assert_eq!(record(".git/dd/../sub"), record("src/sub"));
+}
+
+#[test]
+fn a_pointer_file_that_cannot_be_read_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["FIFO", "link", "mode 000"] {
+        // SAFETY: `geteuid` has no preconditions.
+        if name == "mode 000" && unsafe { libc::geteuid() } == 0 {
+            skipped("root reads a mode-000 `commondir`");
+            continue;
+        }
+        let r = GitRepo::new();
+        r.write("a.txt", "a\n");
+        r.commit_all("base");
+        fs::rename(r.path(".git"), r.path("meta")).unwrap();
+        r.write(".git", "gitdir: meta\n");
+        let path = r.path("meta/commondir");
+        match name {
+            "FIFO" => assert!(
+                Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            ),
+            "link" => std::os::unix::fs::symlink("HEAD", &path).unwrap(),
+            _ => {
+                fs::write(&path, ".\n").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+        let e = assert_git_refused(&r.dir, &[]);
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains("meta/commondir"), "{name}: {e}");
+        assert!(!message.contains("protocol"), "{name}: {e}");
+    }
 }
 
 /// Git does not look for a repository above the file system it starts on; neither do we. The mount

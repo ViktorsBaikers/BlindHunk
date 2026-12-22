@@ -69,10 +69,12 @@ without them still loads.
 
 A file flagged skip-worktree is read from disk when it is there; its index entry counts only when it is absent. Parents
 are as git reads them from the commits themselves: grafts and the commit graph are ignored, and `--commit` takes git's
-`<commit>^1` with no shallow boundary. In a shallow clone, these are refused with
+`<commit>^1` with no shallow boundary. The parent must be a commit itself: a tag, a tree or a missing object is
+`git_failed`, unless a shallow clone does not hold it. `:/text` is `invalid_revision` everywhere, and so is a revision
+that only excludes (`^HEAD`). In a shallow clone, these are refused with
 `shallow_history`: a first parent that the repository does not hold; a missing merge base; a merge base that is neither
 of the two compared commits and has a shallow boundary above it, where a better one could be hidden (this may refuse an
-answer that is right); and a revision that searches history (`:/text`, `^{/text}`).
+answer that is right); and a revision that searches history (`^{/text}`).
 `core.ignoreCase=false` is used when the file system of the work tree tells case apart, whatever the config says.
 
 `identities.base` and `identities.head` cover every file of the base and of the compared side, changed or not, within
@@ -106,8 +108,10 @@ from readable to unreadable changes the identity.
 `BH-WT-` and the same for another. A plain directory uses its own path for both. A Git record uses the Git common
 directory for `root_id`, so linked worktrees share it, and the top level of the work tree for `worktree_id` and
 `root_alias`. The top level is the nearest directory at or above the requested one, on the same file system, that has a
-`.git` entry (an empty `.git` directory is skipped, as Git skips it); a request inside a `.git`, also one reached
-through a symbolic link or a mount, is refused. Git, with its ownership check, must report the same directory, and is
+`.git` entry (an empty `.git` directory is skipped, as Git skips it). A request is refused when the directory it
+resolves to (`..` and links as the system resolves them) lies in a `.git` directory, or in or below what a `.git` of the
+path as given really is (a link or a mount), with no work tree in between. A link that leads out of a `.git` is a normal
+request. Git, with its ownership check, must report the same directory, and is
 then told both paths. An entry that Git does not accept as a work tree (a missing or damaged `HEAD` file, no `objects`
 or `refs`, `core.bare`, a `.git` file whose target is gone), one that cannot be read, a symbolic link to a `.git` file
 and a `core.worktree` that points elsewhere are refused
@@ -130,6 +134,10 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
 - In a shallow clone an abbreviated ID (also in `name-n-g<id>`) can be unique although the full history has another
   match, and a name can be a branch where the full clone also has a tag of that name.
 - `:/text` does not resolve; use `^{/text}`.
+- Started from inside a linked `.git` directory without a path that shows it, the request is a plain directory or the
+  work tree around it: the system reports only the link's target.
+- An unaccepted `.git` at or above the current directory refuses every request made from there.
+- Each `git` run may take up to 120 s, and one command makes several.
 - With a forced tag refspec any fetch, the suggested ones included, overwrites local tags.
 - An object stored under a false ID is believed, as by Git itself.
 - A branch that Git itself reports as missing after damage (an emptied `packed-refs`, a symbolic branch that points at

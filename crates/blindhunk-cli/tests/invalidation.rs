@@ -427,6 +427,12 @@ fn opaque_dependency_refuses_reuse_identity_unavailable() {
         let s = resolve(&root, &Selection::Directory, None).unwrap();
         refused(&mut h, &path_component("secret.rs"), &s, "secret.rs");
         chmod_path(&root.join("secret.rs"), 0o600);
+    } else {
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"SKIPPED: root reads a mode-000 file\n",
+        )
+        .unwrap();
     }
 }
 

@@ -1078,11 +1078,151 @@ fn a_revision_that_searches_history_is_refused_in_a_shallow_clone() {
     for args in [
         &["--base", "HEAD^{/fix}"][..],
         &["--commit", "HEAD^{/two}"][..],
-        &["--base", "HEAD", "--head", ":/two"][..],
     ] {
         let e = refused(args, &clone, home.path());
         assert_eq!(e["code"], "shallow_history", "{args:?}: {e}");
     }
+    // `:/text` resolves nowhere, so more history would not help.
+    for dir in [&r.dir, &clone] {
+        let e = refused(&["--base", "HEAD", "--head", ":/two"], dir, home.path());
+        assert_eq!(e["code"], "invalid_revision", "{e}");
+        assert!(remedy_of(&e).contains("^{/text}"), "{e}");
+    }
+}
+
+#[test]
+fn a_revision_that_excludes_is_invalid() {
+    let f = fixture();
+    for args in [
+        &["--commit", "^HEAD"][..],
+        &["--base", "^HEAD~1"][..],
+        &["--base", "HEAD", "--head", "^HEAD"][..],
+    ] {
+        let e = refused(args, &f.repo.dir, f.home.path());
+        assert_eq!(e["code"], "invalid_revision", "{args:?}: {e}");
+    }
+}
+
+/// Git would peel a tag and list a tree: neither is the parent a commit is compared with.
+#[test]
+fn a_parent_that_is_no_commit_is_never_compared() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    r.write("evil.sh", "evil\n");
+    let second = r.commit_all("next");
+    let tree = r.git(&["rev-parse", "HEAD^{tree}"]);
+    r.git(&["tag", "-a", "-m", "t", "of-commit", &second]);
+    r.git(&["tag", "-a", "-m", "t", "of-tree", &tree]);
+    let child_of = |parent: &str| {
+        let who = "author t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\n";
+        r.write(
+            ".git/made",
+            &format!("tree {tree}\nparent {parent}\n{who}\nm\n"),
+        );
+        r.git(&[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            "--literally",
+            ".git/made",
+        ])
+    };
+    let home = tempfile::tempdir().unwrap();
+    let refuse = |dir: &Path, commit: &str, parent: &str| {
+        let e = refused(&["--commit", commit], dir, home.path());
+        assert_eq!(e["code"], "git_failed", "{parent}: {e}");
+        let message = e["message"].as_str().unwrap();
+        assert!(
+            message.contains(commit) && message.contains(parent),
+            "{parent}: {e}"
+        );
+    };
+    let tag = r.git(&["rev-parse", "of-commit"]);
+    for parent in [
+        tag.clone(),
+        r.git(&["rev-parse", "of-tree"]),
+        // Another commit's tree: git itself refuses a commit whose own tree is also its parent.
+        r.git(&["rev-parse", "HEAD~1^{tree}"]),
+        "1".repeat(40),
+    ] {
+        refuse(&r.dir, &child_of(&parent), &parent);
+    }
+    // A plain clone delivers it, told by the source that the commit is a shallow boundary.
+    let commit = child_of(&tag);
+    r.git(&["update-ref", "refs/heads/main", &commit]);
+    r.write(".git/shallow", &format!("{commit}\n"));
+    let clone = r.tmp.path().join("clone");
+    clone_of(&r, &clone, &[]);
+    refuse(&clone, &commit, &tag);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn the_unborn_test_asks_git_once_however_deep_the_branch_is() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    // A junk ref where a parent would be: the lookup of every name below it fails.
+    r.write(".git/refs/heads/a", "junk\n");
+    r.write(
+        ".git/HEAD",
+        &format!("ref: refs/heads/a{}\n", "/b".repeat(40)),
+    );
+    let home = tempfile::tempdir().unwrap();
+    let log = home.path().join("spawns");
+    let out = run_blindhunk_env(
+        &["snapshot", "--json"],
+        &r.dir,
+        &[
+            ("BLINDHUNK_HOME", home.path()),
+            ("BLINDHUNK_TEST_SPAWN_LOG", &log),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(e["error"]["code"], "invalid_revision", "{e}");
+    let log = fs::read_to_string(log).unwrap();
+    let runs = |word: &str| log.lines().filter(|l| l.contains(word)).count();
+    assert_eq!((runs("show-ref"), runs("for-each-ref")), (1, 1), "{log}");
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_git_that_timed_out_is_not_asked_a_second_time() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    let stub = git_except("*--show-toplevel*", "exec /bin/sleep 60");
+    let home = tempfile::tempdir().unwrap();
+    let log = home.path().join("spawns");
+    let out = run_blindhunk_env(
+        &["snapshot", "--json", "--capture-task-start"],
+        &r.dir,
+        &[
+            ("BLINDHUNK_HOME", home.path()),
+            ("PATH", stub.path()),
+            ("BLINDHUNK_TEST_SPAWN_LOG", &log),
+            ("BLINDHUNK_TEST_GIT_TIMEOUT_MS", Path::new("3000")),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(e["error"]["code"], "git_failed", "{e}");
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("timed out"),
+        "{e}"
+    );
+    let log = fs::read_to_string(log).unwrap();
+    let asked = log
+        .lines()
+        .filter(|l| l.contains("--show-toplevel"))
+        .count();
+    assert_eq!(asked, 1, "{log}");
 }
 
 /// The base of `--commit` is what `git rev-parse C^` gives in a full clone, for every shape of a
@@ -1206,6 +1346,10 @@ fn a_head_lookup_cut_off_by_a_signal_is_not_a_damaged_head() {
         assert_eq!(out.status.code(), Some(3), "{lookup}: {out:?}");
         let e: Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(e["error"]["code"], "git_failed", "{lookup}: {e}");
+        let message = e["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("does not accept"), "{lookup}: {e}");
+        let remedy = remedy_of(&e["error"]);
+        assert!(remedy.starts_with("fix the `git` failure"), "{lookup}: {e}");
     }
 }
 

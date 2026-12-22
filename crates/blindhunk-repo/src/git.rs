@@ -42,6 +42,8 @@ pub enum GitError {
         why: String,
     },
     TimedOut(String),
+    /// Something in the repository cannot be read, or is not what it has to be.
+    Repository(String),
     /// Output that does not follow the documented plumbing format.
     Protocol(String),
     Failed {
@@ -69,6 +71,7 @@ impl fmt::Display for GitError {
                 write!(f, "`{}`: {why}", path.display())
             }
             Self::TimedOut(args) => write!(f, "git timed out after 120 s: {args}"),
+            Self::Repository(why) => f.write_str(why),
             Self::Protocol(why) => write!(f, "git protocol error: {why}"),
             Self::Failed { args, code, stderr } => {
                 let code = code.map_or_else(|| "a signal".into(), |c| c.to_string());
@@ -152,6 +155,13 @@ fn log_spawn(cmd: &Command) {
         .open(path)
         .and_then(|mut file| file.write_all(line.as_bytes()))
         .expect("write the spawn log");
+}
+
+/// Test builds only: a shorter wait per run, so that a hanging git can be tested.
+#[cfg(feature = "test-hooks")]
+fn test_timeout() -> Option<Duration> {
+    let ms = std::env::var("BLINDHUNK_TEST_GIT_TIMEOUT_MS").ok()?;
+    ms.parse().ok().map(Duration::from_millis)
 }
 
 /// Runs `cmd` with `input` on stdin, hands stdout to `read`, and kills and reaps the child at `limit`.
@@ -328,6 +338,8 @@ fn ls_tree_args(tree_ish: &str) -> Vec<String> {
 
 pub struct Git {
     cwd: PathBuf,
+    /// The requested path as given, where a link into a `.git` still shows.
+    given: PathBuf,
     /// Created on first use; `None` when no private directory could be made, in which case hooks
     /// resolve below `/dev/null` (also empty, and plumbing never runs hooks anyway).
     hooks: OnceLock<Option<EmptyDir>>,
@@ -379,10 +391,14 @@ const MAX_GITDIR_FILE: u64 = 4096;
 /// waited on (`O_NONBLOCK` keeps even the open of a FIFO from blocking).
 pub(crate) fn read_regular(path: &Path, max: u64, flags: i32) -> Result<Option<Vec<u8>>, GitError> {
     use std::os::unix::fs::OpenOptionsExt;
+    let unread =
+        |e: io::Error| GitError::Repository(format!("`{}` cannot be read: {e}", path.display()));
     let refuse = || {
         let kib = max / 1024;
         let path = path.display();
-        protocol(format!("{path} is not a regular file of at most {kib} KiB"))
+        GitError::Repository(format!(
+            "`{path}` is not a regular file of at most {kib} KiB"
+        ))
     };
     let file = match fs::OpenOptions::new()
         .read(true)
@@ -391,16 +407,14 @@ pub(crate) fn read_regular(path: &Path, max: u64, flags: i32) -> Result<Option<V
     {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(GitError::Io(e)),
+        Err(e) => return Err(unread(e)),
     };
-    let meta = file.metadata().map_err(GitError::Io)?;
+    let meta = file.metadata().map_err(unread)?;
     if !meta.is_file() || meta.len() > max {
         return Err(refuse());
     }
     let mut buf = Vec::new();
-    file.take(max + 1)
-        .read_to_end(&mut buf)
-        .map_err(GitError::Io)?;
+    file.take(max + 1).read_to_end(&mut buf).map_err(unread)?;
     if buf.len() as u64 > max {
         return Err(refuse());
     }
@@ -470,12 +484,10 @@ fn untrusted_roots(dir: &Path) -> Result<Vec<PathBuf>, GitError> {
             outermost = Some(ancestor);
             if dot_git.is_file() {
                 linked_roots(&dot_git, &mut roots).map_err(|e| {
-                    let why = match e {
-                        _ if dot_git.is_symlink() => {
-                            "it is a symbolic link to a `.git` file, which is not followed".into()
-                        }
-                        GitError::Io(e) => format!("it cannot be read: {e}"),
-                        e => format!("it cannot be read: {e}"),
+                    let why = if dot_git.is_symlink() {
+                        "it is a symbolic link to a `.git` file, which is not followed".into()
+                    } else {
+                        e.to_string()
                     };
                     GitError::UnusableDotGit {
                         path: dot_git.clone(),
@@ -588,14 +600,25 @@ impl Git {
         let program = program.ok_or(GitError::Unavailable)?;
         let path = std::env::join_paths(dirs).unwrap_or_default();
         check_version(&program, &path)?;
+        let timeout = GIT_TIMEOUT;
+        #[cfg(feature = "test-hooks")]
+        let timeout = test_timeout().unwrap_or(timeout);
         Ok(Self {
             cwd: cwd.to_owned(),
+            given: cwd.to_owned(),
             hooks: OnceLock::new(),
-            timeout: GIT_TIMEOUT,
+            timeout,
             program: program.into(),
             path,
             checked: OnceLock::new(),
         })
+    }
+
+    /// For a `cwd` that is what `given` resolves to: `toplevel` refuses a `given` that leads into
+    /// a `.git`.
+    pub fn asked_as(mut self, given: &Path) -> Self {
+        self.given = given.to_owned();
+        self
     }
 
     fn hooks_path(&self) -> &Path {
@@ -716,15 +739,20 @@ impl Git {
     pub fn toplevel(&self) -> Result<Option<PathBuf>, GitError> {
         use std::os::unix::fs::MetadataExt;
         let cwd = self.cwd.canonicalize().map_err(GitError::Io)?;
-        // A `.git` on the way up with no work tree below it: the request is inside one. The path as
-        // given is asked too, where a symbolic link still shows, and before the file system stop,
-        // which a mounted `.git` would end at.
-        let given = lexical(&std::path::absolute(&self.cwd).map_err(GitError::Io)?);
-        let inside = [&cwd, &given].into_iter().find_map(|path| {
-            path.ancestors()
-                .take_while(|dir| !holds_dot_git(dir))
-                .find(|dir| dir.file_name() == Some(OsStr::new(".git")))
-        });
+        // Inside a `.git`, with no work tree in between: a directory of that name on the way up,
+        // or what a `.git` of the path as given really is. The latter shows links, and mounts that
+        // would end the search below. The system resolves `..`, never the name alone.
+        let given = std::path::absolute(&self.given).map_err(GitError::Io)?;
+        let is_dot_git = |path: &Path| path.file_name() == Some(OsStr::new(".git"));
+        let inside = cwd
+            .ancestors()
+            .take_while(|dir| !holds_dot_git(dir))
+            .find_map(|dir| {
+                let named = given.ancestors().find(|path| {
+                    is_dot_git(path) && path.canonicalize().is_ok_and(|real| real == dir)
+                });
+                named.or_else(|| is_dot_git(dir).then_some(dir))
+            });
         if let Some(dot_git) = inside {
             return Err(GitError::UnusableDotGit {
                 path: dot_git.to_owned(),
@@ -841,20 +869,19 @@ impl Git {
             // The lookup failed. A ref in the place of a parent (`a` for `a/b`) explains it,
             // unless a ref of the branch's own name is there all the same, packed.
             _ => {
-                let own = args_with_revisions(&["for-each-ref", "--format=%(refname)"], &[branch]);
-                let listed = self.ok(&own, b"")?;
-                if listed
-                    .split(|b| *b == b'\n')
-                    .any(|l| l == branch.as_bytes())
-                {
-                    return Ok(false);
-                }
-                for (end, _) in branch.match_indices('/').skip(2) {
-                    if exists(&branch[..end])? == Some(0) {
-                        return Ok(true);
-                    }
-                }
-                false
+                // One listing below the branch's first component: no run per slash.
+                let top = branch
+                    .match_indices('/')
+                    .nth(2)
+                    .map_or(branch, |(end, _)| &branch[..end]);
+                let args = args_with_revisions(&["for-each-ref", "--format=%(refname)"], &[top]);
+                let listed = self.ok(&args, b"")?;
+                let names = || listed.split(|b| *b == b'\n');
+                let parent = |name: &[u8]| {
+                    let rest = branch.as_bytes().strip_prefix(name);
+                    rest.is_some_and(|rest| rest.starts_with(b"/"))
+                };
+                !names().any(|name| name == branch.as_bytes()) && names().any(parent)
             }
         })
     }

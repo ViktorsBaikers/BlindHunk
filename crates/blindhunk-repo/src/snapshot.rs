@@ -268,14 +268,19 @@ fn canonical(path: &Path) -> Result<PathBuf, SnapshotError> {
 /// The commit `spec` names, or the refusal that says why it does not: a shallow clone may simply
 /// lack it.
 fn commit_of(git: &Git, spec: &str) -> Result<String, SnapshotError> {
+    // `:/text^{commit}` searches for the text with that suffix: never what was asked.
+    if spec.starts_with(":/") {
+        return Err(Refusal::InvalidRevision(spec.to_owned()).into());
+    }
     // A search through history answers with what is there, and a shallow clone lacks some.
-    if (spec.starts_with(":/") || spec.contains("^{/")) && git.is_shallow()? {
+    if spec.contains("^{/") && git.is_shallow()? {
         return Err(Refusal::ShallowHistory(spec.to_owned()).into());
     }
     match git.rev_parse_commit(spec)? {
-        Some(commit) => Ok(commit),
+        // `^x` is answered `^<id>`: what to leave out, not a commit.
+        Some(commit) if !commit.starts_with('^') => Ok(commit),
         None if git.is_shallow()? => Err(Refusal::ShallowHistory(spec.to_owned()).into()),
-        None => Err(Refusal::InvalidRevision(spec.to_owned()).into()),
+        _ => Err(Refusal::InvalidRevision(spec.to_owned()).into()),
     }
 }
 
@@ -402,12 +407,23 @@ fn plan(
     if let Some(spec) = &q.commit {
         let head = rev_ref(git, spec)?;
         let parent = git.first_parent(&head.commit)?;
-        // A shallow clone names the parents it was cut off from, without holding them.
-        if let Some(parent) = &parent
-            && git.is_shallow()?
-            && git.rev_parse_commit(parent)?.is_none()
-        {
-            return Err(Refusal::ShallowHistory(spec.clone()).into());
+        // A commit may name a tag or a tree as its parent: git would peel the one, list the other.
+        if let Some(parent) = &parent {
+            match git.rev_parse_commit(parent)? {
+                Some(id) if id == *parent => {}
+                // A shallow clone names the parents it was cut off from, without holding them.
+                None if git.is_shallow()? => {
+                    return Err(Refusal::ShallowHistory(spec.clone()).into());
+                }
+                _ => {
+                    return Err(GitError::Repository(format!(
+                        "commit {} names {parent} as its parent, which is not a commit in this \
+                         repository",
+                        head.commit
+                    ))
+                    .into());
+                }
+            }
         }
         return Ok(Plan {
             mode: SelectionMode::Commit,
@@ -522,13 +538,14 @@ fn restrict(side: &Files, paths: &[String]) -> Files {
 /// The query's sides inside a Git work tree. `Ok(Err(reason))` means there is nothing to compare
 /// (not a repository, no usable `git`) and the caller falls back to a directory snapshot.
 fn git_snapshot(
-    dir: &Path,
+    root: &Path,
+    given: &Path,
     q: &Query,
     store: Option<&Store>,
 ) -> Result<Result<Snapshot, ComparisonReason>, SnapshotError> {
-    let git = match Git::new(dir) {
+    let git = match Git::new(root) {
         Err(GitError::Unavailable) => return Ok(Err(ComparisonReason::GitUnavailable)),
-        git => git?,
+        git => git?.asked_as(given),
     };
     let top = match git.toplevel() {
         Ok(Some(top)) => top,
@@ -699,8 +716,11 @@ pub fn resolve(
     let Some(query) = query else {
         return directory(root, ComparisonReason::NotAGitRepository, &Query::default());
     };
-    // Git is asked from the path as given, where a link into a `.git` still shows.
-    match (git_snapshot(dir, &query, store)?, query.git_only_flag()) {
+    // Git and the reads get this one resolution; `dir` only shows a link into a `.git`.
+    match (
+        git_snapshot(&root, dir, &query, store)?,
+        query.git_only_flag(),
+    ) {
         (Ok(snapshot), _) => Ok(snapshot),
         // Never answer a revision or task-start request from a plain directory.
         (Err(reason), Some(flag)) => Err(match reason {

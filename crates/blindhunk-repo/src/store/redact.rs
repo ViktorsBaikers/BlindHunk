@@ -99,9 +99,12 @@ pub fn redact_json(v: &mut serde_json::Value) {
 /// rewrite: without a scheme, with escaped slashes, or cut off before the `@`.
 pub fn may_hold_userinfo(v: &serde_json::Value) -> bool {
     fn text(s: &str) -> bool {
-        // Escaping only adds backslashes. Every cut mark is made `...`, unittest's `[42 chars]`
-        // included.
-        let raw = s.replace('\\', "").replace('\u{2026}', "...");
+        // Escaping only adds backslashes, except in `\u2026`, one of the cut marks. Each is made
+        // `...`, unittest's `[42 chars]` included.
+        let raw = s
+            .replace("\\u2026", "...")
+            .replace('\\', "")
+            .replace('\u{2026}', "...");
         let (mut s, mut rest) = (String::with_capacity(raw.len()), raw.as_str());
         while let Some(at) = rest.find(" chars]") {
             let (head, tail) = rest.split_at(at + " chars]".len());
@@ -148,6 +151,7 @@ mod tests {
         for held in [
             json!("//user@h"),
             json!("https:\\/\\/u:p@h"),
+            json!(r#""https://ghp_TOK\u2026""#),
             json!("see https://ghp_TOKEN... there"),
             json!("https://ghp_TOKEN\u{2026}"),
             json!("https://u:pa..."),

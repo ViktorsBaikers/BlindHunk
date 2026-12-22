@@ -271,6 +271,12 @@ fn directory_oversized_file_is_incomplete_too_large() {
         let path = dir.join("noperm.bin");
         fs::File::create(&path).unwrap().set_len(MIB16 + 1).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    } else {
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"SKIPPED: root opens a mode-000 file, so the size check is not proven to precede a read\n",
+        )
+        .unwrap();
     }
     let v = snapshot_json(&dir);
     if unopenable {
