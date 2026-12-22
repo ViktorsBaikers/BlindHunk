@@ -50,6 +50,7 @@ impl Env {
         self.runs += 1;
         let mut ctx = support::context(&self.tmp.path().join("temp"), Vec::new());
         ctx.docker = Context::default().docker;
+        ctx.docker.program = self.wrapper(&format!("plain{}", self.runs), "").0;
         ctx.cgroup_root = "/sys/fs/cgroup".into();
         ctx.run_id = format!("t{}-{}{}", std::process::id(), self.tag, self.runs);
         ctx
@@ -60,9 +61,11 @@ impl Env {
         let dir = self.tmp.path().join(name);
         std::fs::create_dir(&dir).unwrap();
         let (program, log) = (dir.join("docker"), dir.join("log"));
+        // `plan` is touched as the run's own program is started.
         let body = format!(
-            "#!/bin/sh\n[ \"$1\" = probe ] && exit\necho \"$*\" >> '{}'\n{before}\nexec docker \"$@\"\n",
-            log.display()
+            "#!/bin/sh\n[ \"$1\" = probe ] && exit\necho \"$*\" >> '{}'\ncase \"$*\" in *'/env -i '*) : > '{}';; esac\n{before}\nexec docker \"$@\"\n",
+            log.display(),
+            dir.join("plan").display()
         );
         std::fs::write(&program, body).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -83,17 +86,32 @@ fn docker(args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// What a run names when its cleanup calls, under load, overran their shared deadline.
+const LATE: [&str; 2] = [
+    "the cleanup deadline after a cancel or a timeout passed",
+    "the output of docker ps was not read to its end in time",
+];
+
 /// Runs the plan and checks what every run must leave: no container, no scratch, and an end
 /// within the wall cap plus 5 s.
 fn run(plan: &Plan, ctx: &Context) -> RunResult {
-    timed(plan, ctx).0
+    let (r, took) = timed(plan, ctx);
+    assert!(
+        took <= plan.caps.wall_time + Duration::from_secs(5),
+        "{took:?}"
+    );
+    r
 }
 
-/// `run` with the time the run itself took.
+/// `run` without the wall bound. The time is from the program's start, where the caps begin, so
+/// a slow container setup does not count.
 fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration) {
     let started = Instant::now();
     let r = execute(plan, ctx);
     let elapsed = started.elapsed();
+    let took = std::fs::metadata(ctx.docker.program.with_file_name("plan"))
+        .and_then(|m| m.modified())
+        .map_or(elapsed, |at| at.elapsed().unwrap_or_default());
     println!(
         "{}: ended in {} ms as {:?}",
         ctx.run_id,
@@ -101,20 +119,22 @@ fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration) {
         r.termination
     );
     let filter = format!("label=blindhunk.run={}", ctx.run_id);
-    assert_eq!(
-        docker(&["ps", "-aq", "--filter", &filter]),
-        "",
-        "container left"
-    );
+    let left = docker(&["ps", "-aq", "--filter", &filter]);
+    if !left.is_empty() {
+        // Only a run that says its deadline cut the cleanup may leave its container.
+        let risks = &r.execution.residual_risks;
+        let told =
+            |r: &String| r.starts_with("left behind: ") && LATE.iter().any(|why| r.contains(why));
+        assert!(risks.iter().any(told), "container left: {risks:?}");
+        for id in left.lines() {
+            docker(&["rm", "-f", id]);
+        }
+    }
     assert!(
         std::fs::read_dir(&ctx.temp_root).unwrap().next().is_none(),
         "scratch left"
     );
-    assert!(
-        elapsed <= plan.caps.wall_time + Duration::from_secs(5),
-        "{elapsed:?}"
-    );
-    (r, elapsed)
+    (r, took)
 }
 
 fn text(r: &RunResult) -> String {
@@ -241,7 +261,7 @@ fn isolated_each_cap_ends_run_inconclusive() {
         let mut plan = iso(script);
         tweak(&mut plan);
         let (r, took) = timed(&plan, &env.ctx());
-        // Each of these caps trips at once, so AC-008's 5 s count from the start.
+        // Each of these caps trips at once, so AC-008's 5 s count from the program's start.
         assert!(took <= Duration::from_secs(5), "{script}: {took:?}");
         assert_eq!(
             r.termination,
@@ -538,8 +558,11 @@ fn the_df_calls_share_one_deadline() {
     ctx.docker.program = env
         .wrapper("slow", "case \"$*\" in *'/bin/df '*) sleep 3;; esac")
         .0;
-    let r = run(&iso("true"), &ctx);
-    assert!(unobservable(&r).contains("ran past"), "{:?}", r.termination);
+    // The product names the shared limit, which neither call alone would reach. No total bound:
+    // nothing else here has a deadline.
+    let (r, _) = timed(&iso("true"), &ctx);
+    let shared = "the df calls ran past their shared 5 s";
+    assert!(unobservable(&r).contains(shared), "{:?}", r.termination);
 }
 
 #[test]

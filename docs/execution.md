@@ -233,9 +233,10 @@ in recovery, crosses a mount point. If
 `mountinfo` lists a mount at or under it, or cannot be read, nothing is removed and the entry stays.
 
 A cancel ends every Docker call under way. A container that a cut-short `docker create` still makes is removed by
-the sweep that follows or, through the entry, at a later start. After a cancel, a wall-time kill or a cap breach,
-the calls that remove the containers and the reading of their output have 4 seconds together, so the run ends within
-5 seconds; a process in uninterruptible kernel sleep is the exception. A listing whose output was not read to its end
+the sweep that follows or, through the entry, at a later start. When that sweep found none, the run says that a
+container may still land and keeps its entry. After a cancel, a wall-time kill or a cap breach, also one found only
+after the program ended (memory, processes, scratch, artifacts), the calls that
+remove the containers and the reading of their output have 4 seconds together, so the run ends within 5 seconds; a process in uninterruptible kernel sleep is the exception. A listing whose output was not read to its end
 counts as a failed one.
 
 Whatever cannot be removed, a container or a scratch directory, is told on stderr and added to

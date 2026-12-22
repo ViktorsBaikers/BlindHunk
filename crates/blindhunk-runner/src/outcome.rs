@@ -9,6 +9,9 @@ pub const TRUSTED_LOCAL_NOTE: &str = "trusted-local: argv-only approved runner, 
 pub const ISOLATED_NOTE: &str = "isolated: OCI container from a digest-pinned image with no network, read-only inputs and dependencies, private tmpfs scratch, all capabilities dropped, no-new-privileges and a non-root user; the host kernel is shared, so this is not a hostile multi-tenant sandbox";
 pub const INSPECT_NOTE: &str = "inspect: no project code runs at this tier";
 
+/// How the reason of a run that could not write its journal starts.
+pub const JOURNAL_FAILED: &str = "cannot journal the run";
+
 /// Residual risks recorded in `execution.residual_risks`, per tier.
 pub const TRUSTED_LOCAL_RISKS: [&str; 4] = [
     "the network stays open and absolute paths outside scratch stay readable and writable, with your user's rights",

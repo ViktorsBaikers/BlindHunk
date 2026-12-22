@@ -65,8 +65,9 @@ pub(crate) fn resolve_argv(argv: &[Arg], work: impl Display) -> Option<Vec<Strin
 pub struct Input {
     /// Work-relative destination.
     pub rel: PathBuf,
-    /// A regular file. No symlink is followed in the trailing components that equal `rel`, or in
-    /// the last one when they differ.
+    /// The snapshot `source` belongs to; the way to it is the caller's to trust.
+    pub root: PathBuf,
+    /// A regular file below `root`, with no symlink in any component below it.
     pub source: PathBuf,
 }
 
@@ -102,19 +103,11 @@ pub struct Caps {
     pub cpu_rate: Option<u64>,
 }
 
-const DEFAULT_CPU_RATE: u64 = 2;
+pub(crate) const DEFAULT_CPU_RATE: u64 = 2;
 
 impl Caps {
     pub(crate) fn cpu_rate_in_force(&self) -> u64 {
         self.cpu_rate.unwrap_or(DEFAULT_CPU_RATE)
-    }
-
-    /// The default rate on a host of `cpus` CPUs, where zero is an unreadable count.
-    pub(crate) fn default_cpu_rate(cpus: u64) -> u64 {
-        match cpus {
-            0 => DEFAULT_CPU_RATE,
-            n => DEFAULT_CPU_RATE.min(n),
-        }
     }
 }
 

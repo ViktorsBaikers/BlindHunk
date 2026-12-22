@@ -402,6 +402,7 @@ fn journal_holds_no_argv_or_env_values() {
     plan.env.push(("SECRETNAME".into(), "VALUESENTINEL".into()));
     plan.inputs = vec![Input {
         rel: "in".into(),
+        root: tmp.clone(),
         source,
     }];
     let (spy, result) = watched_run(&plan, &tmp);
@@ -1264,6 +1265,7 @@ fn isolated_records_land_before_the_inputs_create_and_start() {
     plan.mapping.image = Some(blindhunk_runner::plan::ImageRef(BUSYBOX.reference.into()));
     plan.inputs = vec![Input {
         rel: "in".into(),
+        root: tmp.clone(),
         source,
     }];
     let mut context = ctx(&tmp);
@@ -1467,6 +1469,9 @@ fn a_cancel_ends_every_hung_docker_call() {
             continue;
         }
         assert!(path.exists(), "the entry is what catches a late container");
+        let risks = &result.execution.residual_risks;
+        let may = |r: &String| r.contains("`docker create` may still land");
+        assert!(risks.iter().any(may), "{risks:?}");
         let until = Instant::now() + Duration::from_secs(20);
         while !landed.exists() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));

@@ -480,7 +480,11 @@ pub(crate) fn inputs(root: &Path, dir: &Path, out: &mut Vec<Input>) -> io::Resul
         } else if kind.is_file() {
             let source = entry.path();
             let rel = source.strip_prefix(root).map_err(io::Error::other)?.into();
-            out.push(Input { rel, source });
+            out.push(Input {
+                rel,
+                root: root.into(),
+                source,
+            });
         }
     }
     Ok(())

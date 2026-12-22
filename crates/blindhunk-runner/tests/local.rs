@@ -254,6 +254,7 @@ fn concurrent_runs_disjoint_scratch_and_cleanup() {
                     let mut p = sh(&script);
                     p.inputs = vec![Input {
                         rel: "data.txt".into(),
+                        root: src.clone(),
                         source: src.join("data.txt"),
                     }];
                     start.wait();
@@ -287,6 +288,7 @@ fn import_and_collect_refuse_symlink_and_dotdot_escapes() {
     let before = std::fs::metadata(&outside).unwrap();
     let input = |rel: &str, source: PathBuf| Input {
         rel: rel.into(),
+        root: host.clone(),
         source,
     };
     let mut p = sh(&format!(

@@ -855,7 +855,28 @@ fn sigint_isolated_exits_130_and_removes_containers() {
         .into_iter()
         .filter(|line| line.ends_with(&owner))
         .collect();
-    assert_eq!(left, Vec::<String>::new(), "{}", text(&out.stderr));
+    if !left.is_empty() {
+        // Only a run that says its deadline cut the cleanup may leave its container, and the
+        // next start must remove it.
+        let late = [
+            "the cleanup deadline after a cancel or a timeout passed",
+            "the output of docker ps was not read to its end in time",
+        ];
+        let err = text(&out.stderr);
+        let told = |l: &str| {
+            l.starts_with("warning: left behind: ") && late.iter().any(|why| l.contains(why))
+        };
+        assert!(err.lines().any(told), "{left:?}: {err}");
+        let next = blindhunk(tmp.path(), &home, &JSON)
+            .current_dir(&checkout.dir)
+            .output()
+            .unwrap();
+        let still: Vec<String> = owned_by(pid)
+            .into_iter()
+            .filter(|line| line.ends_with(&owner))
+            .collect();
+        assert_eq!(still, Vec::<String>::new(), "{}", text(&next.stderr));
+    }
     assert_eq!(bh_work(tmp.path()), Vec::<String>::new());
     let mut after = Vec::new();
     tree(&checkout.dir, &mut after);

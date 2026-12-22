@@ -12,8 +12,9 @@ use crate::audit;
 use crate::drain::Drain;
 use crate::env::child_env;
 use crate::outcome::{
-    Artifact, Backend, Cap, CapRecord, CapStatus, Execution, RunObserver, RunResult, Skipped,
-    Start, TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS, Termination, leftover, note_leftover,
+    Artifact, Backend, Cap, CapRecord, CapStatus, Execution, JOURNAL_FAILED, RunObserver,
+    RunResult, Skipped, Start, TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS, Termination, leftover,
+    note_leftover,
 };
 use crate::plan::{Caps, Context, Plan, resolve_argv};
 use crate::scratch::{self, Mode, Scratch};
@@ -258,7 +259,7 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         label: None,
     };
     if let Some(Err(e)) = ctx.observer.as_ref().map(|o| o.on_start(&start)) {
-        return fail(format!("cannot journal the run: {e}"));
+        return fail(format!("{JOURNAL_FAILED}: {e}"));
     }
     let skipped_inputs = scratch.import(&plan.inputs);
     let Some(argv) = resolve_argv(&plan.argv, work.display()) else {
@@ -923,7 +924,7 @@ fn supervise(
         (Err(_), Err(Failure::Unobservable(reason))) => {
             return Done::new(Termination::BudgetUnobservable(reason), work.clone());
         }
-        (Err(_), Err(Failure::Journal(e))) => return fail(format!("cannot journal the run: {e}")),
+        (Err(_), Err(Failure::Journal(e))) => return fail(format!("{JOURNAL_FAILED}: {e}")),
         (Err(e), _) => return fail(format!("cannot start {}: {e}", argv[0])),
     };
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());

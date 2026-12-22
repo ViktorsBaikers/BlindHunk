@@ -486,29 +486,18 @@ fn open_below(mut dir: OwnedFd, rel: &Path, access: libc::c_int) -> io::Result<F
     openat_nofollow(dir.as_raw_fd(), last, libc::O_RDONLY | libc::O_NONBLOCK).map(File::from)
 }
 
-/// Opens an input's source, following no symlink below its snapshot root: `source` without the
-/// trailing `rel`, or the parent of a source that does not end in `rel`.
+/// Opens an input's source, following no symlink below its snapshot root.
 fn open_source(input: &Input) -> io::Result<File> {
-    let below = if input.source.ends_with(&input.rel) {
-        input.rel.components().count()
-    } else {
-        1
-    };
-    let root = input.source.ancestors().nth(below);
-    let root = root.ok_or(io::ErrorKind::InvalidInput)?;
-    let rel = input.source.strip_prefix(root);
-    let rel = rel.map_err(|_| io::ErrorKind::InvalidInput)?;
-    let root = if root.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        root
-    };
+    let below = input.source.strip_prefix(&input.root).ok();
+    let below = below.filter(|rel| clean_rel(rel)).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "not below its snapshot root")
+    })?;
     // The way to the root is the caller's, symlinks and all.
-    let dir = OpenOptions::new()
+    let root = OpenOptions::new()
         .read(true)
         .custom_flags(SEARCH | libc::O_DIRECTORY)
-        .open(root)?;
-    open_below(dir.into(), rel, SEARCH)
+        .open(&input.root)?;
+    open_below(root.into(), below, SEARCH)
 }
 
 /// `openat(dirfd, name, flags)` that never follows a symlink and closes on exec.
@@ -903,14 +892,24 @@ mod tests {
         let scratch = Scratch::create(tmp.path(), Mode::Private).unwrap();
         let input = |rel: &str| Input {
             rel: rel.into(),
+            root: root.clone(),
             source: root.join(rel),
         };
-        let skipped = scratch.import(&[input("a/b/in"), input("link/secret")]);
-        let [refused] = &skipped[..] else {
-            panic!("{skipped:?}")
+        let renamed = Input {
+            rel: "a.py".into(),
+            ..input("link/secret")
         };
-        assert_eq!(refused.rel, Path::new("link/secret"));
-        assert!(refused.reason.contains("symlink"), "{}", refused.reason);
+        let outsider = Input {
+            rel: "out".into(),
+            root: root.clone(),
+            source: outside.join("secret"),
+        };
+        let skipped = scratch.import(&[input("a/b/in"), input("link/secret"), renamed, outsider]);
+        let refused: Vec<_> = skipped.iter().map(|s| s.rel.to_str().unwrap()).collect();
+        assert_eq!(refused, ["link/secret", "a.py", "out"]);
+        let said = |n: usize, why: &str| skipped[n].reason.contains(why);
+        assert!(said(0, "symlink") && said(1, "symlink"), "{skipped:?}");
+        assert!(said(2, "not below its snapshot root"), "{skipped:?}");
         let copied = std::fs::read_to_string(scratch.path().join("work/a/b/in"));
         assert_eq!(copied.unwrap(), "fine");
         assert!(!scratch.path().join("work/link").exists());
@@ -1048,6 +1047,7 @@ mod tests {
         let scratch = Scratch::create(root.path(), Mode::ContainerReadable).unwrap();
         let input = |rel: &str| Input {
             rel: rel.into(),
+            root: src.path().into(),
             source: src.path().join(rel.rsplit('/').next().unwrap()),
         };
         assert!(

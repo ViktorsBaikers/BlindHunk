@@ -18,10 +18,10 @@ use crate::env::child_env;
 use crate::local::procfs;
 use crate::outcome::{
     Artifact, Backend, Cap, CapRecord, CapStatus, CapabilityCheck, CapabilityRow, Execution,
-    ISOLATED_NOTE, ISOLATED_RISKS, Refusal, RefusalCode, RunResult, Skipped, Start, Termination,
-    leftover, note_leftover,
+    ISOLATED_NOTE, ISOLATED_RISKS, JOURNAL_FAILED, Refusal, RefusalCode, RunResult, Skipped, Start,
+    Termination, leftover, note_leftover,
 };
-use crate::plan::{Caps, Context, Plan, PlanKind, resolve_argv};
+use crate::plan::{Context, DEFAULT_CPU_RATE, Plan, PlanKind, resolve_argv};
 use crate::scratch::{self, Mode, Scratch};
 use attrib::Attribution;
 use images::Image;
@@ -330,12 +330,15 @@ pub fn capability_check(plan: &Plan, ctx: &Context) -> CapabilityCheck {
 
 /// What to change when a limit kept the container from being made or verified: docker's words for
 /// a limit it cannot set, or `verify`'s for one it did not record.
-fn limit_fix(detail: &str) -> Option<&'static str> {
+fn limit_fix(detail: &str, default_rate: bool) -> Option<&'static str> {
+    // The default is refused only when `docker info` gave no count to lower it by.
+    let cpus = if default_rate {
+        "give Docker at least 2 CPUs, or make `docker info` work"
+    } else {
+        "lower the cpu_rate cap to the Docker host's CPU count or less"
+    };
     [
-        (
-            "range of CPUs",
-            "lower Caps::cpu_rate to the Docker host's CPU count or less, or leave it unset",
-        ),
+        ("range of CPUs", cpus),
         (
             "Minimum memory limit",
             "raise the memory cap to at least 6 MiB",
@@ -370,7 +373,8 @@ fn limit_fix(detail: &str) -> Option<&'static str> {
 fn refusal(plan: &Plan, check: &CapabilityCheck) -> Refusal {
     let failed = check.checks.iter().find(|c| !c.ok);
     let name = failed.map_or("", |c| c.name.as_str());
-    let fix = failed.and_then(|c| limit_fix(&c.detail));
+    let default_rate = plan.caps.cpu_rate.is_none();
+    let fix = failed.and_then(|c| limit_fix(&c.detail, default_rate));
     let remedy = if matches!(name, "image" | "deps") {
         plan.mapping.remedy.clone()
     } else if let Some(fix) = fix {
@@ -447,14 +451,14 @@ const QUIET: Duration = Duration::from_secs(2);
 
 /// Removes whatever carries the run label until it has stayed empty for `QUIET`, at most for
 /// `CONTROL_LIMIT`. False when the cleanup deadline ended the watch first.
-fn quiesce(ctx: &Context, cut: &Cell<Option<Instant>>) -> io::Result<bool> {
+fn quiesce(container: &Container) -> io::Result<bool> {
     let end = Instant::now() + CONTROL_LIMIT;
     let mut since = Instant::now();
     while since.elapsed() < QUIET && Instant::now() < end {
-        if Watch::Cleanup(cut).check(ctx).is_err() {
+        if Watch::Cleanup(&container.cut).check(container.ctx).is_err() {
             return Ok(false);
         }
-        if sweep(ctx, &ctx.run_id, Watch::Cleanup(cut)).map_err(Unswept::into_error)? {
+        if container.sweep()? {
             since = Instant::now();
         }
         std::thread::sleep(SLICE);
@@ -551,8 +555,10 @@ pub fn pull(ctx: &Context, image: &Image) -> io::Result<()> {
 struct Container<'a> {
     ctx: &'a Context,
     clean: bool,
-    /// The deadline all cleanup calls share once the run is cancelled or timed out.
+    /// The deadline all cleanup calls share once the run is cancelled, timed out or capped.
     cut: Cell<Option<Instant>>,
+    /// A sweep has seen a container of this run and removed it.
+    found: Cell<bool>,
 }
 
 impl Container<'_> {
@@ -560,10 +566,17 @@ impl Container<'_> {
         if self.clean {
             return Ok(());
         }
-        let watch = Watch::Cleanup(&self.cut);
-        sweep(self.ctx, &self.ctx.run_id, watch).map_err(Unswept::into_error)?;
+        self.sweep()?;
         self.clean = true;
         Ok(())
+    }
+
+    /// One sweep under the shared deadline; true when it removed something.
+    fn sweep(&self) -> io::Result<bool> {
+        let watch = Watch::Cleanup(&self.cut);
+        let removed = sweep(self.ctx, &self.ctx.run_id, watch).map_err(Unswept::into_error)?;
+        self.found.set(self.found.get() || removed);
+        Ok(removed)
     }
 }
 
@@ -930,11 +943,12 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
     }
     let mut check = capability_check(plan, ctx);
     if check.passed && plan.caps.cpu_rate.is_none() {
-        // An unanswered count leaves two, which docker itself refuses on a one-CPU host.
-        let cpus = control(ctx, &args(&["info", "--format", "{{.NCPU}}"]))
+        // Unanswered, the rate stays unnamed and is two, which docker refuses on a one-CPU host.
+        plan.caps.cpu_rate = control(ctx, &args(&["info", "--format", "{{.NCPU}}"]))
             .ok()
-            .and_then(|out| first_line(&out.stdout).parse().ok());
-        plan.caps.cpu_rate = Some(Caps::default_cpu_rate(cpus.unwrap_or(0)));
+            .and_then(|out| first_line(&out.stdout).parse().ok())
+            .filter(|cpus| *cpus > 0)
+            .map(|cpus: u64| cpus.min(DEFAULT_CPU_RATE));
     }
     let plan: &Plan = plan;
     // Before the verdict: a cancel cuts a check short, which is no reason to refuse.
@@ -987,7 +1001,7 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
     if let Some(Err(e)) = ctx.observer.as_ref().map(|o| o.on_start(&start)) {
         return Done {
             started: true,
-            ..Done::error(format!("cannot journal the run: {e}"))
+            ..Done::error(format!("{JOURNAL_FAILED}: {e}"))
         };
     }
     done.skipped_inputs = scratch.import(&plan.inputs);
@@ -999,6 +1013,7 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
         ctx,
         clean: false,
         cut: Cell::new(None),
+        found: Cell::new(false),
     };
     let create = match create_args(plan, ctx, reference, &scratch.work(), &user) {
         Ok(create) => create,
@@ -1029,16 +1044,24 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
         Ok(id) => id,
         Err(e) => {
             let (done, refused) = refuse(done, check, "create", e);
+            let cancelled = (ctx.cancel)();
             // A failed or killed create may still land in the daemon: watch the label until quiet.
-            let quiet = quiesce(ctx, &container.cut);
+            let quiet = quiesce(&container);
             let mut done = done;
             // Cut short, the create may yet land: the run is not over, so its entry stays, and
             // no further call is owed here.
-            if matches!(quiet, Ok(false)) {
+            let cut_short = matches!(quiet, Ok(false));
+            if cut_short {
                 container.clean = true;
                 done.started = false;
             }
             let mut done = settle(ctx, done, &mut container, refused);
+            // Nothing seen to remove. The journal keeps the entry of a run that named no container.
+            if (cancelled || cut_short) && !container.found.get() {
+                let may =
+                    "a cancelled `docker create` may still land, and the next start removes it";
+                done.leftover.push(may.into());
+            }
             if let Err(e) = quiet {
                 let why = format!("cannot remove a container the failed create left: {e}");
                 if !matches!(
@@ -1245,6 +1268,10 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
     // A cancel that arrived while the run was judged or collected wins.
     if exited && (ctx.cancel)() {
         done.termination = Termination::Cancelled;
+    }
+    // A cap found only now starts the same deadline as one that stopped the plan.
+    if matches!(done.termination, Termination::CapExceeded(_)) && container.cut.get().is_none() {
+        container.cut.set(Some(Instant::now() + CANCEL_CLEANUP));
     }
     let mut done = finish(done, &mut container);
     if let Err(e) = scratch.remove() {

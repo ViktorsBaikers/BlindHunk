@@ -19,7 +19,7 @@ pub struct Ending {
 }
 
 /// How the runner's reason starts when it could not write its journal.
-pub(crate) const JOURNAL_FAILED: &str = "cannot journal the run";
+pub(crate) use blindhunk_runner::outcome::JOURNAL_FAILED;
 
 /// Runs a caller-built plan the way the adapters' runs go: cancellable, under the observer in
 /// `ctx` (`runtime::context()` supplies the bridge's).
@@ -533,6 +533,7 @@ mod tests {
         let mut custom = plan(&["sh", "-c", "cp in.txt out.txt"]);
         custom.inputs = vec![Input {
             rel: "in.txt".into(),
+            root: dir.path().into(),
             source,
         }];
         custom.artifacts = vec!["out.txt".into()];

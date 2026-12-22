@@ -315,6 +315,7 @@ fn isolated_probe_every_escape_fails() {
     let mut probe = iso(&script);
     probe.inputs = vec![Input {
         rel: "input.txt".into(),
+        root: host.clone(),
         source: host.join("input.txt"),
     }];
     let spy = Arc::new(Spy {
@@ -852,18 +853,22 @@ fn isolated_artifacts_collected_without_following_symlinks() {
     plan.inputs = vec![
         Input {
             rel: "seed".into(),
+            root: host.clone(),
             source: host.join("seed"),
         },
         Input {
             rel: "up/../escape".into(),
+            root: host.clone(),
             source: host.join("seed"),
         },
         Input {
             rel: "../escape".into(),
+            root: host.clone(),
             source: host.join("seed"),
         },
         Input {
             rel: "linked".into(),
+            root: host.clone(),
             source: host.join("linked-input"),
         },
     ];
@@ -1049,6 +1054,7 @@ fn prepare_plan_runs_with_bridge_network_rw_deps_and_ro_lock() {
     prepare.mapping.deps = Some(deps.clone());
     prepare.inputs = vec![Input {
         rel: "requirements.txt".into(),
+        root: host.clone(),
         source: host.join("requirements.txt"),
     }];
     let spy = Arc::new(Spy::default());
@@ -1559,12 +1565,17 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
     // killed, and a listing whose pipe stays held was never read to its end: it shows nothing.
     let (cancel, wall) = (Termination::Cancelled, Termination::Timeout);
     let cap = Termination::CapExceeded(Cap::Stdout);
+    let late_df = Termination::CapExceeded(Cap::ScratchBytes);
+    let late_tar = Termination::CapExceeded(Cap::ArtifactBytes);
     let hung = "exec sleep 20";
     for (tag, hangs, body, exec, ends) in [
         ("cancel-rm", "rm", hung, "exec ", &cancel),
         ("cancel-ps", "ps", hung, "exec ", &cancel),
         ("timeout-rm", "rm", hung, "exec ", &wall),
         ("cap-rm", "rm", hung, "exec ", &cap),
+        // Found only once the plan has exited, by `df` and by the collection.
+        ("late-df-rm", "rm", hung, "exec ", &late_df),
+        ("late-tar-rm", "rm", hung, "exec ", &late_tar),
         ("cancel-wrapped", "rm", "sleep 20; exit 1", "", &cancel),
         ("cancel-unread", "ps", "sleep 6 & exit 0", "exec ", &cancel),
     ] {
@@ -1588,11 +1599,23 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
             }
             due
         });
+        let late = *ends == late_df || *ends == late_tar;
         let mut plan = iso(if *ends == cap {
             "sleep 1; yes"
+        } else if *ends == late_df {
+            "sleep 1; dd if=/dev/zero of=big bs=1k count=4096"
+        } else if *ends == late_tar {
+            "sleep 1; echo 0123456789 > big"
         } else {
             "sleep 30"
         });
+        if *ends == late_df {
+            plan.caps.scratch_bytes = 1 << 20;
+        }
+        if *ends == late_tar {
+            plan.caps.artifact_bytes = 8;
+            plan.artifacts = vec!["big".into()];
+        }
         if *ends == wall {
             plan.caps.wall_time = Duration::from_secs(1);
         }
@@ -1608,14 +1631,70 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         };
         let took = from.elapsed();
         println!("{tag}: {took:?}");
-        assert!(took < allowed, "{tag}: {took:?}");
+        // The attribution comes before the deadline there, so the reason is what bounds it.
+        assert!(late || took < allowed, "{tag}: {took:?}");
         assert_eq!(&r.termination, ends, "{tag}");
         let risks = &r.execution.residual_risks;
         let told = |r: &String| r.starts_with("left behind: cannot remove the container");
         assert!(risks.iter().any(told), "{tag}: {risks:?}");
+        let cut =
+            |r: &String| r.contains("the cleanup deadline after a cancel or a timeout passed");
+        assert!(!late || risks.iter().any(cut), "{tag}: {risks:?}");
         assert!(!ending.ended.load(Ordering::SeqCst), "{tag}: the run ended");
         assert!(!labelled(&id).is_empty(), "{tag}: nothing was left");
     }
+}
+
+/// DEC-041: a cancel kills the `docker create` client, not the daemon's work.
+#[test]
+fn a_cancelled_create_that_may_still_land_is_told() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let made = "docker \"$@\" >/dev/null\n";
+    for (tag, before, told) in [("create-unseen", "", true), ("create-seen", made, false)] {
+        let id = run_id(tag);
+        let _cleanup = ControlLabel(id.clone());
+        let started = tmp.path().join(format!("{tag}-started"));
+        let hung = script(
+            &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
+            &format!(
+                "case \"$1\" in create) {before}: > '{}'; exec sleep 20;; esac\nexec docker \"$@\"\n",
+                started.display()
+            ),
+        );
+        let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, hung);
+        ctx.cancel = Arc::new(move || started.exists());
+        let r = execute(&iso("true"), &ctx);
+        assert_eq!(r.termination, Termination::Cancelled, "{tag}");
+        let risks = &r.execution.residual_risks;
+        let may = "left behind: a cancelled `docker create` may still land, and the next start removes it";
+        assert_eq!(risks.iter().any(|r| r == may), told, "{tag}: {risks:?}");
+        assert!(labelled(&id).is_empty(), "{tag}");
+    }
+}
+
+/// DEC-041: the remedy for a host with too few CPUs names what its reader can change.
+#[test]
+fn a_refused_cpu_rate_says_what_can_be_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = logging_docker(
+        tmp.path(),
+        &tmp.path().join("log"),
+        "case \"$1\" in info) exit 1;; create) echo 'range of CPUs is from 0.01 to 1.00' >&2; exit 1;; ps) ;; *) echo x;; esac\n",
+    );
+    let ctx = ctx_with(&dir_in(tmp.path(), "temp"), &run_id("few-cpus"), fake);
+    let remedy = |plan: &Plan| refusal(&execute(plan, &ctx)).remedy.clone();
+    let default = remedy(&iso("true"));
+    let want = "give Docker at least 2 CPUs, or make `docker info` work, then run ";
+    assert!(default.starts_with(want), "{default}");
+    let mut explicit = iso("true");
+    explicit.caps.cpu_rate = Some(4);
+    let want = "lower the cpu_rate cap to the Docker host's CPU count or less, then run ";
+    let explicit = remedy(&explicit);
+    assert!(explicit.starts_with(want), "{explicit}");
 }
 
 #[test]

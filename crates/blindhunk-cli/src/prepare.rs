@@ -415,6 +415,7 @@ mod unix {
         let lock = match runtime {
             Runtime::Python => vec![Input {
                 rel: "requirements-dev.txt".into(),
+                root: deps.into(),
                 source: deps.join("requirements-dev.txt"),
             }],
             Runtime::Typescript => Vec::new(),
