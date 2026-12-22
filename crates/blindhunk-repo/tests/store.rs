@@ -771,6 +771,8 @@ fn task_start_record_stores_digests_only() {
                 digest: Some("a".repeat(64)),
                 incomplete: None,
                 class: Class::Environment,
+                lfs: false,
+                generated: false,
             },
             TaskEntry {
                 path: "big.bin".into(),
@@ -778,6 +780,8 @@ fn task_start_record_stores_digests_only() {
                 digest: None,
                 incomplete: Some("too_large".into()),
                 class: Class::Unknown,
+                lfs: false,
+                generated: false,
             },
         ],
     };

@@ -3,9 +3,10 @@
 //! Only run manifests and task-start digests leave the store. The per-store key, cache payloads and
 //! canonical root paths never do, and every string passes through the history redaction again.
 //!
-//! A task-start entry `digest` is not the file's plain BLAKE3, which anyone could confirm for a
-//! guessable file such as `.env`: it is `BLAKE3-keyed(store key, "task-start\0" || stored digest)`
-//! in hex, so it still tells two entries of this store apart but can be checked only with the key.
+//! No file digest leaves as the plain BLAKE3, which anyone could confirm for a guessable file such
+//! as `.env`: a task-start entry `digest`, and every `digest`, `key` and `policy`/`requirements`
+//! class identity of a run's component proofs, is `BLAKE3-keyed(store key, "task-start\0" || stored
+//! value)` in hex. Equal values stay equal, but can be checked only with the key.
 
 use super::redact::{redact_argv, redact_json};
 use super::{Location, RootError, StoreError, db_err, discover_in, open_readonly, select};
@@ -71,7 +72,10 @@ fn read_history(db: &Path, location: &Location) -> Result<(Vec<Value>, Vec<Value
     let Some(conn) = open_readonly(db)? else {
         return Ok(Default::default());
     };
-    Ok((runs(&conn, db)?, task_starts(&conn, db, location)?))
+    Ok((
+        runs(&conn, db, location)?,
+        task_starts(&conn, db, location)?,
+    ))
 }
 
 fn store_key(location: &Location) -> Result<[u8; 32], StoreError> {
@@ -82,17 +86,28 @@ fn store_key(location: &Location) -> Result<[u8; 32], StoreError> {
         .map_err(|_| StoreError::Store(format!("{} is not a 32-byte key", path.display())))
 }
 
-/// Replaces every entry `digest` with its keyed form (see the module note).
-fn rekey_digests(entries: &mut Value, key: &[u8; 32]) {
-    let Some(entries) = entries.as_array_mut() else {
-        return;
-    };
-    for digest in entries.iter_mut().filter_map(|e| e.get_mut("digest")) {
-        if let Some(plain) = digest.as_str() {
-            let mut h = blake3::Hasher::new_keyed(key);
-            h.update(b"task-start\0").update(plain.as_bytes());
-            *digest = Value::from(h.finalize().to_hex().to_string());
+/// Fields that are a file digest, or are hashed from file digests without a key.
+const DIGEST_FIELDS: [&str; 4] = ["digest", "key", "policy", "requirements"];
+
+/// Replaces every non-empty string under a digest field with its keyed form (see the module note).
+fn rekey_digests(value: &mut Value, key: &[u8; 32]) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|v| rekey_digests(v, key)),
+        Value::Object(fields) => {
+            for (name, v) in fields {
+                match v {
+                    Value::String(plain) if DIGEST_FIELDS.contains(&name.as_str()) => {
+                        if !plain.is_empty() {
+                            let mut h = blake3::Hasher::new_keyed(key);
+                            h.update(b"task-start\0").update(plain.as_bytes());
+                            *plain = h.finalize().to_hex().to_string();
+                        }
+                    }
+                    v => rekey_digests(v, key),
+                }
+            }
         }
+        _ => {}
     }
 }
 
@@ -112,7 +127,7 @@ fn is_env_hash(v: &Value) -> bool {
     })
 }
 
-fn runs(conn: &Connection, db: &Path) -> Result<Vec<Value>, StoreError> {
+fn runs(conn: &Connection, db: &Path, location: &Location) -> Result<Vec<Value>, StoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT run_id, worktree_id, session, command, started_at, manifest FROM runs ORDER BY rowid",
@@ -131,10 +146,18 @@ fn runs(conn: &Connection, db: &Path) -> Result<Vec<Value>, StoreError> {
         })
         .map_err(|e| db_err(db, e))?;
     let mut out = Vec::new();
+    let mut key = None;
     for row in rows {
         let (run_id, worktree_id, session, command, started_at, manifest) =
             row.map_err(|e| db_err(db, e))?;
         let mut manifest = parse(db, "run record", &run_id, &manifest)?;
+        if let Some(components) = manifest.get_mut("components") {
+            let key = match key {
+                Some(key) => key,
+                None => *key.insert(store_key(location)?),
+            };
+            rekey_digests(components, &key);
+        }
         // Only `{name, hash}` entries are keyed fingerprints; a legacy `[name, value]` pair or a map
         // could hold a raw value, so anything else is dropped.
         match manifest.get_mut("env") {

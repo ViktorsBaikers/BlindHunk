@@ -8,7 +8,10 @@ use crate::identity::{self, Content, FileEntry, file_digest};
 use crate::record::{ClassIdentities, IncompleteReason, Mode};
 use crate::walk::{self, Digested, ReadOutcome};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 const BINARY_SCAN_BYTES: usize = 8000;
 
@@ -63,6 +66,11 @@ impl Side {
         self.lfs.extend(lfs);
         self.generated.extend(generated);
         self
+    }
+
+    /// Keeps the entries `keep` accepts; the marks stay with them.
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.entries.retain(|path, _| keep(path));
     }
 
     pub fn is_lfs_pointer(&self, path: &str) -> bool {
@@ -323,8 +331,22 @@ fn read_disk(git: &Git, path: &[u8], fallback: Mode) -> Option<(SideEntry, bool)
     }
 }
 
-/// The tracked files as they are on disk (a path that vanished is absent; a skip-worktree path
-/// takes its index entry), plus untracked non-ignored files when `include_untracked`.
+/// Whether a parent of `path` is a symlink: then nothing is at `path` itself, yet the index entry
+/// cannot stand for what a reader would reach through the link.
+fn below_symlink(git: &Git, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+        .any(|p| {
+            git.dir()
+                .join(p)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_symlink())
+        })
+}
+
+/// The tracked files as they are on disk (a path that vanished is absent; an absent skip-worktree
+/// path takes its index entry), plus untracked non-ignored files when `include_untracked`.
 pub fn read_worktree(git: &Git, include_untracked: bool) -> Result<Side, GitError> {
     read_worktree_from(git, git.ls_files_stage()?, include_untracked)
 }
@@ -346,13 +368,23 @@ pub fn read_worktree_from(
             // The submodule's own HEAD or edits are not read, so no oid vouches for it: it is
             // always reported modified, never silently unchanged.
             entries.push(entry(&path, mode, Err(IncompleteReason::Submodule), None));
-        } else if skip.contains(&path) {
-            from_index.push((path, mode, oid));
-        } else if let Some((e, pointer)) = read_disk(git, &path, mode) {
-            if pointer {
-                lfs.push(e.path.clone());
+        } else {
+            let skipped = skip.contains(&path);
+            let name = Path::new(OsStr::from_bytes(&path));
+            // A non-UTF-8 name is never opened, so `read_disk` cannot tell that it is absent.
+            let unread = skipped
+                && std::str::from_utf8(&path).is_err()
+                && git.dir().join(name).symlink_metadata().is_err();
+            match read_disk(git, &path, mode).filter(|_| !unread) {
+                Some((e, pointer)) => {
+                    if pointer {
+                        lfs.push(e.path.clone());
+                    }
+                    entries.push(e);
+                }
+                None if skipped && !below_symlink(git, name) => from_index.push((path, mode, oid)),
+                None => {}
             }
-            entries.push(e);
         }
     }
     let (indexed, indexed_lfs) = blob_entries(git, from_index, &HashSet::new())?;
@@ -382,7 +414,6 @@ mod tests {
     use super::*;
     use crate::git::tests::plain_git;
     use std::fs;
-    use std::path::Path;
 
     fn git(dir: &Path, args: &[&str]) {
         let out = plain_git(dir)
@@ -404,6 +435,7 @@ mod tests {
         git(dir, &["init", "-q", "-b", "main"]);
         fs::write(dir.join("conflict.txt"), "base\n").unwrap();
         fs::write(dir.join("skipped.txt"), "indexed\n").unwrap();
+        fs::write(dir.join("sparse.txt"), "sparse\n").unwrap();
         fs::write(dir.join("plain.txt"), "plain\n").unwrap();
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", "base"]);
@@ -415,8 +447,11 @@ mod tests {
         git(dir, &["commit", "-q", "-am", "ours"]);
         let merge = plain_git(dir).args(["merge", "other"]).output().unwrap();
         assert!(!merge.status.success(), "the merge must conflict");
-        git(dir, &["update-index", "--skip-worktree", "skipped.txt"]);
+        for path in ["skipped.txt", "sparse.txt"] {
+            git(dir, &["update-index", "--skip-worktree", path]);
+        }
         fs::write(dir.join("skipped.txt"), "edited but hidden\n").unwrap();
+        fs::remove_file(dir.join("sparse.txt")).unwrap();
         fs::remove_file(dir.join("plain.txt")).unwrap();
 
         let git = Git::new(&dir.canonicalize().unwrap()).unwrap();
@@ -429,8 +464,13 @@ mod tests {
         let worktree = read_worktree(&git, false).unwrap();
         assert_eq!(
             digest_of(&worktree, "skipped.txt"),
-            file_digest(b"indexed\n"),
-            "skip-worktree paths take the index entry, not the edited file"
+            file_digest(b"edited but hidden\n"),
+            "a skip-worktree file that is on disk is read from disk"
+        );
+        assert_eq!(
+            digest_of(&worktree, "sparse.txt"),
+            file_digest(b"sparse\n"),
+            "an absent skip-worktree path takes the index entry"
         );
         assert!(
             worktree.get("plain.txt").is_none(),
@@ -441,8 +481,8 @@ mod tests {
             file_digest(&fs::read(dir.join("conflict.txt")).unwrap()),
             "the worktree side reads the conflicted file from disk"
         );
-        assert_eq!(worktree.len(), 2);
-        assert_eq!(index.len(), 3);
+        assert_eq!(worktree.len(), 3);
+        assert_eq!(index.len(), 4);
     }
 
     #[test]
@@ -483,7 +523,6 @@ mod tests {
 
     #[test]
     fn non_utf8_tree_names_keep_their_digest() {
-        use std::os::unix::ffi::OsStrExt;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         git(dir, &["init", "-q", "-b", "main"]);

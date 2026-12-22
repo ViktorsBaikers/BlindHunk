@@ -1,7 +1,7 @@
 //! Snapshot resolution: plain directories, and a Git work tree or index against HEAD.
 
 use crate::classify::classify;
-use crate::git::{Git, GitError};
+use crate::git::{Git, GitError, junk_head};
 use crate::identity::{self, Content, FileEntry, root_id, worktree_id};
 use crate::record::{
     CLASSIFICATION_VERSION, Comparison, ComparisonReason, ComparisonStatus, Dirty, Entry,
@@ -15,7 +15,8 @@ use changes::ChangeSet;
 use side::Side as Files;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -282,6 +283,9 @@ fn rev_ref(git: &Git, spec: &str) -> Result<RevisionRef, SnapshotError> {
     })
 }
 
+/// Longest `shallow` list read; one line per cut-off commit.
+const MAX_SHALLOW_BYTES: u64 = 16 * 1024 * 1024;
+
 /// A shallow clone's tip lists its cut-off commits in `<common>/shallow`; such a commit has
 /// parents that are missing, not none. An unreadable file counts as a boundary: refuse, never
 /// pretend a root.
@@ -289,9 +293,12 @@ fn is_shallow_boundary(git: &Git, common: &Path, commit: &str) -> Result<bool, S
     if !git.is_shallow()? {
         return Ok(false);
     }
-    Ok(std::fs::read(common.join("shallow")).map_or(true, |list| {
-        list.split(|b| *b == b'\n').any(|l| l == commit.as_bytes())
-    }))
+    let mut list = Vec::new();
+    let read = File::open(common.join("shallow"))
+        .and_then(|f| f.take(MAX_SHALLOW_BYTES + 1).read_to_end(&mut list));
+    Ok(read.is_err()
+        || list.len() as u64 > MAX_SHALLOW_BYTES
+        || list.split(|b| *b == b'\n').any(|l| l == commit.as_bytes()))
 }
 
 /// The two sides to compare and how the record names them.
@@ -322,6 +329,10 @@ fn recorded_side(id: &str, ts: &TaskStart) -> Result<Files, SnapshotError> {
         ));
     }
     let mut entries = Vec::with_capacity(ts.entries.len());
+    let marked = |keep: fn(&TaskEntry) -> bool| {
+        let paths = ts.entries.iter().filter(move |e| keep(e));
+        paths.map(|e| e.path.clone())
+    };
     for e in &ts.entries {
         let mode = Mode::ALL
             .into_iter()
@@ -346,7 +357,7 @@ fn recorded_side(id: &str, ts: &TaskStart) -> Result<Files, SnapshotError> {
             oid: None,
         });
     }
-    Ok(Files::from_entries(entries))
+    Ok(Files::from_entries(entries).with_marks(marked(|e| e.lfs), marked(|e| e.generated)))
 }
 
 /// Digests, modes and reasons only (INV-006): never file bytes.
@@ -359,6 +370,8 @@ fn task_entries(worktree: &Files) -> Vec<TaskEntry> {
             digest: e.content.as_ref().ok().map(|d| d.digest.clone()),
             incomplete: e.content.as_ref().err().map(|r| r.as_str().into()),
             class: classify(&e.path),
+            lfs: worktree.is_lfs_pointer(&e.path),
+            generated: worktree.is_generated(&e.path),
         })
         .collect()
 }
@@ -476,15 +489,9 @@ fn plan(
 
 /// `side` limited to the `--paths` prefixes (all of it when there are none).
 fn restrict(side: &Files, paths: &[String]) -> Files {
-    if paths.is_empty() {
-        return side.clone();
-    }
-    Files::from_entries(
-        side.iter()
-            .filter(|e| select::in_scope(paths, &e.path))
-            .cloned()
-            .collect(),
-    )
+    let mut side = side.clone();
+    side.retain(|path| select::in_scope(paths, path));
+    side
 }
 
 /// The query's sides inside a Git work tree. `Ok(Err(reason))` means there is nothing to compare
@@ -498,6 +505,9 @@ fn git_snapshot(
         Err(GitError::Unavailable) => return Ok(Err(ComparisonReason::GitUnavailable)),
         git => git?,
     };
+    if junk_head(dir)? {
+        return Err(Refusal::InvalidRevision("HEAD".into()).into());
+    }
     let top = match git.toplevel() {
         Ok(Some(top)) => canonical(&top)?,
         Ok(None) => return Ok(Err(ComparisonReason::NotAGitRepository)),
@@ -522,7 +532,12 @@ fn git_snapshot(
     } else {
         None
     };
-    let head_commit = git.rev_parse_commit("HEAD")?;
+    let head_commit = match git.rev_parse_commit("HEAD") {
+        Ok(Some(commit)) => Some(commit),
+        // Unborn only when the branch does not exist: never an empty base for a damaged HEAD.
+        _ if git.head_is_unborn()? => None,
+        _ => return Err(Refusal::InvalidRevision("HEAD".into()).into()),
+    };
     let head_tree = match &head_commit {
         Some(commit) => side::read_tree(&git, commit)?,
         None => Files::default(),
@@ -656,18 +671,18 @@ pub fn resolve(
     let Some(query) = query else {
         return directory(root, ComparisonReason::NotAGitRepository, &Query::default());
     };
-    match git_snapshot(&root, &query, store)? {
-        Ok(snapshot) => Ok(snapshot),
+    match (git_snapshot(&root, &query, store)?, query.git_only_flag()) {
+        (Ok(snapshot), _) => Ok(snapshot),
         // Never answer a revision or task-start request from a plain directory.
-        Err(reason) if query.needs_git() => Err(match reason {
-            ComparisonReason::GitUnavailable => SnapshotError::Git(GitError::Unavailable),
+        (Err(reason), Some(flag)) => Err(match reason {
+            ComparisonReason::GitUnavailable => SnapshotError::Git(GitError::NeededBy(flag)),
             ComparisonReason::NotAGitRepository => Refusal::InvalidArgument(format!(
                 "`{}` is not a Git work tree; revisions and task starts need one",
                 root.display()
             ))
             .into(),
         }),
-        Err(reason) => directory(root, reason, &query),
+        (Err(reason), None) => directory(root, reason, &query),
     }
 }
 

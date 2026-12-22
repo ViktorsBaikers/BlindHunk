@@ -1,4 +1,4 @@
-use super::StoreError;
+use super::{StoreError, db_err};
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
@@ -156,7 +156,8 @@ pub fn open_db(
     let deadline = Instant::now() + busy_timeout;
     retry_busy(&conn, deadline, || {
         conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
-    })?;
+    })
+    .map_err(|e| db_err(path, e))?;
     let from: u32 = retry_busy(&conn, deadline, || {
         conn.pragma_query_value(None, "user_version", |r| r.get(0))
     })?;
@@ -265,5 +266,14 @@ mod tests {
         conn.pragma_update(None, "user_version", 1).unwrap();
         let bak = backup(&conn, &db, 1).unwrap().unwrap();
         assert_eq!(user_version(&bak), 1);
+    }
+
+    #[test]
+    fn a_damaged_database_is_named_in_the_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("history.sqlite");
+        std::fs::write(&db, [b'x'; 4096]).unwrap();
+        let error = open_db(&db, &[], Duration::from_secs(1)).unwrap_err();
+        assert!(error.to_string().contains("history.sqlite"), "{error}");
     }
 }

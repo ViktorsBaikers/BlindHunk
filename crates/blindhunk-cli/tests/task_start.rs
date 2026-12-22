@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use serde_json::Value;
-use support::{GitRepo, ok_json_env, pairs, rows, run_blindhunk_env, tree_manifest};
+use support::{GitRepo, entry, ok_json_env, pairs, rows, run_blindhunk_env, tree_manifest};
 
 fn run(args: &[&str], dir: &Path, home: &Path) -> Output {
     run_blindhunk_env(args, dir, &[("BLINDHUNK_HOME", home)])
@@ -419,5 +419,51 @@ fn tampered_task_start_records_are_refused_or_modified() {
     assert_eq!(
         pairs(&v, "path", "status"),
         rows(&[("a.txt", "modified"), ("b.txt", "modified")])
+    );
+}
+
+#[test]
+fn task_start_base_keeps_lfs_and_generated_marks() {
+    let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:aa\nsize 1\n";
+    let r = GitRepo::new();
+    r.write(".gitattributes", "gen.js linguist-generated\n");
+    r.write("big.dat", pointer);
+    r.write("gen.js", "g\n");
+    r.commit_all("base");
+    let home = tempfile::tempdir().unwrap();
+    let (id, _) = capture(&r.dir, home.path());
+    fs::remove_file(r.path("big.dat")).unwrap();
+    fs::remove_file(r.path("gen.js")).unwrap();
+    for extra in [&[][..], &["--paths", "big.dat", "--paths", "gen.js"][..]] {
+        let mut args = vec!["--task-start", &id];
+        args.extend_from_slice(extra);
+        let v = ok_json_env(&args, &r.dir, home.path());
+        assert_eq!(entry(&v, "big.dat")["incomplete"], "lfs_pointer", "{v}");
+        assert_eq!(entry(&v, "big.dat")["generated"], false);
+        assert_eq!(entry(&v, "gen.js")["generated"], true, "{v}");
+        assert_eq!(v["incomplete"][0]["side"], "base", "{v}");
+    }
+
+    // A record written before the marks existed still loads.
+    let roots = home.path().join("data/roots");
+    let root = fs::read_dir(roots).unwrap().next().unwrap().unwrap().path();
+    let db = rusqlite::Connection::open(root.join("history.sqlite")).unwrap();
+    let entries: String = db
+        .query_row("SELECT entries FROM task_starts", [], |r| r.get(0))
+        .unwrap();
+    let mut entries: Value = serde_json::from_str(&entries).unwrap();
+    let mut removed = 0;
+    for e in entries.as_array_mut().unwrap() {
+        let e = e.as_object_mut().unwrap();
+        removed += usize::from(e.remove("lfs").is_some());
+        removed += usize::from(e.remove("generated").is_some());
+    }
+    assert_eq!(removed, 2, "the capture stored both marks");
+    db.execute("UPDATE task_starts SET entries = ?1", [entries.to_string()])
+        .unwrap();
+    let v = ok_json_env(&["--task-start", &id], &r.dir, home.path());
+    assert_eq!(
+        pairs(&v, "path", "status"),
+        rows(&[("big.dat", "deleted"), ("gen.js", "deleted")])
     );
 }

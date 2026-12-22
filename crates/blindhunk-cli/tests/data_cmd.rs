@@ -1254,3 +1254,85 @@ fn a_journal_that_is_not_a_directory_is_still_refused() {
         fs::remove_file(&journal).unwrap();
     }
 }
+
+#[test]
+fn export_rekeys_run_proof_digests_and_the_keys_derived_from_them() {
+    let w = World::new();
+    let app = w.demo("app");
+    let dotenv = b"PIN=4271\n";
+    fs::write(app.join(".env"), dotenv).unwrap();
+    // A miss that stores entries with `.env` in every key, then a hit that records their proofs.
+    for _ in 0..2 {
+        let out = w.run(&[
+            "demo",
+            "--runtime",
+            "native",
+            "--format",
+            "json",
+            "--fixture-dir",
+            app.to_str().unwrap(),
+        ]);
+        assert!(out.status.code().is_some_and(|c| c <= 1), "{out:?}");
+    }
+    let db = w.history_db(&w.root_of(&app));
+    let manifest: String = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT manifest FROM runs ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored: Value = serde_json::from_str(&manifest).unwrap();
+    let plain = blake3::hash(dotenv).to_hex().to_string();
+    let components = stored["components"].as_array().unwrap();
+    // Control: history itself holds the plain digest and the unkeyed keys.
+    assert!(manifest.contains(&plain), "{manifest}");
+    let mut unkeyed = vec![plain.clone()];
+    for c in components {
+        assert!(c["proof"].is_object(), "no cache hit: {c}");
+        let proof = &c["proof"];
+        unkeyed.push(c["key"].as_str().unwrap().to_owned());
+        unkeyed.push(proof["key"].as_str().unwrap().to_owned());
+        for class in ["policy", "requirements"] {
+            let identity = proof["key_material"][class].as_str().unwrap();
+            if !identity.is_empty() {
+                unkeyed.push(identity.to_owned());
+            }
+        }
+    }
+
+    let target = w.out("archive.json");
+    w.json(&[
+        "data",
+        "export",
+        "--output",
+        target.to_str().unwrap(),
+        "--json",
+    ]);
+    let raw = fs::read(&target).unwrap();
+    for value in &unkeyed {
+        assert!(!contains(&raw, value.as_bytes()), "archive holds {value}");
+    }
+
+    // Equal digests stay equal, in the DEC-029 keyed form.
+    let store_key: [u8; 32] = fs::read(w.home.join("data/key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let mut keyed = blake3::Hasher::new_keyed(&store_key);
+    keyed.update(b"task-start\0").update(plain.as_bytes());
+    let keyed = keyed.finalize().to_hex().to_string();
+    let archive: Value = serde_json::from_slice(&raw).unwrap();
+    let runs = archive["roots"][0]["runs"].as_array().unwrap();
+    let exported = runs.last().unwrap()["manifest"]["components"]
+        .as_array()
+        .unwrap();
+    assert_eq!(exported.len(), components.len());
+    for c in exported {
+        let unknown = c["proof"]["key_material"]["unknown"].as_array().unwrap();
+        let env = unknown.iter().find(|t| t["path"] == ".env").unwrap();
+        assert_eq!(env["digest"], keyed.as_str(), "{c}");
+        assert_eq!(c["key"], c["proof"]["key"]);
+    }
+}

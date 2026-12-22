@@ -134,14 +134,19 @@ impl Query {
         }
     }
 
-    /// Needs a Git work tree: a revision or a task start cannot be answered by a plain directory.
-    pub(crate) fn needs_git(&self) -> bool {
-        self.base.is_some()
-            || self.head.is_some()
-            || self.merge_base
-            || self.commit.is_some()
-            || self.task_start.is_some()
-            || self.capture_task_start
+    /// The first flag that needs a Git work tree: a revision or a task start cannot be answered by
+    /// a plain directory.
+    pub(crate) fn git_only_flag(&self) -> Option<&'static str> {
+        [
+            "--base",
+            "--head",
+            "--merge-base",
+            "--commit",
+            "--task-start",
+            "--capture-task-start",
+        ]
+        .into_iter()
+        .find(|flag| self.present(flag))
     }
 
     /// Refuses conflicting or incomplete flags before anything is resolved; the result carries

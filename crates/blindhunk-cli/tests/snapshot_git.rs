@@ -3,14 +3,15 @@
 mod support;
 
 use std::fs;
+use std::path::Path;
 use std::time::Instant;
 
 use blindhunk_repo::identity::{self, Content, FileEntry, root_id, worktree_id};
 use blindhunk_repo::record::Mode;
 use blindhunk_repo::snapshot::{Selection, resolve};
 use support::{
-    GitRepo, armed_config_repo, armed_dirty_repo, digest, entry, run_blindhunk, run_blindhunk_env,
-    snapshot_json, stub_git, tree_manifest, twin,
+    GitRepo, armed_config_repo, armed_dirty_repo, digest, entry, ok_json_env, run_blindhunk,
+    run_blindhunk_env, snapshot_json, stub_git, tree_manifest, twin,
 };
 
 fn partial_repo() -> GitRepo {
@@ -167,6 +168,189 @@ fn repo_filters_hooks_and_fsmonitor_never_run() {
     assert_eq!(b["new_digest"], blob(":b.txt"));
     assert_eq!(b["new_digest"], digest(b"beta2\n"));
     assert_eq!(staged["entries"].as_array().unwrap().len(), 1);
+
+    // No other selection runs repository code either. The control reads above used plain git.
+    c.clear_markers();
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| ok_json_env(args, &r.dir, home.path());
+    run(&["--base", "HEAD~1", "--head", "HEAD"]);
+    run(&["--commit", "HEAD"]);
+    run(&["--include-untracked"]);
+    let captured = run(&["--capture-task-start"]);
+    let id = captured["selection"]["task_start_id"].as_str().unwrap();
+    run(&["--task-start", id]);
+    assert_eq!(c.marker_names(), Vec::<String>::new(), "no code ran");
+    assert_eq!(tree_manifest(&r.dir), before);
+}
+
+/// A refused snapshot: exit 3 `git_failed`, nothing on stdout.
+fn assert_git_refused(dir: &Path, extra: &[&str]) {
+    let mut args = vec!["snapshot", "--json"];
+    args.extend_from_slice(extra);
+    let out = run_blindhunk(&args, dir);
+    assert_eq!(out.status.code(), Some(3), "{extra:?}: {out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(e["error"]["code"], "git_failed", "{e}");
+}
+
+#[test]
+fn a_redirected_work_tree_is_refused() {
+    let other = GitRepo::new();
+    other.write("o.txt", "other\n");
+    other.commit_all("base");
+    let r = GitRepo::new();
+    r.write("e.txt", "e\n");
+    r.write("sub/s.txt", "s\n");
+    r.commit_all("base");
+    // Elsewhere, the parent of the repository, a subdirectory of it.
+    let parent = r.tmp.path().to_str().unwrap().to_owned();
+    let subdirectory = r.path("sub").to_str().unwrap().to_owned();
+    for target in [other.dir.to_str().unwrap(), &parent, &subdirectory] {
+        r.git(&["config", "core.worktree", target]);
+        assert_git_refused(&r.dir, &[]);
+        assert_git_refused(&r.dir, &["--commit", "HEAD"]);
+    }
+    assert_git_refused(&r.path("sub"), &[]);
+}
+
+#[test]
+fn work_trees_held_by_a_dot_git_entry_keep_working() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.write("sub/s.txt", "s\n");
+    r.commit_all("base");
+    let git = |dir: &Path, args: &[&str]| {
+        let out = r.command().current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    let tmp = r.tmp.path();
+    git(&r.dir, &["worktree", "add", "-q", "../linked"]);
+    git(
+        &r.dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            r.dir.to_str().unwrap(),
+            "module",
+        ],
+    );
+    git(
+        tmp,
+        &["init", "-q", "--separate-git-dir", "store.git", "separate"],
+    );
+    fs::write(tmp.join("separate/s.txt"), "s\n").unwrap();
+    git(&tmp.join("separate"), &["add", "-A"]);
+    for dir in [
+        r.path("sub"),
+        r.path("module"),
+        tmp.join("linked"),
+        tmp.join("separate"),
+    ] {
+        let v = snapshot_json(&dir, &[]);
+        assert_eq!(v["comparison"]["status"], "available", "{dir:?}: {v}");
+        assert_eq!(v["root"]["kind"], "git", "{dir:?}: {v}");
+    }
+}
+
+/// HEAD is `top` on `feature`, two commits after `base`; `main` holds one more commit after `base`.
+/// `evil.rs` arrives in the first `feature` commit.
+struct Branches {
+    repo: GitRepo,
+    base: String,
+    evil: String,
+    main: String,
+    top: String,
+}
+
+fn branches() -> Branches {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    let base = r.commit_all("base");
+    r.git(&["checkout", "-q", "-b", "feature"]);
+    r.write("evil.rs", "evil\n");
+    let evil = r.commit_all("evil");
+    r.write("top.txt", "top\n");
+    let top = r.commit_all("top");
+    r.git(&["checkout", "-q", "main"]);
+    r.write("main.txt", "main\n");
+    let main = r.commit_all("main");
+    r.git(&["checkout", "-q", "feature"]);
+    Branches {
+        repo: r,
+        base,
+        evil,
+        main,
+        top,
+    }
+}
+
+#[test]
+fn grafts_do_not_rewrite_parents() {
+    let b = branches();
+    // `top` claims `base` as its parent, and `main` claims to descend from `evil`.
+    fs::write(
+        b.repo.path(".git/info/grafts"),
+        format!("{} {}\n{} {}\n", b.top, b.base, b.main, b.evil),
+    )
+    .unwrap();
+    let v = snapshot_json(&b.repo.dir, &["--commit", &b.top]);
+    assert_eq!(v["selection"]["base"]["commit"], b.evil, "{v}");
+    let v = snapshot_json(&b.repo.dir, &["--base", "main", "--merge-base"]);
+    assert_eq!(v["selection"]["base"]["commit"], b.base, "{v}");
+    assert_eq!(entry(&v, "evil.rs")["status"], "added");
+}
+
+/// Makes the commit-graph say that `commit`'s first parent is `parent`. Git does not check the
+/// file's checksum when it reads it.
+fn forge_graph_parent(r: &GitRepo, commit: &str, parent: &str) {
+    r.git(&["commit-graph", "write", "--reachable"]);
+    let path = r.path(".git/objects/info/commit-graph");
+    let mut bytes = fs::read(&path).unwrap();
+    let number = |b: &[u8]| b.iter().fold(0, |n, byte| n * 256 + usize::from(*byte));
+    let chunk = |id: &[u8]| {
+        (0..usize::from(bytes[6]))
+            .map(|i| &bytes[8 + 12 * i..20 + 12 * i])
+            .find(|row| &row[..4] == id)
+            .map(|row| number(&row[4..]))
+            .unwrap()
+    };
+    let (oids, data) = (chunk(b"OIDL"), chunk(b"CDAT"));
+    let position = |wanted: &str| {
+        bytes[oids..data]
+            .chunks(20)
+            .position(|oid| oid.iter().map(|b| format!("{b:02x}")).collect::<String>() == wanted)
+            .unwrap()
+    };
+    // Each commit record: tree (20 bytes), first parent, second parent, date.
+    let at = data + 36 * position(commit) + 20;
+    let parent = u32::try_from(position(parent)).unwrap();
+    bytes[at..at + 4].copy_from_slice(&parent.to_be_bytes());
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, bytes).unwrap();
+}
+
+#[test]
+fn a_commit_graph_does_not_rewrite_parents() {
+    let b = branches();
+    forge_graph_parent(&b.repo, &b.top, &b.base);
+    assert_eq!(
+        b.repo
+            .git(&["rev-list", "--parents", "--max-count=1", &b.top]),
+        format!("{} {}", b.top, b.base),
+        "control: plain git believes the forged graph"
+    );
+    let v = snapshot_json(&b.repo.dir, &["--commit", &b.top]);
+    assert_eq!(v["selection"]["base"]["commit"], b.evil, "{v}");
+
+    let b = branches();
+    forge_graph_parent(&b.repo, &b.main, &b.evil);
+    let v = snapshot_json(&b.repo.dir, &["--base", "main", "--merge-base"]);
+    assert_eq!(v["selection"]["base"]["commit"], b.base, "{v}");
+    assert_eq!(entry(&v, "evil.rs")["status"], "added");
 }
 
 /// Class identities recomputed from raw bytes: `(path, mode, bytes)` triples.

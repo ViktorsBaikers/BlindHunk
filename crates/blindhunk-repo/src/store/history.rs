@@ -41,6 +41,12 @@ pub struct TaskEntry {
     pub digest: Option<String>,
     pub incomplete: Option<String>,
     pub class: Class,
+    /// The captured bytes are a Git LFS pointer; written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lfs: bool,
+    /// `linguist-generated` at capture time; written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

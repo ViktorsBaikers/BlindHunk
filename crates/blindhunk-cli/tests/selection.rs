@@ -74,6 +74,16 @@ fn fixture() -> Fixture {
     }
 }
 
+fn assert_schema_valid(v: &Value) {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/snapshot.v1.schema.json"
+    );
+    let schema: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let validator = jsonschema::draft202012::options().build(&schema).unwrap();
+    assert!(validator.is_valid(v), "{:?}", validator.validate(v));
+}
+
 struct Row {
     args: Vec<String>,
     mode: &'static str,
@@ -230,6 +240,7 @@ fn selection_modes_table() {
         let args: Vec<&str> = r.args.iter().map(String::as_str).collect();
         let v = ok_json_env(&args, &f.repo.dir, f.home.path());
         let ctx = format!("{args:?}");
+        assert_schema_valid(&v);
         assert_eq!(v["selection"]["mode"], r.mode, "{ctx}");
         let commit = |side: &str| v["selection"][side]["commit"].as_str().map(String::from);
         assert_eq!(commit("base"), r.base, "{ctx} base");
@@ -253,6 +264,14 @@ fn selection_modes_table() {
             assert!(id.is_null(), "{ctx}: {id}");
         }
     }
+    let id = ok_json_env(&["--capture-task-start"], &f.repo.dir, f.home.path());
+    let id = id["selection"]["task_start_id"].as_str().unwrap();
+    for args in [&["--task-start", id][..], &["--staged"][..]] {
+        assert_schema_valid(&ok_json_env(args, &f.repo.dir, f.home.path()));
+    }
+    let plain_dir = tempfile::tempdir().unwrap();
+    fs::write(plain_dir.path().join("a"), "a").unwrap();
+    assert_schema_valid(&ok_json_env(&[], plain_dir.path(), f.home.path()));
     // Specs are what the user typed; the commits are what they resolved to.
     let v = ok_json_env(
         &["--base", "main", "--head", "feature"],
@@ -667,21 +686,33 @@ fn revision_and_task_start_flags_need_git_to_be_available() {
         ("PATH", Path::new("/nonexistent")),
         ("BLINDHUNK_HOME", home.as_path()),
     ];
-    for args in [
-        &["snapshot", "--json", "--base", "HEAD"][..],
-        &["snapshot", "--json", "--commit", "HEAD"][..],
-        &["snapshot", "--json", "--capture-task-start"][..],
-        &[
-            "snapshot",
-            "--json",
-            "--task-start=BH-TASK-0000000000000000",
-        ][..],
+    for (flag, args) in [
+        ("--base", &["snapshot", "--json", "--base", "HEAD"][..]),
+        (
+            "--base",
+            &["snapshot", "--json", "--base", "HEAD", "--merge-base"][..],
+        ),
+        ("--commit", &["snapshot", "--json", "--commit", "HEAD"][..]),
+        (
+            "--capture-task-start",
+            &["snapshot", "--json", "--capture-task-start"][..],
+        ),
+        (
+            "--task-start",
+            &[
+                "snapshot",
+                "--json",
+                "--task-start=BH-TASK-0000000000000000",
+            ][..],
+        ),
     ] {
         let out = run_blindhunk_env(args, &f.repo.dir, &env);
         assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
         let e: Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(e["error"]["code"], "git_failed", "{args:?}: {e}");
+        let message = e["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(&format!("`{flag}`")), "{args:?}: {e}");
     }
     assert!(!home.exists(), "no store without a work tree");
     // A plain snapshot still reports the directory and exits 2 (INCONCLUSIVE).
@@ -716,4 +747,46 @@ fn unborn_head_cannot_be_the_merge_base_partner() {
         v["selection"]["base"]["commit"],
         r.git(&["rev-parse", "main"])
     );
+}
+
+#[test]
+fn a_head_naming_a_missing_or_unreadable_commit_is_not_unborn() {
+    // What is damaged: the commit object `HEAD` leads to (`None`), or a file on the way there.
+    let branch = Some(".git/refs/heads/main");
+    let damage = [
+        ("missing object", None, None),
+        ("empty object", None, Some("")),
+        ("garbage object", None, Some("garbage")),
+        ("empty ref", branch, Some("")),
+        ("junk ref", branch, Some("junk\n")),
+        ("junk HEAD", Some(".git/HEAD"), Some("junk\n")),
+        ("empty HEAD", Some(".git/HEAD"), Some("")),
+    ];
+    for (name, damaged, bytes) in damage {
+        let r = GitRepo::new();
+        r.write("a.txt", "a\n");
+        let head = r.commit_all("base");
+        let object = format!(".git/objects/{}/{}", &head[..2], &head[2..]);
+        let file = r.path(damaged.unwrap_or(&object));
+        fs::remove_file(&file).unwrap();
+        if let Some(bytes) = bytes {
+            fs::write(&file, bytes).unwrap();
+        }
+        let home = tempfile::tempdir().unwrap();
+        for args in [&[][..], &["--staged"][..]] {
+            let e = refused(args, &r.dir, home.path());
+            assert_eq!(e["code"], "invalid_revision", "{name} {args:?}: {e}");
+            assert_eq!(e["details"]["revision"], "HEAD", "{name}: {e}");
+        }
+    }
+
+    // A linked worktree keeps its `HEAD` behind the `.git` file.
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    r.git(&["worktree", "add", "-q", "../linked"]);
+    fs::write(r.path(".git/worktrees/linked/HEAD"), "junk\n").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let e = refused(&[], &r.tmp.path().join("linked"), home.path());
+    assert_eq!(e["code"], "invalid_revision", "{e}");
 }

@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 #[derive(Debug, Default)]
 pub struct ChangeSet {
     pub entries: Vec<Entry>,
-    pub ignored_paths: Vec<String>,
     pub incomplete: Vec<IncompleteEntry>,
 }
 

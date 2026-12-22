@@ -295,6 +295,10 @@ fn lfs_and_submodule_carry_incomplete_reasons() {
         assert_eq!(listed["sub"], ("head", "submodule"));
         assert_eq!(listed.len(), 2, "{listed:?}");
     }
+    // `--paths` scopes the sides without dropping the pointer mark.
+    let v = snapshot_json(&f.repo.dir, &["--paths", "assets"]);
+    assert_eq!(entry(&v, "assets/big.dat")["incomplete"], "lfs_pointer");
+    assert_eq!(v["incomplete"][0]["reason"], "lfs_pointer", "{v}");
 
     // An unchanged pointer is not reported; an edited one is modified and still incomplete.
     let r = GitRepo::new();
@@ -385,6 +389,12 @@ fn nested_repo_and_workspace_package() {
             .unwrap()
             .contains(&Value::from("vendor/inner/"))
     );
+    let with = snapshot_json(&f.repo.dir, &["--include-untracked"]);
+    let inner = entry(&with, "vendor/inner");
+    assert_eq!(inner["status"], "added");
+    assert_eq!(inner["incomplete"], "nested_repository");
+    assert_eq!(inner["new_digest"], Value::Null);
+
     let pkg = entry(&v, "packages/a/package.json");
     assert_eq!(pkg["class"], "environment");
     assert_eq!(pkg["status"], "added");
@@ -402,6 +412,8 @@ fn ignored_and_generated_classified() {
     assert!(statuses(&v).keys().all(|p| p != "ignored.log"));
     let staged = snapshot_json(&f.repo.dir, &["--staged"]);
     assert_eq!(entry(&staged, "gen/bundle.js")["generated"], true);
+    let scoped = snapshot_json(&f.repo.dir, &["--paths", "gen"]);
+    assert_eq!(entry(&scoped, "gen/bundle.js")["generated"], true);
 
     // A deleted generated file and a revision-side attribute come from the tree that holds them.
     let r = GitRepo::new();
@@ -605,4 +617,27 @@ fn directory_snapshot_marks_lfs_pointers_incomplete() {
         })
         .collect();
     assert_eq!(listed, [("head", "big.dat", "lfs_pointer")]);
+}
+
+#[test]
+fn tracked_path_below_a_symlinked_parent_is_never_read() {
+    let r = GitRepo::new();
+    r.write("dir/a.txt", "inside\n");
+    r.write("dir/skipped.txt", "indexed\n");
+    r.commit_all("base");
+    r.git(&["update-index", "--skip-worktree", "dir/skipped.txt"]);
+    let outside = r.tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    for name in ["a.txt", "skipped.txt"] {
+        std::fs::write(outside.join(name), "outside secret\n").unwrap();
+    }
+    std::fs::remove_dir_all(r.path("dir")).unwrap();
+    symlink(&outside, r.path("dir")).unwrap();
+    for extra in [&[][..], &["--include-untracked"][..]] {
+        let v = snapshot_json(&r.dir, extra);
+        assert!(!v.to_string().contains(&digest(b"outside secret\n")), "{v}");
+        // Neither is at its path any more: skip-worktree does not vouch for the index entry.
+        assert_eq!(entry(&v, "dir/a.txt")["status"], "deleted");
+        assert_eq!(entry(&v, "dir/skipped.txt")["status"], "deleted");
+    }
 }

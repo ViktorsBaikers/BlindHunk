@@ -31,6 +31,10 @@ const MAX_STDERR_BYTES: u64 = 64 * 1024;
 pub enum GitError {
     /// No runnable `git` on `PATH`.
     Unavailable,
+    /// The same, for a selection (named by its flag) that only Git can answer.
+    NeededBy(&'static str),
+    /// The work tree Git reports is not the directory whose `.git` entry led to the repository.
+    ForeignWorkTree(PathBuf),
     TimedOut(String),
     /// Output that does not follow the documented plumbing format.
     Protocol(String),
@@ -46,6 +50,15 @@ impl fmt::Display for GitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => f.write_str("no usable git 2.44 or newer on PATH"),
+            Self::NeededBy(flag) => {
+                write!(f, "`{flag}` needs git: {}", Self::Unavailable)
+            }
+            Self::ForeignWorkTree(top) => write!(
+                f,
+                "git reports the work tree `{}`, which is not the directory holding the `.git` \
+                 entry of the requested path; check `core.worktree` in the repository config",
+                top.display()
+            ),
             Self::TimedOut(args) => write!(f, "git timed out after 120 s: {args}"),
             Self::Protocol(why) => write!(f, "git protocol error: {why}"),
             Self::Failed { args, code, stderr } => {
@@ -334,6 +347,40 @@ fn read_gitdir_file(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
     Ok(Some(buf))
 }
 
+/// Whether the repository the first `.git` entry at or above `dir` names has a `HEAD` file that Git
+/// rejects. Git then calls it no repository at all, which must not pass for a plain directory.
+pub fn junk_head(dir: &Path) -> Result<bool, GitError> {
+    let Some(dot_git) = dir
+        .ancestors()
+        .map(|a| a.join(".git"))
+        .find(|g| g.symlink_metadata().is_ok())
+    else {
+        return Ok(false);
+    };
+    let git_dir = if dot_git.is_file() {
+        let text = read_gitdir_file(&dot_git)?.unwrap_or_default();
+        let Some(target) = text.strip_prefix(b"gitdir:") else {
+            return Ok(false);
+        };
+        dot_git.with_file_name(OsStr::from_bytes(target.trim_ascii()))
+    } else {
+        dot_git
+    };
+    let head = git_dir.join("HEAD");
+    // A missing or symlinked `HEAD` is Git's to judge.
+    if !head.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(false);
+    }
+    let text = read_gitdir_file(&head)?.unwrap_or_default();
+    let names_ref = text
+        .strip_prefix(b"ref:")
+        .is_some_and(|r| r.trim_ascii_start().starts_with(b"refs/"));
+    let names_object = text
+        .get(..40)
+        .is_some_and(|oid| oid.iter().all(u8::is_ascii_hexdigit));
+    Ok(!names_ref && !names_object)
+}
+
 /// Where `.git` (a file) points: its `gitdir:` target, the common directory that holds, and that
 /// directory's parent, the main work tree a linked worktree or submodule belongs to.
 fn linked_roots(dot_git: &Path, out: &mut Vec<PathBuf>) -> Result<(), GitError> {
@@ -535,6 +582,8 @@ impl Git {
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_NO_LAZY_FETCH", "1"),
             ("GIT_NO_REPLACE_OBJECTS", "1"),
+            // Parents come from the commit objects only: no grafts, and no commit-graph below.
+            ("GIT_GRAFT_FILE", "/dev/null"),
         ]);
         cmd.current_dir(&self.cwd)
             .args(["--no-pager", "-c", "core.fsmonitor=false"])
@@ -549,6 +598,7 @@ impl Git {
             .arg("-c")
             .arg(format!("core.hooksPath={}", self.hooks_path().display()))
             .args(["-c", "core.untrackedCache=false"])
+            .args(["-c", "core.commitGraph=false"])
             .args(args);
         cmd
     }
@@ -592,12 +642,25 @@ impl Git {
         Ok(PathBuf::from(std::ffi::OsStr::from_bytes(line)))
     }
 
-    /// The work tree's top level, or `None` outside a Git work tree.
+    /// The work tree's top level, or `None` outside a Git work tree. Refused unless it is the
+    /// directory holding the `.git` entry found by walking up: the repository's own config
+    /// (`core.worktree`) can name any directory.
     pub fn toplevel(&self) -> Result<Option<PathBuf>, GitError> {
         let args = ["rev-parse", "--show-toplevel"].map(String::from);
         let out = self.run(&args, b"")?;
         if out.status.success() {
-            return Self::path_line(&out.stdout).map(Some);
+            let top = Self::path_line(&out.stdout)?;
+            let cwd = self.cwd.canonicalize().map_err(GitError::Io)?;
+            let holder = cwd
+                .ancestors()
+                .find(|a| a.join(".git").symlink_metadata().is_ok());
+            if !top
+                .canonicalize()
+                .is_ok_and(|real| holder == Some(real.as_path()))
+            {
+                return Err(GitError::ForeignWorkTree(top));
+            }
+            return Ok(Some(top));
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains("not a git repository") || stderr.contains("must be run in a work tree")
@@ -629,6 +692,19 @@ impl Git {
             Some(1) => Ok(None),
             _ => Err(Self::failed(&args, &out)),
         }
+    }
+
+    /// Whether HEAD names a branch whose ref does not exist. A ref that is there but broken (empty,
+    /// junk, unreadable) already fails `symbolic-ref`, as does a detached HEAD.
+    pub fn head_is_unborn(&self) -> Result<bool, GitError> {
+        let out = self.run(&["symbolic-ref", "-q", "HEAD"].map(String::from), b"")?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let branch = text(out.stdout.trim_ascii())?;
+        let args = args_with_revisions(&["show-ref", "--exists"], &[branch]);
+        // 2: no such ref; 0 and a failed lookup (1) both leave it unproven.
+        Ok(self.run(&args, b"")?.status.code() == Some(2))
     }
 
     pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>, GitError> {
@@ -877,6 +953,21 @@ pub(crate) mod tests {
             !Path::new("/proc").join(pid.trim()).exists(),
             "child {pid} must be killed and reaped"
         );
+    }
+
+    #[test]
+    fn toplevel_refuses_a_work_tree_its_dot_git_entry_does_not_hold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let config =
+            |args: &[&str]| assert!(plain_git(&dir).args(args).status().unwrap().success());
+        config(&["init", "-q"]);
+        let top = |at: &Path| Git::new(at).unwrap().toplevel();
+        let real = dir.canonicalize().unwrap();
+        assert_eq!(top(&dir.join("sub")).unwrap(), Some(real));
+        config(&["config", "core.worktree", tmp.path().to_str().unwrap()]);
+        assert!(matches!(top(&dir), Err(GitError::ForeignWorkTree(_))));
     }
 
     /// Plain `git` for test setup, in `dir`. A run started by a git hook inherits `GIT_DIR` and
