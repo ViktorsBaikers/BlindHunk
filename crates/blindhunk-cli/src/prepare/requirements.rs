@@ -231,6 +231,9 @@ mod tests {
             "x==1.0.tar.bz2",
             "x[a]==1.0.tar.gz",
             "x==1.0+a.zip",
+            "x==1.0.dev",
+            "x==1.0.post",
+            "x==1.0.devx",
         ] {
             let why = format!("`{requirement}` {NEITHER}");
             assert_eq!(said(&format!("{requirement} {H}")), why, "{requirement:?}");

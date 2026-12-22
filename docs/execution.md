@@ -310,8 +310,10 @@ Limits:
   uninterruptible kernel sleep is the exception, and on a `hidepid` host an unreadable process can take up to 5 s more.
   Copying the inputs before a container exists and removing the scratch directory are local file work outside those
   4 seconds; they take as long as the files are large.
-  When the client of `docker create` was killed (a cancel, the 30 s limit of a call), or the watch for a late container
-  was cut short, and no container was seen, the run says that one may still land and keeps its entry;
+  After an unmeasured cap the 4 seconds start when the measurement ends, which itself has up to 5 seconds.
+  When `docker create` was started, gave no container id and no container was seen, the run says that one may still land
+  and keeps its entry if its client was killed (a cancel, the 30 s limit of a call) or ended with a status above 128,
+  if the run is cancelled by the time the watch for a late container ends, or if that watch was cut short;
 - the mount guard and recovery are Linux only. On macOS the entries of crashed runs stay in the journal, with their
   processes, containers, scratch and staging directories;
 - on Linux no removal of a scratch directory, at the end of a run or in recovery, and no removal of a staging

@@ -134,7 +134,7 @@ fn gone_or_told(r: &RunResult, id: &str) {
     }
     let named = format!("left behind: cannot remove the container bh-{id}:");
     let late = [
-        "the cleanup deadline after a cancel or a timeout passed",
+        "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
         "the output of docker ps was not read to its end in time",
     ];
     let told = |r: &String| r.starts_with(&named) && late.iter().any(|why| r.contains(why));
@@ -1725,8 +1725,9 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         // The reason shows that the deadline, not the hung call's own end, stopped the cleanup,
         // and one deadline starts no second call.
         let cut = |r: &String| {
-            r.contains("the cleanup deadline after a cancel or a timeout passed")
-                || r.contains("the output of docker ps was not read to its end in time")
+            r.contains(
+                "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
+            ) || r.contains("the output of docker ps was not read to its end in time")
         };
         assert!(risks.iter().any(cut), "{tag}: {risks:?}");
         let made = std::fs::read_to_string(&calls).map_or(0, |c| c.lines().count());
@@ -1863,41 +1864,79 @@ fn a_cancelled_create_that_may_still_land_is_told() {
     }
 }
 
-/// DEC-049 item 13: a `create` whose client was killed may still land, cancelled or not. One that
-/// Docker refused leaves nothing to come, and neither does one that landed and would not go.
+/// DEC-049 item 14: a `create` that gave no id may still land when its client was killed or ended
+/// with a status above 128, or the run is cancelled by the end of the watch. A plain refusal and a
+/// client that never started leave nothing to come; a container that was listed has landed.
 #[test]
 fn a_create_whose_client_was_killed_is_told() {
     let _watchdog = watchdog();
     let tmp = tempfile::tempdir().unwrap();
     let hung = "exec sleep 20";
-    for (tag, create, ps, rm, cancels, told) in [
-        ("killed", hung, "", "", false, true),
-        ("killed-cancel", hung, "", "", true, true),
-        ("refused", "exit 1", "", "", false, false),
-        ("refused-cancel", "exit 1", "", "", true, false),
-        ("stuck", hung, "echo abc123", "exit 1", false, false),
-    ] {
+    let refuses = "exit 1";
+    // `listed` is raised by the first `ps`, `made` by `create` itself.
+    let cases = [
+        // tag, create, ps, rm, cancel raised once this exists, told
+        ("killed", hung, "", "", "", true),
+        ("killed-cancel", hung, "", "", "listed", true),
+        ("refused", refuses, "", "", "", false),
+        ("refused-cancel", refuses, "", "", "listed", true),
+        ("refused-cancelled", refuses, "", "", "made", true),
+        ("refused-cut", refuses, "", "", "listed", true),
+        ("sigterm", "exit 143", "", "", "", true),
+        ("sigkill", "kill -9 $$", "", "", "", true),
+        ("unstarted", refuses, "", "", "start", false),
+        ("stuck", hung, "echo abc123", "exit 1", "", false),
+        ("hung-rm", hung, "echo abc123", "exec sleep 20", "", false),
+    ];
+    for (tag, create, ps, rm, cancel, told) in cases {
         let id = run_id(tag);
         let listed = tmp.path().join(format!("{tag}-listed"));
+        let made = tmp.path().join(format!("{tag}-made"));
         let fake = script(
             &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
             &format!(
-                "case \"$1\" in create) {create};; ps) : > '{}'; {ps};; rm) {rm};; \
+                "case \"$1\" in create) : > '{}'; {create};; ps) : > '{}'; {ps};; rm) {rm};; \
                  info) echo 8 x;; *) echo x;; esac\n",
+                made.display(),
                 listed.display()
             ),
         );
         let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, fake);
         ctx.docker.limit = Duration::from_secs(5);
-        ctx.cancel = Arc::new(move || cancels && listed.exists());
+        if tag == "refused-cut" {
+            ctx.cancel_cleanup = Duration::ZERO;
+        }
+        let ending = Arc::new(Ending {
+            raise_on_start: cancel == "start",
+            ..Ending::default()
+        });
+        ctx.observer = Some(ending.clone());
+        let seen = match cancel {
+            "listed" => Some(listed),
+            "made" => Some(made.clone()),
+            _ => None,
+        };
+        let asked = AtomicUsize::new(0);
+        ctx.cancel = Arc::new(move || {
+            // From `on_start`, the second question is the one asked before `create` starts.
+            seen.as_ref().is_some_and(|marker| marker.exists())
+                || ending.cancel.load(Ordering::SeqCst) && asked.fetch_add(1, Ordering::SeqCst) > 0
+        });
         let r = execute(&iso("true"), &ctx);
-        assert_eq!(r.termination == Termination::Cancelled, cancels, "{tag}");
+        let cancelled = r.termination == Termination::Cancelled;
+        assert_eq!(cancelled, !cancel.is_empty(), "{tag}");
+        assert_eq!(made.exists(), cancel != "start", "{tag}");
         let risks = &r.execution.residual_risks;
         let may = format!(
             "left behind: a failed `docker create` may still land as container bh-{id}, \
              and the next start removes it"
         );
         assert_eq!(risks.contains(&may), told, "{tag}: {risks:?}");
+        if !ps.is_empty() {
+            let named = format!("left behind: cannot remove the container bh-{id}:");
+            let named = risks.iter().any(|r| r.starts_with(&named));
+            assert!(named, "{tag}: {risks:?}");
+        }
     }
 }
 
@@ -1981,7 +2020,11 @@ fn a_held_pipe_does_not_delay_the_cleanup_deadline() {
             "piped-cap" => format!(
                 "docker \"$@\"; rc=$?\n(sleep 0.3; : > '{at}'; head -c 5000 /dev/zero; {hold}) &\nexit $rc"
             ),
-            "piped-tar" => format!(": > '{at}'\n{hold} &\nexec docker \"$@\""),
+            // The archive is past its cap, so the client that brings it is killed: fetched
+            // first, the marker is written when it is there and not before the call.
+            "piped-tar" => {
+                format!("docker \"$@\" > '{at}.tar'\n{hold} &\n: > '{at}'; exec cat '{at}.tar'")
+            }
             _ => format!("docker \"$@\"; rc=$?\n{hold} &\n: > '{at}'; exit $rc"),
         };
         let held = script(

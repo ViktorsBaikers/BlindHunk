@@ -130,15 +130,16 @@ fn pipes(child: &mut Child, out_cap: u64, err_cap: u64) -> io::Result<(Drain, Dr
     ))
 }
 
-/// `time` from now. A time too large for the clock is limited, not a panic.
-fn after(time: Duration) -> Instant {
+/// `time` from now, and the time that applied: one too large for the clock is limited, not a panic.
+fn after(time: Duration) -> (Instant, Duration) {
     let now = Instant::now();
-    now.checked_add(time).unwrap_or(now + CONTROL_LIMIT)
+    let limited = (now + CONTROL_LIMIT, CONTROL_LIMIT);
+    now.checked_add(time).map_or(limited, |end| (end, time))
 }
 
 /// When the cleanup calls that start now must all have ended.
 fn cleanup_end(ctx: &Context) -> Instant {
-    after(ctx.cancel_cleanup)
+    after(ctx.cancel_cleanup).0
 }
 
 /// What may end a docker call before its own limit.
@@ -147,7 +148,7 @@ enum Watch<'a> {
     /// `Interrupted` once cancellation is requested.
     Cancel,
     /// A cleanup call: it outlives a cancel, but from then, or from the deadline already set for
-    /// a timed-out run, every call sharing the cell ends at the same instant.
+    /// a stopped or capped run, every call sharing the cell ends at the same instant.
     Cleanup(&'a Cell<Option<Instant>>),
 }
 
@@ -164,7 +165,7 @@ impl Watch<'_> {
                 match cut.get() {
                     Some(at) if Instant::now() >= at => Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "the cleanup deadline after a cancel or a timeout passed",
+                        "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
                     )),
                     _ => Ok(()),
                 }
@@ -178,10 +179,10 @@ impl Watch<'_> {
 type Taken = (Vec<u8>, bool, bool);
 
 /// Takes the output of a client that is done. Waits at most 2 s for both pipes, and not past the
-/// cleanup deadline beyond what reading an already written pipe takes. A cancel, or output past
-/// its cap, that shows only meanwhile starts that deadline here; a call that a cancel ends, or
-/// whose output passed its cap, stops waiting.
-fn gather(ctx: &Context, out: Drain, err: Drain, watch: Watch) -> (Taken, Taken) {
+/// cleanup deadline beyond what reading an already written pipe takes. A cancel, or the run's own
+/// output past its cap (`of_run`), that shows only meanwhile starts that deadline here; a call
+/// that a cancel ends, or whose output passed its cap, stops waiting.
+fn gather(ctx: &Context, out: Drain, err: Drain, watch: Watch, of_run: bool) -> (Taken, Taken) {
     let began = Instant::now();
     let long = began + Duration::from_secs(2);
     let short = began + Duration::from_millis(100);
@@ -191,7 +192,7 @@ fn gather(ctx: &Context, out: Drain, err: Drain, watch: Watch) -> (Taken, Taken)
             Watch::Cancel if capped || (ctx.cancel)() => short,
             Watch::Cancel => long,
             Watch::Cleanup(cut) => {
-                if capped && cut.get().is_none() {
+                if of_run && capped && cut.get().is_none() {
                     cut.set(Some(cleanup_end(ctx)));
                 }
                 // A cancel starts the deadline in here.
@@ -233,11 +234,8 @@ fn answer(
 ) -> io::Result<Output> {
     let mut child = Proc(child);
     let (out, err) = pipes(&mut child.0, cap, ERR_CAP)?;
-    // A limit too large for the clock is replaced, and the message names the one that applied.
-    let limit = Instant::now()
-        .checked_add(limit)
-        .map_or(CONTROL_LIMIT, |_| limit);
-    let end = after(limit);
+    // The message below names the limit that applied.
+    let (end, limit) = after(limit);
     let status = loop {
         if let Some(status) = child.0.try_wait()? {
             break status;
@@ -260,7 +258,7 @@ fn answer(
         }
         std::thread::sleep(SLICE);
     };
-    let ((stdout, truncated, complete), (stderr, ..)) = gather(ctx, out, err, watch);
+    let ((stdout, truncated, complete), (stderr, ..)) = gather(ctx, out, err, watch, false);
     Ok(Output {
         code: status.code(),
         stdout,
@@ -344,14 +342,15 @@ fn succeeded(args: &[String], answered: io::Result<Output>) -> Result<Output, St
     }
 }
 
-/// The id `docker create` printed, or why there is none and whether its client was killed, which
-/// leaves the daemon perhaps still at it. A client that never started, or that ended with a status
-/// of its own, leaves nothing to come.
-fn make(ctx: &Context, create: &[String]) -> Result<String, (String, bool)> {
+/// The id `docker create` printed, or why there is none and, if its client started, whether the
+/// way it ended already shows that the daemon may still be at it: killed, or a status above 128.
+/// A lower status does not show a refusal, because the client catches SIGTERM and exits by
+/// itself; `go` also asks about a cancel.
+fn make(ctx: &Context, create: &[String]) -> Result<String, (String, Option<bool>)> {
     let child = Watch::Cancel
         .check(ctx)
         .and_then(|()| spawn(ctx, create))
-        .map_err(|e| (e.to_string(), false))?;
+        .map_err(|e| (e.to_string(), None))?;
     let out = answer(
         ctx,
         create,
@@ -360,8 +359,8 @@ fn make(ctx: &Context, create: &[String]) -> Result<String, (String, bool)> {
         CONTROL_CAP,
         Watch::Cancel,
     )
-    .map_err(|e| (e.to_string(), true))?;
-    let killed = out.code.is_none();
+    .map_err(|e| (e.to_string(), Some(true)))?;
+    let broken = out.code.is_none_or(|code| code > 128);
     succeeded(create, Ok(out))
         .and_then(|out| {
             let id = first_line(&out.stdout);
@@ -369,7 +368,7 @@ fn make(ctx: &Context, create: &[String]) -> Result<String, (String, bool)> {
             hex.then_some(id)
                 .ok_or_else(|| "docker create printed no container id".to_string())
         })
-        .map_err(|why| (why, killed))
+        .map_err(|why| (why, Some(broken)))
 }
 
 fn args(parts: &[&str]) -> Vec<String> {
@@ -569,7 +568,7 @@ pub(crate) enum Unswept {
 }
 
 impl Unswept {
-    fn into_error(self) -> io::Error {
+    pub(crate) fn into_error(self) -> io::Error {
         match self {
             Self::Daemon(e) | Self::Containers(e) => e,
         }
@@ -734,11 +733,14 @@ impl Container<'_> {
     /// One sweep under the shared deadline; true when it removed something.
     fn sweep(&self) -> io::Result<bool> {
         let watch = Watch::Cleanup(&self.cut);
-        let swept = sweep(self.ctx, &self.ctx.run_id, watch);
-        // One that would not go has landed too.
-        let seen = matches!(swept, Ok(true) | Err(Unswept::Containers(_)));
-        self.found.set(self.found.get() || seen);
-        swept.map_err(Unswept::into_error)
+        sweep_with(&self.ctx.run_id, |args| {
+            // `rm` is asked only for what the listing showed: that has landed, however it goes.
+            if args.first().is_some_and(|a| a == "rm") {
+                self.found.set(true);
+            }
+            call(self.ctx, args, self.ctx.docker.limit, CONTROL_CAP, watch)
+        })
+        .map_err(Unswept::into_error)
     }
 }
 
@@ -1260,11 +1262,11 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
         done.check = Some(check);
         (done, refused)
     };
-    // A killed client does not stop the daemon's work: a `create` that lands anyway is caught by
-    // the sweep below or, through the journal entry, at a later start.
+    // A client that brought no id back may have left the daemon at work: a `create` that lands
+    // anyway is caught by the sweep below or, through the journal entry, at a later start.
     let id = match make(ctx, &create) {
         Ok(id) => id,
-        Err((e, killed)) => {
+        Err((e, client)) => {
             let (done, refused) = refuse(done, check, "create", e);
             // A failed or killed create may still land in the daemon: watch the label until quiet.
             let quiet = quiesce(&container);
@@ -1276,9 +1278,11 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
                 container.clean = true;
                 done.started = false;
             }
+            // Asked after the watch: a SIGTERM sent to the client too makes it end by itself.
+            let may_land = client.is_some_and(|broken| broken || cut_short || (ctx.cancel)());
             let mut done = settle(ctx, done, &mut container, refused);
             // Nothing seen to remove. The journal keeps the entry of a run that named no container.
-            if (killed || cut_short) && !container.found.get() {
+            if may_land && !container.found.get() {
                 done.leftover.push(format!(
                     "a failed `docker create` may still land as container {name}, \
                      and the next start removes it"
@@ -1417,7 +1421,7 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
     (
         (done.stdout, out_over, out_whole),
         (done.stderr, err_over, err_whole),
-    ) = gather(ctx, out, err, Watch::Cleanup(&container.cut));
+    ) = gather(ctx, out, err, Watch::Cleanup(&container.cut), true);
     let exited = matches!(stop, Stop::Exit(_));
     done.termination = match stop {
         Stop::Exit(_) if (ctx.cancel)() => Termination::Cancelled,
@@ -1945,6 +1949,27 @@ mod tests {
         assert_eq!(docker(&ctx, &["now"]).unwrap().code, Some(0));
         let hung = control(&ctx, &args(&["c"])).err();
         assert_eq!(hung.as_deref(), Some("docker c ran past 30 s"));
+        ctx.cancel_cleanup = Duration::MAX;
+        let ahead = cleanup_end(&ctx) - Instant::now();
+        assert!((29..=30).contains(&ahead.as_secs()), "{ahead:?}");
+    }
+
+    /// Only the run's own output cap starts the cleanup deadline, not that of a `ps` or an `rm`.
+    #[test]
+    fn a_cleanup_call_past_its_cap_starts_no_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::default();
+        // The process left behind keeps the pipes open, so the call waits for them.
+        let body = format!(
+            "head -c 70000 /dev/zero >&2\nwhile [ -d '{}' ]; do sleep 0.1; done &\n",
+            dir.path().display()
+        );
+        ctx.docker.program = fake_docker(dir.path(), &body);
+        let cut = Cell::new(None);
+        let watch = Watch::Cleanup(&cut);
+        let out = call(&ctx, &args(&["ps"]), CONTROL_LIMIT, CONTROL_CAP, watch).unwrap();
+        assert!(!out.complete, "the pipes were not held");
+        assert_eq!(cut.get(), None);
     }
 
     #[test]

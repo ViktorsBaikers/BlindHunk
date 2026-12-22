@@ -841,7 +841,7 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
         assert!(told("a mount at"), "run {number}: {risks:?}");
         // Under load the listings and the removal can overrun their shared deadline.
         let late = [
-            "the cleanup deadline after a cancel or a timeout passed",
+            "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
             "the output of docker ps was not read to its end in time",
         ];
         let overran = risks.iter().any(|r| {
@@ -1055,6 +1055,10 @@ fn recovery_reads_the_boot_and_pid_namespace() {
     let report = recover(&journal, &ctx(&tmp));
     assert_eq!((report.recovered, report.warnings.len()), (0, 1));
     assert!(stranger.alive() && entry.scratch.exists() && path.exists());
+    let held = format!("its scratch is {:?}", entry.scratch);
+    let why = "other or an unreadable pid namespace; left alone";
+    let said = &report.warnings[0];
+    assert!(said.contains(why) && said.contains(&held), "{report:?}");
     fs::remove_file(&path).unwrap();
 
     // Without a boot id nothing tells a reboot from a live run.
@@ -1065,7 +1069,9 @@ fn recovery_reads_the_boot_and_pid_namespace() {
     let report = recover(&journal, &ctx(&tmp));
     assert!(entry.scratch.exists() && path.exists(), "{report:?}");
     let why = "cannot tell which boot wrote it";
-    assert!(report.warnings[0].contains(why), "{report:?}");
+    let held = format!("its scratch is {:?}", entry.scratch);
+    let said = &report.warnings[0];
+    assert!(said.contains(why) && said.contains(&held), "{report:?}");
     fs::remove_file(&path).unwrap();
 
     // A `/proc` that shows nothing proves nothing about a live owner.

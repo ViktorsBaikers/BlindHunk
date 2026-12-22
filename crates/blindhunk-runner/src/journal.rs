@@ -553,11 +553,13 @@ fn recover_one(
         }
         return Ok(());
     };
+    // Told with every reason to keep the entry, for whoever has to delete by hand.
+    let held = |why: &str| format!("{why}; {}", named(start));
     if start.run_id != id {
-        return Err("names another run; left alone".into());
+        return Err(held("names another run; left alone"));
     }
     let Some(boot) = boot_id(&ctx.proc_root).filter(|_| !start.boot.is_empty()) else {
-        return Err("cannot tell which boot wrote it; left alone".into());
+        return Err(held("cannot tell which boot wrote it; left alone"));
     };
     // After another boot the owner is gone and every journaled pid is a stranger's.
     let same_boot = boot == start.boot;
@@ -565,17 +567,18 @@ fn recover_one(
         let ours = machine_id().unwrap_or_default();
         // A side without an id proves nothing: then only the same boot shows the same machine.
         if *theirs != ours && (!same_boot || !(theirs.is_empty() || ours.is_empty())) {
-            return Err(format!(
-                "written on another machine, which has to recover it; left alone; {}",
-                named(start)
+            return Err(held(
+                "written on another machine, which has to recover it; left alone",
             ));
         }
     }
     if same_boot {
         if pid_namespace(&ctx.proc_root) != Some(start.pid_ns) {
-            return Err("written in another or an unreadable pid namespace; left alone".into());
+            return Err(held(
+                "written in another or an unreadable pid namespace; left alone",
+            ));
         }
-        if !owner_dead(&ctx.proc_root, start.owner)? {
+        if !owner_dead(&ctx.proc_root, start.owner).map_err(|e| held(&e))? {
             return Ok(());
         }
     }
@@ -599,15 +602,13 @@ fn recover_one(
                 Ok(ours) if ours == *theirs => None,
                 Ok(ours) => Some(format!(
                     "its container is on the Docker daemon {theirs:?}, not on this one \
-                     ({ours:?}); point DOCKER_HOST or the docker context at it and run again; {}",
-                    named(start)
+                     ({ours:?}); point DOCKER_HOST or the docker context at it and run again"
                 )),
                 Err(e) => {
                     *until = Instant::now();
                     Some(format!(
                         "cannot tell which Docker daemon this is ({e}); start Docker daemon \
-                         {theirs:?} or point DOCKER_HOST at it and run again; {}",
-                        named(start)
+                         {theirs:?} or point DOCKER_HOST at it and run again"
                     ))
                 }
             });
@@ -620,27 +621,21 @@ fn recover_one(
         };
         // Which daemon ran it is not known, so only one that lists the container ends the entry.
         if unrecorded && matches!(swept, Ok(false)) {
-            failed = Some(format!(
+            failed = Some(
                 "the Docker daemon of its container was not recorded and this one does not list \
-                 it; point DOCKER_HOST or the docker context at the one that ran it and run again; {}",
-                named(start)
-            ));
+                 it; point DOCKER_HOST or the docker context at the one that ran it and run again"
+                    .into(),
+            );
         }
         match swept {
             Ok(any) => removed |= any,
-            Err(Unswept::Containers(e)) => {
-                failed = Some(format!(
-                    "cannot remove its containers: {e}; {}",
-                    named(start)
-                ));
-            }
-            Err(Unswept::Daemon(e)) => {
+            Err(unswept) => {
                 // The other entries would only wait as long for the same answer.
-                *until = Instant::now();
-                failed = Some(format!(
-                    "cannot remove its containers: {e}; {}",
-                    named(start)
-                ));
+                if matches!(unswept, Unswept::Daemon(_)) {
+                    *until = Instant::now();
+                }
+                let e = unswept.into_error();
+                failed = Some(format!("cannot remove its containers: {e}"));
             }
         }
     }
@@ -669,7 +664,7 @@ fn recover_one(
         mark_recovered(&file, &bytes);
     }
     match failed {
-        Some(why) => Err(why),
+        Some(why) => Err(held(&why)),
         None if waiting => Ok(()),
         None => fs::remove_file(path).or_else(gone),
     }
