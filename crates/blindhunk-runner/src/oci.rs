@@ -229,6 +229,35 @@ pub fn docker<S: AsRef<str>>(ctx: &Context, args: &[S]) -> io::Result<Output> {
     call(ctx, &args, CONTROL_LIMIT, CONTROL_CAP, Watch::Cancel)
 }
 
+// A copy of blindhunk-repo's `redact_url`: the runner depends on no workspace crate (DEC-007).
+pub(crate) fn redact_url(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let (authority, after) = tail.split_at(end);
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("[REDACTED]");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// First line of what Docker said, for a person: redacted before it is cut.
+fn said(bytes: &[u8]) -> String {
+    first_line(redact_url(&String::from_utf8_lossy(bytes)).as_bytes())
+}
+
 /// First line of `bytes`, at most 200 characters.
 fn first_line(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
@@ -240,7 +269,7 @@ fn describe(out: &Output) -> String {
     let status = out
         .code
         .map_or("killed by a signal".into(), |c| format!("exit {c}"));
-    match first_line(&out.stderr) {
+    match said(&out.stderr) {
         line if line.is_empty() => status,
         line => format!("{status}: {line}"),
     }
@@ -325,7 +354,7 @@ fn deps_ready(plan: &Plan) -> Result<String, String> {
 pub fn capability_check(plan: &Plan, ctx: &Context) -> CapabilityCheck {
     let mut checks = Vec::new();
     let daemon = control(ctx, &args(&["version", "--format", "{{.Server.Version}}"]))
-        .map(|out| format!("server {}", first_line(&out.stdout)));
+        .map(|out| format!("server {}", said(&out.stdout)));
     checks.push(row("docker", daemon));
     if checks[0].ok {
         let image = image_ref(plan).and_then(|reference| {
@@ -1611,7 +1640,7 @@ mod tests {
     const CASE: &str = "BH_OCI_CASE";
 
     /// Runs `name` again in a child test process: the spawn log path is set only there.
-    fn reexec(name: &str, log: &Path, fake: &Path) {
+    fn reexec(name: &str, log: &Path, fake: &Path) -> String {
         let home = tempfile::tempdir().unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
             .args([name, "--exact", "--nocapture"])
@@ -1625,6 +1654,64 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        text
+    }
+
+    #[test]
+    fn redact_url_follows_the_store_rule() {
+        for (input, want) in [
+            ("https://h/p?q=a@b", "https://h/p?q=a@b"),
+            ("https://u@h", "https://[REDACTED]@h"),
+            (
+                "a https://x:y@h1/p b ssh://z@h2",
+                "a https://[REDACTED]@h1/p b ssh://[REDACTED]@h2",
+            ),
+            ("no url here", "no url here"),
+            ("https://h see a@b", "https://h see a@b"),
+            ("--url=https://u:p@ss@h/x", "--url=https://[REDACTED]@h/x"),
+            ("https://u:p@ss@h", "https://[REDACTED]@h"),
+            ("https://u:p@h tail", "https://[REDACTED]@h tail"),
+            ("--url=https://u:p@h/x", "--url=https://[REDACTED]@h/x"),
+            ("https://u:p@h", "https://[REDACTED]@h"),
+        ] {
+            assert_eq!(redact_url(input), want, "{input}");
+        }
+    }
+
+    /// Docker's own text loses its logins before it is cut, quoted or printed.
+    #[test]
+    fn logins_in_docker_messages_never_reach_a_person() {
+        const NAME: &str = "oci::tests::logins_in_docker_messages_never_reach_a_person";
+        if let Some(fake) = std::env::var_os(CASE) {
+            let temp = tempfile::tempdir().unwrap();
+            let ctx = Context {
+                docker: DockerCli {
+                    program: fake.into(),
+                    env: Vec::new(),
+                },
+                temp_root: temp.path().into(),
+                ..Context::default()
+            };
+            println!("{:?}", crate::execute(&sample_plan(false), &ctx));
+            return;
+        }
+        // The first line is cut inside the password, past which the `@` is.
+        let password = "SECRET".repeat(7);
+        for leftover in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let listed = if leftover { "fail" } else { "true" };
+            let body = format!(
+                "fail() {{ echo \"$(printf '%0170d' 0) https://user:{password}@registry/x\" >&2; exit 1; }}\n\
+                 case \"$1\" in\n\
+                 version) echo 29.0.0;; image) echo sha256:ab;; info) echo 8;;\n\
+                 ps) {listed};; *) fail;; esac\n"
+            );
+            let fake = fake_docker(dir.path(), &body);
+            let text = reexec(NAME, &dir.path().join("spawn.log"), &fake);
+            assert!(!text.contains("SECRET"), "{text}");
+            assert!(text.contains("https://[REDACTED]@registry/x"), "{text}");
+            assert_eq!(text.contains("warning: left behind"), leftover, "{text}");
+        }
     }
 
     fn fake_docker(dir: &Path, body: &str) -> PathBuf {

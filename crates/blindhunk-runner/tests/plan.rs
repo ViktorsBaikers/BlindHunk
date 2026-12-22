@@ -238,6 +238,8 @@ fn default_docker_env_is_the_control_allowlist() {
         "DOCKER_CONFIG",
         "DOCKER_CONTEXT",
         "DOCKER_HOST",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
         "XDG_RUNTIME_DIR",
     ];
     assert!(
@@ -292,7 +294,12 @@ fn deny_set_covers_req016_names_and_patterns() {
         "AZURE_CLIENT_ID",
         "SSH_AUTH_SOCK",
         "DOCKER_HOST",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
         "CONTAINER_HOST",
+        "docker_config",
         "github_token",
         "ssh_auth_sock",
         "docker_host",

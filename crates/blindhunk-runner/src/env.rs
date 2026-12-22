@@ -16,7 +16,15 @@ const TOKEN_NAMES: [&str; 10] = [
     "GOOGLE_APPLICATION_CREDENTIALS",
 ];
 /// Not CI tokens, but each hands the child a way back to the host.
-const HOST_ENDPOINTS: [&str; 3] = ["SSH_AUTH_SOCK", "DOCKER_HOST", "CONTAINER_HOST"];
+const HOST_ENDPOINTS: [&str; 7] = [
+    "SSH_AUTH_SOCK",
+    "CONTAINER_HOST",
+    "DOCKER_HOST",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "DOCKER_CONFIG",
+    "DOCKER_CONTEXT",
+];
 
 /// Names are compared case-insensitively: a lowercase spelling of a secret is still a secret.
 fn is_ci_token(name: &str) -> bool {

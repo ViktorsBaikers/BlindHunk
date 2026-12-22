@@ -1569,10 +1569,7 @@ fn recovery_finds_a_process_whose_name_is_not_utf8() {
 fn recovery_keeps_an_entry_whose_process_record_cannot_be_parsed() {
     let _watchdog = watchdog();
     let (_tmp, tmp) = temp();
-    let proc_root = dir_in(&tmp, "proc");
-    for shared in ["sys", "self"] {
-        symlink(Path::new("/proc").join(shared), proc_root.join(shared)).unwrap();
-    }
+    let proc_root = fake_proc(&tmp, "proc");
     dir_in(&proc_root, "4000000");
     fs::write(proc_root.join("4000000/stat"), "no record").unwrap();
     let journal = dir_in(&tmp, "journal");
@@ -1588,4 +1585,27 @@ fn recovery_keeps_an_entry_whose_process_record_cannot_be_parsed() {
         "{:?}",
         report.warnings
     );
+}
+
+/// A journaled pid that another user now holds, unreadable as under `hidepid`, is not the run's.
+#[test]
+fn recovery_forgets_a_pid_that_another_user_reused() {
+    let _watchdog = watchdog();
+    let (_tmp, tmp) = temp();
+    let proc_root = fake_proc(&tmp, "proc");
+    // Root owns `/proc`, and its `stat` is no process record.
+    symlink("/proc", proc_root.join("4000000")).unwrap();
+    // SAFETY: no arguments and no failure mode.
+    assert_ne!(
+        unsafe { libc::geteuid() },
+        0,
+        "run this test as an ordinary user"
+    );
+    let journal = dir_in(&tmp, "journal");
+    let entry = Entry::new("run-reused", &tmp);
+    let path = entry.write(&journal, &[root((4_000_000, 1, 4_000_000))]);
+    let mut context = ctx(&tmp);
+    context.proc_root = proc_root;
+    let report = recover(&journal, &context);
+    assert!(!path.exists(), "{report:?}");
 }

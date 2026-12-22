@@ -15,7 +15,7 @@ pub enum Tier {
     Inspect,
     /// A process of this user with a sanitized environment; not containment.
     TrustedLocal,
-    /// A locked-down container without a network.
+    /// A locked-down container; only a [`PlanKind::Prepare`] plan gets a network.
     Isolated,
 }
 
@@ -165,7 +165,7 @@ pub struct DockerCli {
 /// - set `observer` (a [`crate::journal::Journal`]), or a crashed run is never recovered;
 /// - keep `temp_root` an existing absolute directory, which at `isolated` the Docker daemon sees
 ///   under the same path;
-/// - give each run that may overlap another its own `run_id` (letters, digits, `_.-`, at most 64,
+/// - give every run its own `run_id` (letters, digits, `_.-`, at most 64,
 ///   starting with a letter or digit): containers and journal entries are found by it.
 pub struct Context {
     pub parent_env: Vec<(String, String)>,

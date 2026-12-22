@@ -7,6 +7,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::SystemTime;
 
 /// A process is told apart from a later reuse of its pid by its start time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,15 +99,26 @@ pub fn read_stat(proc_root: &Path, pid: u32) -> Option<Stat> {
 /// Process ids with their records.
 type Table = Vec<(u32, Stat)>;
 
+/// A process whose record cannot be read, told apart from a later one on its pid by when its
+/// `/proc` directory was made.
+pub(crate) type Unreadable = (u32, SystemTime);
+
+/// When `/proc/<pid>` was made, if it belongs to this user. Another user's process is none of a
+/// run's, and `hidepid` makes its record unreadable.
+pub(crate) fn own_since(proc_root: &Path, pid: u32) -> Option<SystemTime> {
+    // SAFETY: no arguments and no failure mode.
+    let me = unsafe { libc::geteuid() };
+    let dir = std::fs::metadata(proc_root.join(pid.to_string())).ok()?;
+    (dir.uid() == me).then(|| dir.modified().ok()).flatten()
+}
+
 /// Every process under `proc_root`; fails when the directory cannot be read.
 pub fn list(proc_root: &Path) -> io::Result<Vec<(u32, Stat)>> {
     list_all(proc_root).map(|(table, _)| table)
 }
 
 /// `list`, with the processes of this user whose record cannot be read or parsed.
-pub(crate) fn list_all(proc_root: &Path) -> io::Result<(Table, Vec<u32>)> {
-    // SAFETY: no arguments and no failure mode.
-    let me = unsafe { libc::geteuid() };
+pub(crate) fn list_all(proc_root: &Path) -> io::Result<(Table, Vec<Unreadable>)> {
     let (mut table, mut unreadable) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(proc_root)? {
         let entry = entry?;
@@ -116,9 +128,7 @@ pub(crate) fn list_all(proc_root: &Path) -> io::Result<(Table, Vec<u32>)> {
         match record(proc_root, pid) {
             Ok(Some(stat)) => table.push((pid, stat)),
             Ok(None) => {}
-            // Another user's process is none of a run's, and `hidepid` hides it this way.
-            Err(_) if entry.path().metadata().is_ok_and(|m| m.uid() == me) => unreadable.push(pid),
-            Err(_) => {}
+            Err(_) => unreadable.extend(own_since(proc_root, pid).map(|at| (pid, at))),
         }
     }
     Ok((table, unreadable))

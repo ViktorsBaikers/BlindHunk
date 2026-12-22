@@ -68,6 +68,8 @@ fn batch() -> MutexGuard<'static, Batch> {
 
 struct Active {
     proc_root: PathBuf,
+    /// What could not be read before this run's root started.
+    before: Vec<procfs::Unreadable>,
 }
 
 impl Active {
@@ -75,6 +77,7 @@ impl Active {
         batch().count += 1;
         Self {
             proc_root: proc_root.to_path_buf(),
+            before: procfs::list_all(proc_root).map(|t| t.1).unwrap_or_default(),
         }
     }
 
@@ -405,6 +408,8 @@ struct Swarm<'a> {
     /// seen lived and died inside one gap.
     last_scan: Instant,
     max_gap: Duration,
+    /// Unreadable processes that are no evidence about this run, unless tracked.
+    before: Vec<procfs::Unreadable>,
     /// A process whose record the last scan could not read: the caps cannot be measured.
     unreadable: Option<u32>,
 }
@@ -429,6 +434,7 @@ impl<'a> Swarm<'a> {
             gone_peak: Duration::ZERO,
             last_scan: Instant::now(),
             max_gap: Duration::ZERO,
+            before: Vec::new(),
             unreadable: None,
         }
     }
@@ -443,7 +449,11 @@ impl Swarm<'_> {
             return Ok(0);
         }
         let (table, unreadable) = procfs::list_all(self.proc_root)?;
-        self.unreadable = unreadable.first().copied();
+        let tracked = |pid| self.tracked.iter().any(|id| id.pid == pid);
+        self.unreadable = unreadable
+            .iter()
+            .find(|u| !self.before.contains(u) || tracked(u.0))
+            .map(|u| u.0);
         let now = Instant::now();
         self.max_gap = self.max_gap.max(now - self.last_scan);
         self.last_scan = now;
@@ -475,7 +485,7 @@ impl Swarm<'_> {
             index += 1;
             index <= self.keep
                 || present.contains_key(&(id.pid, id.starttime))
-                || unreadable.contains(&id.pid)
+                || unreadable.iter().any(|u| u.0 == id.pid)
         });
         let new = found.len();
         for id in found {
@@ -945,6 +955,7 @@ fn supervise(
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     active.note_root(root.starttime);
     let mut live = Live::new(&child, root, &ctx.proc_root, ctx.observer.as_deref());
+    live.swarm.before.clone_from(&active.before);
     let drains = match (stdout, stderr) {
         (Some(out), Some(err)) => Drain::start(out, plan.caps.stdout)
             .and_then(|o| Drain::start(err, plan.caps.stderr).map(|e| (o, e))),
@@ -987,14 +998,17 @@ fn supervise(
                 let path = ctx.proc_root.display();
                 break Some(Stop::Unobservable(format!("cannot read {path}: {e}")));
             }
-            if let Some(pid) = live.swarm.unreadable {
-                break Some(Stop::Unobservable(unreadable(ctx, pid)));
-            }
             if let Some(observer) = live.swarm.observer {
                 observer.on_poll(tick);
             }
             if POLLED {
                 over = polled_cap(&live.swarm, scratch, &plan.caps);
+            }
+            // A measured breach outranks what could not be measured.
+            if over.is_none()
+                && let Some(pid) = live.swarm.unreadable
+            {
+                break Some(Stop::Unobservable(unreadable(ctx, pid)));
             }
         }
         std::thread::sleep(SLICE);
@@ -1204,5 +1218,25 @@ mod tests {
             "local::tests::last_out_sweep_kills_an_unseen_setsid_orphan",
             None,
         );
+    }
+
+    /// DEC-042: a tracked process is kept and counted, even one listed as unreadable before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tracked_process_that_cannot_be_read_is_never_dropped() {
+        let proc_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(proc_root.path().join("4000000")).unwrap();
+        std::fs::write(proc_root.path().join("4000000/stat"), "no record").unwrap();
+        let id = Identity {
+            pid: 4_000_000,
+            starttime: 1,
+            pgid: 4_000_000,
+            session: 4_000_000,
+        };
+        let mut swarm = Swarm::new(proc_root.path(), vec![id], 0, None);
+        swarm.before = procfs::list_all(proc_root.path()).unwrap().1;
+        swarm.scan().unwrap();
+        assert_eq!(swarm.unreadable, Some(4_000_000));
+        assert_eq!(swarm.tracked.len(), 1);
     }
 }

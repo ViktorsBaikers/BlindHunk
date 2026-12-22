@@ -815,6 +815,73 @@ mod linux {
         assert!(empty_dir(&root));
     }
 
+    /// `Blind`, with the unparsable record in `/proc` before the run starts and, when `reused`,
+    /// a new one on the same pid once the root is up.
+    struct Known {
+        blind: Blind,
+        reused: bool,
+    }
+
+    impl RunObserver for Known {
+        fn on_start(&self, _: &blindhunk_runner::outcome::Start) -> io::Result<()> {
+            let dir = &self.blind.0;
+            std::os::unix::fs::symlink("/proc", dir.join("next"))?;
+            std::fs::rename(dir.join("next"), dir.join("proc"))
+        }
+
+        fn on_root(&self, pid: u32, starttime: u64, pgid: u32) -> io::Result<()> {
+            if self.reused {
+                let record = self.blind.0.join("fake/4000000");
+                std::fs::remove_dir_all(&record)?;
+                std::fs::create_dir(&record)?;
+                std::fs::write(record.join("stat"), "no record")?;
+            }
+            self.blind.on_root(pid, starttime, pgid)
+        }
+    }
+
+    /// DEC-042: what was unreadable before the root started is not the run's evidence; a later
+    /// process on the same pid is.
+    #[test]
+    fn a_process_unreadable_before_the_run_does_not_blind_it() {
+        let _watchdog = support::watchdog();
+        for reused in [false, true] {
+            let (tmp, root) = temp_root();
+            std::fs::create_dir_all(tmp.path().join("fake/4000000")).unwrap();
+            std::fs::write(tmp.path().join("fake/4000000/stat"), "no record").unwrap();
+            std::os::unix::fs::symlink("fake", tmp.path().join("proc")).unwrap();
+            let mut ctx = context(&root, Vec::new());
+            ctx.proc_root = tmp.path().join("proc");
+            ctx.observer = Some(Arc::new(Known {
+                blind: Blind(tmp.path().into()),
+                reused,
+            }));
+            let r = execute(&sh("sleep 0.5"), &ctx);
+            let blinded = matches!(&r.termination, Termination::BudgetUnobservable(_));
+            assert_eq!(blinded, reused, "{:?}", r.termination);
+            assert!(reused || r.termination == Termination::Exited(0));
+        }
+    }
+
+    /// A cap measured in the tick that found the unreadable record is the outcome.
+    #[test]
+    fn a_measured_cap_wins_over_an_unreadable_record() {
+        let _watchdog = support::watchdog();
+        let (tmp, root) = temp_root();
+        let _sweep = Sweep::new(31);
+        std::fs::create_dir_all(tmp.path().join("fake/4000000")).unwrap();
+        std::fs::write(tmp.path().join("fake/4000000/stat"), "no record").unwrap();
+        std::os::unix::fs::symlink("/proc", tmp.path().join("proc")).unwrap();
+        let mut ctx = context(&root, Vec::new());
+        ctx.proc_root = tmp.path().join("proc");
+        ctx.observer = Some(Arc::new(Blind(tmp.path().into())));
+        let mut p = sh(&format!("exec sleep {}", mark(31)));
+        p.caps.processes = 0;
+        p.caps.wall_time = Duration::from_secs(4);
+        let r = execute(&p, &ctx);
+        assert_eq!(r.termination, Termination::CapExceeded(Cap::Processes));
+    }
+
     /// Takes the run's stdout for itself, out of the run's reach.
     #[derive(Default)]
     struct Holder(Mutex<Option<std::fs::File>>);

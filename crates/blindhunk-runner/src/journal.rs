@@ -409,7 +409,7 @@ fn kill_matched(proc_root: &Path, records: &[Record]) -> (bool, Option<String>) 
                 pgid,
                 session: 0,
             }),
-            Err(_) if ours(pid) => blind = Some(pid),
+            Err(_) if ours(pid) && procfs::own_since(proc_root, pid).is_some() => blind = Some(pid),
             _ => {}
         }
     }
