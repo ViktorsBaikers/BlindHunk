@@ -265,11 +265,26 @@ fn canonical(path: &Path) -> Result<PathBuf, SnapshotError> {
     })
 }
 
+/// Whether git reads part of `spec` as a path (`<rev>:<path>`, `:<path>`, `:/text`): it holds a
+/// `:` outside braces, counted as git counts them.
+pub fn names_a_path(spec: &str) -> bool {
+    let mut depth = 0usize;
+    spec.bytes().any(|b| {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        b == b':' && depth == 0
+    })
+}
+
 /// The commit `spec` names, or the refusal that says why it does not: a shallow clone may simply
 /// lack it.
 fn commit_of(git: &Git, spec: &str) -> Result<String, SnapshotError> {
-    // `:/text^{commit}` searches for the text with that suffix: never what was asked.
-    if spec.starts_with(":/") {
+    // Refused unasked: `^x` excludes, `<rev>:<path>` names something inside a revision (`./` even
+    // from the directory git runs in), and `:/text` searches whatever refs a clone happens to have.
+    if spec.starts_with('^') || names_a_path(spec) {
         return Err(Refusal::InvalidRevision(spec.to_owned()).into());
     }
     // A search through history answers with what is there, and a shallow clone lacks some.
@@ -278,10 +293,7 @@ fn commit_of(git: &Git, spec: &str) -> Result<String, SnapshotError> {
     }
     match git.rev_parse_commit(spec)? {
         Some(commit) => Ok(commit),
-        // What a shallow clone lacks is not found; `^x` is found, and excludes.
-        None if !spec.starts_with('^') && git.is_shallow()? => {
-            Err(Refusal::ShallowHistory(spec.to_owned()).into())
-        }
+        None if git.is_shallow()? => Err(Refusal::ShallowHistory(spec.to_owned()).into()),
         None => Err(Refusal::InvalidRevision(spec.to_owned()).into()),
     }
 }

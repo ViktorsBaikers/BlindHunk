@@ -7,7 +7,7 @@ use std::path::Path;
 use blindhunk_repo::classify::Class;
 use blindhunk_repo::git::{DotGitFault, Git, GitError};
 use blindhunk_repo::record::{ComparisonReason, SelectionMode, SnapshotRecord};
-use blindhunk_repo::snapshot::{self, Query, Refusal, Selection, SnapshotError};
+use blindhunk_repo::snapshot::{self, Query, Refusal, Selection, SnapshotError, names_a_path};
 use blindhunk_repo::store::{Location, Store, StoreError};
 use serde::Serialize;
 use serde_json::json;
@@ -23,6 +23,9 @@ impl From<Refusal> for CliError {
             ),
             Refusal::InvalidRevision(rev) if rev.starts_with(":/") => Some(
                 "search from a revision instead, as `<revision>^{/text}` (`HEAD^{/text}`), then rerun `blindhunk snapshot`",
+            ),
+            Refusal::InvalidRevision(rev) if names_a_path(rev) => Some(
+                "give the revision alone, without `:<path>` (`--paths <path>` limits the result to it), then rerun `blindhunk snapshot`",
             ),
             // The list it names is empty: say what fills it.
             Refusal::UnknownTaskStart { known, .. } if known.is_empty() => Some(
@@ -98,11 +101,15 @@ fn git_remedy(e: &GitError) -> Option<&'static str> {
             }
             DotGitFault::Inside => "run `blindhunk snapshot` on a directory of the work tree",
             DotGitFault::Other => {
-                "check that the file the message names (a regular file, not a link) is readable, and that a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree` (if it names nothing, run, from outside the repository, `git config --file <config> --unset core.worktree`), and run `git fsck`; an extension git does not know needs a newer git; then rerun `blindhunk snapshot`"
+                "check that what the message names is readable and, if it is a file, a regular one and not a link; a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree` (if it names nothing, run, from outside the repository, `git config --file <config> --unset core.worktree`), and run `git fsck`; an extension git does not know needs a newer git; then rerun `blindhunk snapshot`"
             }
         }),
-        GitError::Repository(_) => Some(
-            "`git fsck` reports such damage; compare commits that do not hold it, then rerun `blindhunk snapshot`",
+        // HEAD's tree is read whatever is compared, so a HEAD that holds the path has to move.
+        GitError::Repeated { tree: Some(_), .. } => Some(
+            "`git fsck` reports such a tree; compare commits that do not hold it. If HEAD holds it, run `git branch <new> <commit>` for a commit that does not, then `git symbolic-ref HEAD refs/heads/<new>` (files and staged changes stay), then rerun `blindhunk snapshot`",
+        ),
+        GitError::Repeated { tree: None, .. } => Some(
+            "keep a copy of the index (`cp \"$(git rev-parse --git-path index)\" <copy>`), then run `git reset -- <path>` for that path from the top of the work tree: what is staged for it goes back to HEAD's version, other staged changes and all files stay; stage it again with `git add <path>`, then rerun `blindhunk snapshot`",
         ),
         // A commit cannot be edited: only what it names can come back.
         GitError::ParentNotACommit { .. } => Some(

@@ -1109,20 +1109,95 @@ fn a_revision_that_excludes_is_invalid() {
     // More history would not make an exclusion a commit.
     let clone = f.repo.tmp.path().join("clone");
     clone_of(&f.repo, &clone, &["--depth", "1"]);
-    let e = refused(&["--base", "^HEAD"], &clone, f.home.path());
-    assert_eq!(e["code"], "invalid_revision", "{e}");
+    for spec in ["^HEAD", "^HEAD^{/a}", "HEAD:docs"] {
+        let e = refused(&["--base", spec], &clone, f.home.path());
+        assert_eq!(e["code"], "invalid_revision", "{spec}: {e}");
+    }
 }
 
-/// In `<rev>:<path>` git reads a suffix as part of the path: the text is resolved as it stands.
 #[test]
-fn a_revision_is_never_completed_into_another_name() {
+fn a_revision_past_the_reflog_is_invalid() {
+    let f = fixture();
+    for args in [
+        &["--base", "HEAD@{99}"][..],
+        &["--base", "HEAD", "--head", "HEAD@{99}"][..],
+        &["--commit", "HEAD@{99}"][..],
+    ] {
+        let e = refused(args, &f.repo.dir, f.home.path());
+        assert_eq!(e["code"], "invalid_revision", "{args:?}: {e}");
+    }
+}
+
+#[test]
+fn an_annotated_tag_stands_for_the_commit_it_tags() {
+    let f = fixture();
+    f.repo.git(&["tag", "-a", "-m", "t", "v1", &f.b]);
+    for (args, side) in [(["--base", "v1"], "base"), (["--commit", "v1"], "head")] {
+        let v = ok_json_env(&args, &f.repo.dir, f.home.path());
+        assert_eq!(v["selection"][side]["commit"], f.b, "{v}");
+    }
+}
+
+/// The silent exit 128 that means "no such revision" is the first step's alone.
+#[test]
+fn a_failed_peel_is_not_an_unknown_revision() {
+    let f = fixture();
+    let stub = git_except(&format!("*'{}^{{commit}}'", f.a), "exit 128");
+    let out = run_blindhunk_env(
+        &["snapshot", "--json", "--base", &f.a],
+        &f.repo.dir,
+        &[("BLINDHUNK_HOME", f.home.path()), ("PATH", stub.path())],
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(e["error"]["code"], "git_failed", "{e}");
+}
+
+#[test]
+fn a_reflog_date_is_read_in_the_callers_time_zone() {
+    let r = GitRepo::new();
+    let commit_at = |time: &str, text: &str| {
+        r.write("a.txt", text);
+        r.git(&["add", "-A"]);
+        let out = r
+            .command()
+            .env("GIT_COMMITTER_DATE", time)
+            .args(["commit", "-q", "-m", text])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        r.git(&["rev-parse", "HEAD"])
+    };
+    let first = commit_at("2023-11-14T12:00:00Z", "one");
+    let second = commit_at("2023-11-15T00:00:00Z", "two");
+    let home = tempfile::tempdir().unwrap();
+    let args = ["snapshot", "--json", "--base", "main@{2023-11-15 07:00:00}"];
+    // 07:00 is after the second commit in UTC, and before it twelve hours to the east.
+    for (zone, expected) in [("UTC0", &second), ("XXX-12", &first)] {
+        let env = [("BLINDHUNK_HOME", home.path()), ("TZ", Path::new(zone))];
+        let out = run_blindhunk_env(&args, &r.dir, &env);
+        assert_eq!(out.status.code(), Some(0), "{zone}: {out:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["selection"]["base"]["commit"], *expected, "{zone}: {v}");
+    }
+}
+
+/// `<rev>:<path>` names something inside a revision, whatever the trees hold: never a revision.
+#[test]
+fn a_revision_that_names_a_path_is_invalid() {
     let r = GitRepo::new();
     r.write("dir/a", "a\n");
     r.write("dir^{commit}/b", "b\n");
-    let first = r.commit_all("first");
+    r.write("d/f", "f\n");
+    let first = r.commit_all("fix: x");
     r.write("dir/a", "changed\n");
     let second = r.commit_all("second");
-    for (name, id) in [("sub", &first), ("sub^{commit}", &second)] {
+    let links = [
+        ("sub", &first),
+        ("sub^{commit}", &second),
+        ("d/sub", &second),
+    ];
+    for (name, id) in links {
         let entry = format!("160000,{id},{name}");
         r.git(&["update-index", "--add", "--cacheinfo", &entry]);
     }
@@ -1137,23 +1212,19 @@ fn a_revision_is_never_completed_into_another_name() {
             vec!["--base", spec, "--merge-base"],
         ]
     };
-    for spec in ["HEAD:dir", ":dir"] {
+    for spec in ["HEAD:dir", ":dir", "HEAD:sub", ":sub"] {
         for args in selections(spec) {
             let e = refused(&args, &r.dir, home.path());
             assert_eq!(e["code"], "invalid_revision", "{args:?}: {e}");
+            assert!(remedy_of(&e).contains("the revision alone"), "{e}");
         }
     }
-    // A gitlink stands for the commit it names, never for the one of the entry beside it.
-    for spec in ["HEAD:sub", ":sub"] {
-        for args in selections(spec) {
-            let v = ok_json_env(&args, &r.dir, home.path());
-            let side = match args.contains(&"--head") || args[0] == "--commit" {
-                true => "head",
-                false => "base",
-            };
-            assert_eq!(v["selection"][side]["commit"], first, "{args:?}: {v}");
-        }
-    }
+    // Git reads `./` from the directory it runs in, not from the one asked about.
+    let e = refused(&["--base", "HEAD:./sub"], &r.path("d"), home.path());
+    assert_eq!(e["code"], "invalid_revision", "{e}");
+    // A colon inside braces is part of the revision.
+    let v = ok_json_env(&["--base", "HEAD^{/fix: x}"], &r.dir, home.path());
+    assert_eq!(v["selection"]["base"]["commit"], first, "{v}");
 }
 
 #[test]
@@ -1231,15 +1302,72 @@ fn a_tree_that_holds_a_path_twice_is_refused() {
             );
             assert!(remedy_of(&e).contains("git fsck"), "{e}");
         }
+        // HEAD's tree is read whatever is compared: a HEAD that holds the path refuses everything.
+        let clean = id("main");
+        r.git(&["update-ref", "--no-deref", "HEAD", &commit]);
+        for args in [
+            &[][..],
+            &["--staged"][..],
+            &["--base", &clean, "--head", &clean][..],
+        ] {
+            let e = refused(args, &r.dir, home.path());
+            assert_eq!(e["code"], "git_failed", "{args:?}: {e}");
+            let remedy = remedy_of(&e);
+            assert!(
+                remedy.contains("`git branch <new> <commit>`")
+                    && remedy.contains("`git symbolic-ref HEAD refs/heads/<new>`"),
+                "{e}"
+            );
+        }
+        // The remedy, followed.
+        r.git(&["branch", "-f", "safe", &clean]);
+        r.git(&["symbolic-ref", "HEAD", "refs/heads/safe"]);
+        ok_json_env(&[], &r.dir, home.path());
+        r.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
     }
 }
 
 #[test]
+fn an_index_that_holds_a_path_twice_is_refused() {
+    let r = GitRepo::new();
+    r.write("a", "one\n");
+    r.commit_all("base");
+    r.write("b", "two\n");
+    r.git(&["add", "b"]);
+    // Renaming the second entry in place leaves two of `a`; git does not check the checksum.
+    let index = r.path(".git/index");
+    let mut bytes = fs::read(&index).unwrap();
+    let at = bytes.windows(4).position(|w| w == [0, 1, b'b', 0]).unwrap();
+    bytes[at + 2] = b'a';
+    let end = bytes.len() - 20;
+    bytes[end..].fill(0);
+    fs::write(&index, &bytes).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for args in [&[][..], &["--staged"][..]] {
+        let e = refused(args, &r.dir, home.path());
+        assert_eq!(e["code"], "git_failed", "{args:?}: {e}");
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains("the index holds `a` twice"), "{e}");
+        let remedy = remedy_of(&e);
+        assert!(
+            remedy.contains("git rev-parse --git-path index")
+                && remedy.contains("`git reset -- <path>`"),
+            "{e}"
+        );
+    }
+    // The remedy, followed.
+    fs::copy(&index, r.tmp.path().join("index.saved")).unwrap();
+    r.git(&["reset", "-q", "--", "a"]);
+    ok_json_env(&["--staged"], &r.dir, home.path());
+}
+
+#[test]
 fn the_requested_path_is_resolved_once() {
-    let [a, b] = [(); 2].map(|()| {
+    let [a, b] = ["a.txt", "b.txt"].map(|name| {
         let r = GitRepo::new();
-        r.write("a.txt", "a\n");
+        r.write(name, "a\n");
         r.commit_all("base");
+        r.write(name, "dirty\n");
         r
     });
     let link = a.tmp.path().join("link");
@@ -1258,6 +1386,8 @@ fn the_requested_path_is_resolved_once() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     let first = ok_json_env(&[], &a.dir, home.path());
     assert_eq!(v["root"], first["root"], "{v}");
+    assert_eq!(v["entries"], first["entries"], "{v}");
+    assert_eq!(v["entries"][0]["path"], "a.txt", "{v}");
 }
 
 /// Git would peel a tag and list a tree: neither is the parent a commit is compared with.
@@ -1490,6 +1620,7 @@ fn a_head_lookup_cut_off_by_a_signal_is_not_a_damaged_head() {
     let home = tempfile::tempdir().unwrap();
     for lookup in [
         "*'--end-of-options HEAD'",
+        "*'^{commit}'",
         "*symbolic-ref*",
         "*--resolve-git-dir*",
         "*--show-toplevel*",

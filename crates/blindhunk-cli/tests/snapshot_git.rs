@@ -665,6 +665,7 @@ fn a_pointer_file_that_cannot_be_read_is_named() {
         }
         let out = snapshot_within_limit(&r.dir, &[]);
         assert_eq!(out.status.code(), Some(3), "{name}: {out:?}");
+        assert!(out.stdout.is_empty(), "{name}: {out:?}");
         let e = error_of(&out);
         assert_eq!(e["code"], "git_failed", "{name}: {e}");
         let message = e["message"].as_str().unwrap();
@@ -674,7 +675,7 @@ fn a_pointer_file_that_cannot_be_read_is_named() {
             assert!(message.contains("Permission denied"), "{e}");
         }
         let first =
-            "check that the file the message names (a regular file, not a link) is readable";
+            "check that what the message names is readable and, if it is a file, a regular one";
         assert!(e["remedy"].as_str().unwrap().starts_with(first), "{e}");
     }
 }

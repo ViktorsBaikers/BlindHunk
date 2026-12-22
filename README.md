@@ -94,14 +94,20 @@ Options that exclude each other exit 3 `conflicting_arguments`. Outside a Git wo
 (`--paths` still filters). The other selections need Git: outside a work tree they exit 3 `invalid_argument`, and
 without git 2.44 or newer they exit 3 `git_failed` with a message that names the selection.
 
-A skip-worktree file that is on disk is read from disk; its index entry counts only when the file is absent. Parents
-are as git reads them from the commits themselves: grafts, replace refs and the commit graph are ignored. The first
-parent that `--commit` compares with must be a commit (not a tag, a tree or a missing object), else it exits 3
-`git_failed`; no other parent is checked. In a shallow clone these exit 3 `shallow_history`: a first parent that does
-not resolve to a commit, held or not; a missing merge base; a merge base that is neither of the two compared commits and
-could have a better one hidden beyond the cut; and a revision that searches history (`^{/text}`). `:/text` exits 3
-`invalid_revision` in every clone; name the search as `<revision>^{/text}`. `core.ignoreCase` has no effect where the
-file system tells case apart.
+A skip-worktree file that is on disk is read from disk; its index entry counts only when the file is absent. Parents are
+as git reads them from the commits themselves: grafts, replace refs and the commit graph are ignored. The first parent
+that `--commit` compares with must be a commit (not a tag, a tree or a missing object), else it exits 3 `git_failed`; no
+other parent is checked. `core.ignoreCase` has no effect where the file system tells case apart.
+
+A text that starts with `^` or holds a `:` outside braces (`HEAD:dir`, `:path`, `:/text`) is not a revision: it exits 3
+`invalid_revision` in every clone. To search history, use `<revision>^{/text}`. `@{push}` and short IDs follow the
+repository's configuration, with `core.disambiguate=committish`, never the user's global one; `<ref>@{<date>}` is read
+in the caller's `TZ`.
+
+In a shallow clone these exit 3 `shallow_history`: a first parent that does not resolve to a commit, held or not; any
+revision that does not resolve (the forms above excepted); a revision that searches history (`^{/text}`); a missing
+merge base; and a merge base that is neither of the two compared commits and could have a better one hidden beyond the
+cut.
 
 HEAD counts as unborn only when the branch it names does not exist; a branch ref that is damaged, or that names a
 missing or unreadable commit, exits 3 `invalid_revision`.
@@ -160,14 +166,14 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `invalid_replay` | 3 | The `--replay` file is unreadable, over 16 MiB, not JSON, `schema_version` is not 1, or it is not a report v1 |
 | `output_exists` | 3 | The `--output` path already exists (even as a dangling symlink); its bytes stay unchanged |
 | `io_error` | 3 | Writing the report failed (missing directory, permissions, closed disk), or the `snapshot` PATH cannot be read |
-| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit (`:/text` and `^<revision>` never do), or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said, when it said anything) |
+| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit (a text with a leading `^` or a `:` outside braces never does), or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said, when it said anything) |
 | `missing_merge_base` | 3 | `snapshot --merge-base` found no common ancestor of the two revisions |
 | `shallow_history` | 3 | The clone is shallow and a revision, parent or merge base is missing or cannot be proven, or a revision searches history |
 | `unknown_task_start` | 3 | `snapshot --task-start` names an ID that was never captured for this worktree |
 | `ambiguous_root` | 3 | A root alias matches more than one stored root; `details.root_ids` lists them |
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait; retryable |
-| `git_failed` | 3 | A `git` run of `snapshot` timed out (120 s), was killed, failed or broke the plumbing output format; git does not accept the `.git` found (a damaged `HEAD` file included), it is unreadable or a link to a `.git` file, or the request is inside it; a commit's first parent is not a commit; a tree holds one path twice; the checkout belongs to another user; the work tree root is not the directory that holds `.git`; or a revision or task start selection found no git 2.44 or newer. Other selections without it (older git would lazily fetch from a partial-clone remote) are not an error: exit 2, `comparison.reason` `git unavailable` |
+| `git_failed` | 3 | A `git` run of `snapshot` timed out (120 s), was killed, failed or broke the plumbing output format; git does not accept the `.git` found (a damaged `HEAD` file included), it is unreadable or a link to a `.git` file, or the request is inside it; a commit's first parent is not a commit; a tree or the index holds one path twice; the checkout belongs to another user; the work tree root is not the directory that holds `.git`; or a revision or task start selection found no git 2.44 or newer. Other selections without it (older git would lazily fetch from a partial-clone remote) are not an error: exit 2, `comparison.reason` `git unavailable` |
 | `tier_not_applicable` | 3 | `--tier` with the native runtime: ``add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo`` |
 
 ## Local store

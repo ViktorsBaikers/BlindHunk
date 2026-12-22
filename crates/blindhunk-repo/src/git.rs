@@ -2,8 +2,9 @@
 //!
 //! Only plumbing that never refreshes the index, applies a filter, textconv or external diff, or
 //! runs a hook: no `status`, `diff`, `diff-index`, `diff-files` and no `cat-file --filters`. The
-//! environment is cleared, global and system config are disabled, fsmonitor is forced off and
-//! `core.hooksPath` points at a private empty directory. Revisions always follow `--end-of-options`.
+//! environment is cleared but for `PATH` and `TZ`, global and system config are disabled, fsmonitor
+//! is forced off and `core.hooksPath` points at a private empty directory. Revisions always follow
+//! `--end-of-options`.
 
 use crate::record::Mode;
 use std::collections::HashSet;
@@ -45,6 +46,11 @@ pub enum GitError {
     TimedOut(String),
     /// Something in the repository cannot be read, or is not what it has to be.
     Repository(String),
+    /// A tree, or without one the index, holds a path twice (at one stage).
+    Repeated {
+        tree: Option<String>,
+        path: Vec<u8>,
+    },
     /// The first parent a commit names does not resolve to itself as a commit.
     ParentNotACommit {
         commit: String,
@@ -83,6 +89,13 @@ impl fmt::Display for GitError {
             }
             Self::TimedOut(args) => write!(f, "git timed out after 120 s: {args}"),
             Self::Repository(why) => f.write_str(why),
+            Self::Repeated { tree, path } => {
+                match tree {
+                    Some(tree) => write!(f, "the tree of `{tree}`")?,
+                    None => f.write_str("the index")?,
+                }
+                write!(f, " holds `{}` twice", String::from_utf8_lossy(path))
+            }
             Self::ParentNotACommit { commit, parent } => write!(
                 f,
                 "commit {commit} names {parent} as its parent, which is not a commit in this \
@@ -679,6 +692,8 @@ impl Git {
             // Parents come from the commit objects only: no grafts, and no commit-graph below.
             ("GIT_GRAFT_FILE", "/dev/null"),
         ]);
+        // `<ref>@{<date>}` means what it means in the caller's shell.
+        cmd.envs(std::env::var_os("TZ").map(|tz| ("TZ", tz)));
         if let Some(checked) = self.checked.get() {
             cmd.env("GIT_DIR", &checked.git_dir)
                 .env("GIT_WORK_TREE", &checked.work_tree);
@@ -857,28 +872,34 @@ impl Git {
     }
 
     /// The commit `rev` names, or `None` when it does not resolve to one. `rev` is resolved as it
-    /// stands, then peeled: in `<rev>:<path>` a suffix would be part of the path.
+    /// stands, then peeled: glued on, a suffix can become part of the text (a date, a path).
     pub fn rev_parse_commit(&self, rev: &str) -> Result<Option<String>, GitError> {
-        let resolve = |rev: &str| {
-            let args = rev_verify_args(rev);
-            self.verify(self.command(&args), &args)
-        };
-        match resolve(rev)? {
-            // `^x` is answered `^<id>`: what to leave out, not an object.
+        let args = rev_verify_args(rev);
+        let out = self.run_command(self.command(&args), &args, b"")?;
+        // Past the end of a reflog (`HEAD@{99}`) git exits 128 without a word.
+        if out.status.code() == Some(128) && out.stdout.is_empty() && out.stderr.is_empty() {
+            return Ok(None);
+        }
+        match Self::printed_id(&args, &out)? {
+            // Only a plain object ID is peeled.
             Some(id) if id.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                resolve(&format!("{id}^{{commit}}"))
+                let args = rev_verify_args(&format!("{id}^{{commit}}"));
+                self.verify(self.command(&args), &args)
             }
             _ => Ok(None),
         }
     }
 
-    /// The ID a `rev-parse --verify --quiet` prints, `None` on its exit 1.
     fn verify(&self, cmd: Command, args: &[String]) -> Result<Option<String>, GitError> {
-        let out = self.run_command(cmd, args, b"")?;
+        Self::printed_id(args, &self.run_command(cmd, args, b"")?)
+    }
+
+    /// The ID a `rev-parse --verify --quiet` prints, `None` on its exit 1.
+    fn printed_id(args: &[String], out: &Output) -> Result<Option<String>, GitError> {
         match out.status.code() {
             Some(0) => Ok(Some(text(out.stdout.trim_ascii())?.to_owned())),
             Some(1) => Ok(None),
-            _ => Err(Self::failed(args, &out)),
+            _ => Err(Self::failed(args, out)),
         }
     }
 
@@ -963,10 +984,8 @@ impl Git {
                 let path = safe_path(&rec[tab + 1..])?;
                 // Git shows the first of a repeated name, a record would keep the last.
                 if !seen.insert(path.clone()) {
-                    return Err(GitError::Repository(format!(
-                        "the tree of `{tree_ish}` holds `{}` twice",
-                        String::from_utf8_lossy(&path)
-                    )));
+                    let tree = Some(tree_ish.to_owned());
+                    return Err(GitError::Repeated { tree, path });
                 }
                 Ok(TreeEntry {
                     mode: parse_mode(mode)?,
@@ -980,6 +999,7 @@ impl Git {
     /// Index entries, one per stage (a conflicted path has stages 1 to 3).
     pub fn ls_files_stage(&self) -> Result<Vec<IndexEntry>, GitError> {
         let out = self.ok(&["ls-files", "-s", "-z"], b"")?;
+        let mut seen = HashSet::new();
         records(&out)?
             .into_iter()
             .map(|rec| {
@@ -992,13 +1012,19 @@ impl Git {
                 else {
                     return Err(protocol("short ls-files header"));
                 };
+                let stage = stage
+                    .parse()
+                    .map_err(|_| protocol("bad index stage number"))?;
+                let path = safe_path(&rec[tab + 1..])?;
+                // As in a tree: git and the record would not show the same one.
+                if !seen.insert((path.clone(), stage)) {
+                    return Err(GitError::Repeated { tree: None, path });
+                }
                 Ok(IndexEntry {
                     mode: parse_mode(mode)?,
                     oid: oid.to_owned(),
-                    stage: stage
-                        .parse()
-                        .map_err(|_| protocol("bad index stage number"))?,
-                    path: safe_path(&rec[tab + 1..])?,
+                    stage,
+                    path,
                 })
             })
             .collect()
