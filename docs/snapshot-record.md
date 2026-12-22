@@ -77,11 +77,14 @@ A revision that starts with `^` or holds a `:` outside the braces of `@{…}` an
 `:/text`) is `invalid_revision` in every clone, and git is not asked; a `:` after any other `{` counts as outside, because
 git versions differ there. Git resolves every other one with the repository's configuration and
 `core.disambiguate=committish`, never with the user's global configuration (`@{push}`, short IDs). A revision that
-resolves is asked about once more, with `core.warnAmbiguousRefs=true`: whatever git then writes to stderr (a name that is
-both a tag and a branch, a date before the start of the reflog) makes it `invalid_revision`, with git's words. A full
-object ID is not asked about. Git gets the caller's character type (`LC_CTYPE`, from `LC_ALL`, `LC_CTYPE` or `LANG`), so
-`^{/text}` matches as in the shell, and `TZ` with `TZDIR` (`<ref>@{<date>}`). `LC_MESSAGES` is `C`, and `HOME` is not
-passed, so `~` in the repository's configuration does not expand.
+resolves is asked about once more, with `core.warnAmbiguousRefs=true`: whatever git then writes to stderr makes it
+`invalid_revision`, with git's words. That covers a name that is both a tag and a branch (the full ref name works) and a
+date before the start of the reflog (only a commit ID does); a short hex name that is also the start of an object ID, and
+`HEAD@{<n>}` after a branch rename, can be refused too. Only a full object ID alone is not asked about. An entry past the
+reflog with a suffix (`HEAD@{99}^`) is `git_failed`. Git gets the caller's character type (`LC_CTYPE`, from `LC_ALL`,
+`LC_CTYPE` or `LANG`, found through `LOCPATH` or `LOCALE_ARCHIVE`), so `^{/text}` matches as in the shell, and `TZ` with
+`TZDIR` (`<ref>@{<date>}`). `LC_MESSAGES` is `C`, and `HOME` is not passed, so a `~` path in the repository's
+configuration makes git fail (an `includeIf` condition with one does not match): write the whole path.
 
 In a shallow clone, these are refused with `shallow_history`: a first parent that does not resolve to a commit, held or
 not; any revision that does not resolve (the forms above excepted); a revision that searches history (`^{/text}`); a
@@ -145,6 +148,10 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
 - In a shallow clone an abbreviated ID (also in `name-n-g<id>`) can be unique although the full history has another
   match, and a name can be a branch where the full clone also has a tag of that name.
 - `:/text` does not resolve; use `^{/text}`.
+- Git takes a ref before it reads a text as an abbreviated ID or as `git describe` output, and does not always warn:
+  where others can push tags, give a full commit ID.
+- A `blindhunk` that is killed outright does not end a git it started; that git ends by itself unless a file of the
+  repository blocks it.
 - Started from inside a linked `.git` directory without a path that shows it, or given a path that reaches into one
   through another link, the request is a plain directory or the work tree around it: the system reports only the link's
   target.

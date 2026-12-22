@@ -2,9 +2,9 @@
 //!
 //! Only plumbing that never refreshes the index, applies a filter, textconv or external diff, or
 //! runs a hook: no `status`, `diff`, `diff-index`, `diff-files` and no `cat-file --filters`. The
-//! environment is cleared but for `PATH`, the character type and the time zone, global and system
-//! config are disabled, fsmonitor is forced off and `core.hooksPath` points at a private empty
-//! directory. Revisions always follow `--end-of-options`.
+//! environment is cleared but for `PATH`, the character type, the time zone and where their files
+//! are, global and system config are disabled, fsmonitor is forced off and `core.hooksPath` points
+//! at a private empty directory. Revisions always follow `--end-of-options`.
 
 use crate::record::Mode;
 use std::collections::HashSet;
@@ -693,14 +693,14 @@ impl Git {
             // Parents come from the commit objects only: no grafts, and no commit-graph below.
             ("GIT_GRAFT_FILE", "/dev/null"),
         ]);
-        // As in the caller's shell: `^{/…}` matches by the character type, and `<ref>@{<date>}` is
-        // read in the time zone.
+        // As in the caller's shell: `^{/…}` matches by the character type, `<ref>@{<date>}` is read
+        // in the time zone, and both are found where the last three say.
         let character_type = ["LC_ALL", "LC_CTYPE", "LANG"]
             .iter()
             .find_map(|n| std::env::var_os(n).filter(|v| !v.is_empty()));
         cmd.envs(character_type.map(|v| ("LC_CTYPE", v)));
         cmd.envs(
-            ["TZ", "TZDIR"]
+            ["TZ", "TZDIR", "LOCPATH", "LOCALE_ARCHIVE"]
                 .map(|n| std::env::var_os(n).map(|v| (n, v)))
                 .into_iter()
                 .flatten(),
@@ -914,15 +914,11 @@ impl Git {
         ];
         let args = args_with_revisions(&fixed, &[rev]);
         let out = self.run(&args, b"")?;
-        if !out.stderr.is_empty() {
-            let said = String::from_utf8_lossy(&out.stderr);
-            return Ok(Some(said.trim_end().to_owned()));
+        if !out.status.success() {
+            return Err(Self::failed(&args, &out));
         }
-        if out.status.success() {
-            Ok(None)
-        } else {
-            Err(Self::failed(&args, &out))
-        }
+        let said = || String::from_utf8_lossy(&out.stderr).trim_end().to_owned();
+        Ok((!out.stderr.is_empty()).then(said))
     }
 
     fn verify(&self, cmd: Command, args: &[String]) -> Result<Option<String>, GitError> {

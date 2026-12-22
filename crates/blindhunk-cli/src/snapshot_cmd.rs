@@ -112,7 +112,7 @@ fn git_remedy(e: &GitError) -> Option<&'static str> {
             "`git fsck` reports such a tree; compare commits that do not hold it. If HEAD holds it: name a detached HEAD first (`git branch <keep> HEAD`), then run `git branch <new> <commit>` for a commit that does not and `git symbolic-ref HEAD refs/heads/<new>` (files and staged changes stay, and HEAD is then on `<new>`), then rerun `blindhunk snapshot`",
         ),
         GitError::Repeated { tree: None, .. } => Some(
-            "keep a copy of the index (`cp \"$(git rev-parse --git-path index)\" <copy>`), then run `git --literal-pathspecs reset -- '<path>'` for that path from the top of the work tree: what is staged for it goes back to HEAD's version, other staged changes and all files stay; stage it again with `git --literal-pathspecs add '<path>'`, then rerun `blindhunk snapshot`",
+            "keep a copy of the index (`cp \"$(git rev-parse --git-path index)\" <copy>`), then run `git -c core.fsmonitor=false --literal-pathspecs reset -- '<path>'` for that path from the top of the work tree (write a `'` of the path as `'\\''`): what is staged for it goes back to HEAD's version, other staged changes and all files stay; stage it again with `git -c core.fsmonitor=false --literal-pathspecs add -- '<path>'`, then rerun `blindhunk snapshot`",
         ),
         // A commit cannot be edited: only what it names can come back.
         GitError::ParentNotACommit { .. } => Some(

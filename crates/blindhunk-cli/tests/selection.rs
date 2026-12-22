@@ -1149,6 +1149,11 @@ fn a_revision_git_warns_about_is_refused() {
         f.repo
             .git(&["update-ref", &format!("refs/heads/{id}"), &f.b]);
     }
+    // Hex, and too short to be a full ID.
+    f.repo.git(&["tag", "cafe", &f.a]);
+    f.repo.git(&["branch", "cafe", &f.b]);
+    let e = refused(&["--base", "cafe"], &f.repo.dir, f.home.path());
+    assert_refusal(&e, "invalid_revision", "`refs/tags/<name>`");
     for warns in ["true", "false"] {
         f.repo.git(&["config", "core.warnAmbiguousRefs", warns]);
         for args in [
@@ -1158,6 +1163,7 @@ fn a_revision_git_warns_about_is_refused() {
         ] {
             let e = refused(args, &f.repo.dir, f.home.path());
             assert_refusal(&e, "invalid_revision", "`refs/tags/<name>`");
+            assert_eq!(e["details"]["revision"], "main", "{e}");
             let message = e["message"].as_str().unwrap();
             assert!(
                 message.contains("warning: refname 'main' is ambiguous"),
@@ -1201,6 +1207,7 @@ fn a_history_search_reads_characters_as_the_callers_shell_does() {
     let args = ["snapshot", "--json", "--base", "HEAD^{/fix h.llo}"];
     for (locale, expected) in [
         (&[("LC_ALL", "C.UTF-8")][..], &accented),
+        (&[("LC_ALL", "C.UTF-8"), ("LC_CTYPE", "C")], &accented),
         (
             &[("LC_ALL", ""), ("LC_CTYPE", "C.UTF-8"), ("LANG", "C")],
             &accented,
@@ -1221,6 +1228,28 @@ fn a_history_search_reads_characters_as_the_callers_shell_does() {
             "{locale:?}: {v}"
         );
     }
+    // Where locales are found is the caller's too: whatever the shell then answers.
+    let nowhere = r.tmp.path().join("no-locales");
+    fs::create_dir(&nowhere).unwrap();
+    let locale = [
+        ("LC_ALL", Path::new("")),
+        ("LC_CTYPE", Path::new("")),
+        ("LANG", Path::new("en_US.UTF-8")),
+        ("LOCPATH", &nowhere),
+    ];
+    let shell = r
+        .command()
+        .envs(locale)
+        .args(["rev-parse", "HEAD^{/fix h.llo}"])
+        .output()
+        .unwrap();
+    let shell = String::from_utf8(shell.stdout).unwrap();
+    let mut env = vec![("BLINDHUNK_HOME", home.path())];
+    env.extend(locale);
+    let out = run_blindhunk_env(&args, &r.dir, &env);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["selection"]["base"]["commit"], shell.trim(), "{v}");
 }
 
 /// The silent exit 128 that means "no such revision" is the first step's alone, and the question
@@ -1231,6 +1260,11 @@ fn a_failed_peel_is_not_an_unknown_revision() {
     for (pattern, then, spec) in [
         (format!("*'{}^{{commit}}'", f.a), "exit 128", f.a.as_str()),
         ("*warnAmbiguousRefs=true*".to_owned(), "kill -9 $$", "HEAD"),
+        (
+            "*warnAmbiguousRefs=true*".to_owned(),
+            "echo fatal: cut short >&2; exit 128",
+            "HEAD",
+        ),
     ] {
         let stub = git_except(&pattern, then);
         let out = run_blindhunk_env(
@@ -1485,16 +1519,25 @@ fn an_index_that_holds_a_path_twice_is_refused() {
         let remedy = remedy_of(&e);
         assert!(
             remedy.contains("git rev-parse --git-path index")
-                && remedy.contains("`git --literal-pathspecs reset -- '<path>'`")
-                && remedy.contains("`git --literal-pathspecs add '<path>'`"),
+                && remedy.contains(
+                    "`git -c core.fsmonitor=false --literal-pathspecs reset -- '<path>'`"
+                )
+                && remedy
+                    .contains("`git -c core.fsmonitor=false --literal-pathspecs add -- '<path>'`")
+                && remedy.contains(r"`'` of the path as `'\''`"),
             "{e}"
         );
     }
     // The remedy, followed: the other staged file stays, though the path reads as a pattern.
     fs::copy(&index, r.tmp.path().join("index.saved")).unwrap();
-    r.git(&["--literal-pathspecs", "reset", "-q", "--", "*"]);
+    let literal = ["-c", "core.fsmonitor=false", "--literal-pathspecs"];
+    r.git(&[&literal[..], &["reset", "-q", "--", "*"]].concat());
     assert_eq!(r.git(&["diff", "--cached", "--name-only"]), "c");
     ok_json_env(&["--staged"], &r.dir, home.path());
+    // Stages that file alone: `b` is on disk and untracked.
+    r.write("*", "changed\n");
+    r.git(&[&literal[..], &["add", "--", "*"]].concat());
+    assert_eq!(r.git(&["diff", "--cached", "--name-only"]), "*\nc");
 }
 
 #[test]

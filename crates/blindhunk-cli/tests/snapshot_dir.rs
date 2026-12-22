@@ -448,7 +448,7 @@ const NEW_CODES: [(&str, u8, &str); 7] = [
     (
         "shallow_history",
         3,
-        "check the spelling of the revision, then fetch the missing history with `git fetch --no-prune --unshallow`; a fetch brings no reflog entries (`<ref>@{<n>}`, `<ref>@{<date>}`)",
+        "check the spelling of the revision, then fetch the missing history with `git fetch --no-prune --unshallow`; a fetch brings no reflog entries (`<ref>@{<n>}`, `<ref>@{<date>}`): for one of those give the commit ID",
     ),
     (
         "unknown_task_start",
