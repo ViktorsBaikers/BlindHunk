@@ -277,10 +277,12 @@ fn commit_of(git: &Git, spec: &str) -> Result<String, SnapshotError> {
         return Err(Refusal::ShallowHistory(spec.to_owned()).into());
     }
     match git.rev_parse_commit(spec)? {
-        // `^x` is answered `^<id>`: what to leave out, not a commit.
-        Some(commit) if !commit.starts_with('^') => Ok(commit),
-        None if git.is_shallow()? => Err(Refusal::ShallowHistory(spec.to_owned()).into()),
-        _ => Err(Refusal::InvalidRevision(spec.to_owned()).into()),
+        Some(commit) => Ok(commit),
+        // What a shallow clone lacks is not found; `^x` is found, and excludes.
+        None if !spec.starts_with('^') && git.is_shallow()? => {
+            Err(Refusal::ShallowHistory(spec.to_owned()).into())
+        }
+        None => Err(Refusal::InvalidRevision(spec.to_owned()).into()),
     }
 }
 
@@ -416,11 +418,10 @@ fn plan(
                     return Err(Refusal::ShallowHistory(spec.clone()).into());
                 }
                 _ => {
-                    return Err(GitError::Repository(format!(
-                        "commit {} names {parent} as its parent, which is not a commit in this \
-                         repository",
-                        head.commit
-                    ))
+                    return Err(GitError::ParentNotACommit {
+                        commit: head.commit.clone(),
+                        parent: parent.clone(),
+                    }
                     .into());
                 }
             }

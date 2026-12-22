@@ -68,11 +68,12 @@ keeps their LFS and generated marks. A task start stores both marks, so a base r
 without them still loads.
 
 A file flagged skip-worktree is read from disk when it is there; its index entry counts only when it is absent. Parents
-are as git reads them from the commits themselves: grafts and the commit graph are ignored, and `--commit` takes git's
-`<commit>^1` with no shallow boundary. The parent must be a commit itself: a tag, a tree or a missing object is
-`git_failed`, unless a shallow clone does not hold it. `:/text` is `invalid_revision` everywhere, and so is a revision
-that only excludes (`^HEAD`). In a shallow clone, these are refused with
-`shallow_history`: a first parent that the repository does not hold; a missing merge base; a merge base that is neither
+are as git reads them from the commits themselves: grafts, replace refs and the commit graph are ignored, and
+`--commit` takes git's `<commit>^1` with no shallow boundary. That first parent, the only one checked, must be a commit itself: a tag, a tree
+or a missing object is `git_failed`, or `shallow_history` in a shallow clone when it does not resolve to a commit, held
+or not. A tree that holds one path twice is `git_failed`. `:/text` is `invalid_revision` everywhere, and so is a
+revision that only excludes (`^HEAD`). In a shallow clone, these are refused with
+`shallow_history`: a first parent that does not resolve to a commit; a missing merge base; a merge base that is neither
 of the two compared commits and has a shallow boundary above it, where a better one could be hidden (this may refuse an
 answer that is right); and a revision that searches history (`^{/text}`).
 `core.ignoreCase=false` is used when the file system of the work tree tells case apart, whatever the config says.
@@ -134,8 +135,9 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
 - In a shallow clone an abbreviated ID (also in `name-n-g<id>`) can be unique although the full history has another
   match, and a name can be a branch where the full clone also has a tag of that name.
 - `:/text` does not resolve; use `^{/text}`.
-- Started from inside a linked `.git` directory without a path that shows it, the request is a plain directory or the
-  work tree around it: the system reports only the link's target.
+- Started from inside a linked `.git` directory without a path that shows it, or given a path that reaches into one
+  through another link, the request is a plain directory or the work tree around it: the system reports only the link's
+  target.
 - An unaccepted `.git` at or above the current directory refuses every request made from there.
 - Each `git` run may take up to 120 s, and one command makes several.
 - With a forced tag refspec any fetch, the suggested ones included, overwrites local tags.

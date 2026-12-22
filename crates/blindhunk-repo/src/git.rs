@@ -6,6 +6,7 @@
 //! `core.hooksPath` points at a private empty directory. Revisions always follow `--end-of-options`.
 
 use crate::record::Mode;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -44,6 +45,11 @@ pub enum GitError {
     TimedOut(String),
     /// Something in the repository cannot be read, or is not what it has to be.
     Repository(String),
+    /// The first parent a commit names does not resolve to itself as a commit.
+    ParentNotACommit {
+        commit: String,
+        parent: String,
+    },
     /// Output that does not follow the documented plumbing format.
     Protocol(String),
     Failed {
@@ -68,10 +74,20 @@ impl fmt::Display for GitError {
                 top.display()
             ),
             Self::UnusableDotGit { path, why, .. } => {
-                write!(f, "`{}`: {why}", path.display())
+                // The reason may start with that very file: it is named once.
+                let path = format!("`{}`", path.display());
+                match why.starts_with(&path) {
+                    true => f.write_str(why),
+                    false => write!(f, "{path}: {why}"),
+                }
             }
             Self::TimedOut(args) => write!(f, "git timed out after 120 s: {args}"),
             Self::Repository(why) => f.write_str(why),
+            Self::ParentNotACommit { commit, parent } => write!(
+                f,
+                "commit {commit} names {parent} as its parent, which is not a commit in this \
+                 repository"
+            ),
             Self::Protocol(why) => write!(f, "git protocol error: {why}"),
             Self::Failed { args, code, stderr } => {
                 let code = code.map_or_else(|| "a signal".into(), |c| c.to_string());
@@ -314,11 +330,16 @@ fn args_with_revisions(fixed: &[&str], tail: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// An abbreviated ID that a commit shares with a tree or a blob means the commit.
 fn rev_verify_args(rev: &str) -> Vec<String> {
-    args_with_revisions(
-        &["rev-parse", "--verify", "--quiet"],
-        &[&format!("{rev}^{{commit}}")],
-    )
+    let fixed = [
+        "-c",
+        "core.disambiguate=committish",
+        "rev-parse",
+        "--verify",
+        "--quiet",
+    ];
+    args_with_revisions(&fixed, &[rev])
 }
 
 fn merge_base_args(a: &str, b: &str) -> Vec<String> {
@@ -835,10 +856,20 @@ impl Git {
         Ok(out.trim_ascii() == b"true")
     }
 
-    /// The commit `rev` names, or `None` when it does not resolve to one.
+    /// The commit `rev` names, or `None` when it does not resolve to one. `rev` is resolved as it
+    /// stands, then peeled: in `<rev>:<path>` a suffix would be part of the path.
     pub fn rev_parse_commit(&self, rev: &str) -> Result<Option<String>, GitError> {
-        let args = rev_verify_args(rev);
-        self.verify(self.command(&args), &args)
+        let resolve = |rev: &str| {
+            let args = rev_verify_args(rev);
+            self.verify(self.command(&args), &args)
+        };
+        match resolve(rev)? {
+            // `^x` is answered `^<id>`: what to leave out, not an object.
+            Some(id) if id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                resolve(&format!("{id}^{{commit}}"))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The ID a `rev-parse --verify --quiet` prints, `None` on its exit 1.
@@ -916,6 +947,7 @@ impl Git {
     /// Every blob and gitlink below `tree_ish`, in git's path order.
     pub fn ls_tree(&self, tree_ish: &str) -> Result<Vec<TreeEntry>, GitError> {
         let out = self.ok(&ls_tree_args(tree_ish), b"")?;
+        let mut seen = HashSet::new();
         records(&out)?
             .into_iter()
             .map(|rec| {
@@ -928,10 +960,18 @@ impl Git {
                 else {
                     return Err(protocol("short ls-tree header"));
                 };
+                let path = safe_path(&rec[tab + 1..])?;
+                // Git shows the first of a repeated name, a record would keep the last.
+                if !seen.insert(path.clone()) {
+                    return Err(GitError::Repository(format!(
+                        "the tree of `{tree_ish}` holds `{}` twice",
+                        String::from_utf8_lossy(&path)
+                    )));
+                }
                 Ok(TreeEntry {
                     mode: parse_mode(mode)?,
                     oid: oid.to_owned(),
-                    path: safe_path(&rec[tab + 1..])?,
+                    path,
                 })
             })
             .collect()
@@ -1232,7 +1272,7 @@ pub(crate) mod tests {
     #[test]
     fn revisions_passed_after_end_of_options() {
         let cases = [
-            (rev_verify_args("--all"), vec!["--all^{commit}"]),
+            (rev_verify_args("--all"), vec!["--all"]),
             (
                 merge_base_args("--octopus", "--all"),
                 vec!["--octopus", "--all"],

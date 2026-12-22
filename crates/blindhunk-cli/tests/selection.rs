@@ -3,8 +3,9 @@
 mod support;
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 use support::{
@@ -824,6 +825,10 @@ fn a_branch_below_an_existing_branch_is_unborn() {
     let home = tempfile::tempdir().unwrap();
     let v = ok_json_env(&[], &r.dir, home.path());
     assert!(v["selection"]["base"].is_null(), "{v}");
+    r.git(&["branch", "a/b", "main"]);
+    r.git(&["symbolic-ref", "HEAD", "refs/heads/a/b/c"]);
+    let v = ok_json_env(&[], &r.dir, home.path());
+    assert!(v["selection"]["base"].is_null(), "{v}");
 }
 
 /// `git` on `PATH`, except that a command whose arguments match `pattern` runs `then` instead.
@@ -845,7 +850,7 @@ fn a_git_that_cannot_answer_about_head_is_not_a_damaged_head() {
     r.write("a.txt", "a\n");
     r.commit_all("base");
     // A protocol error on the one `HEAD` lookup, everything else answered by Git.
-    let stub = git_except("*'HEAD^{commit}'*", "printf '\\377'; exit 0");
+    let stub = git_except("*'--end-of-options HEAD'", "printf '\\377'; exit 0");
     let home = tempfile::tempdir().unwrap();
     let out = run_blindhunk_env(
         &["snapshot", "--json"],
@@ -1101,6 +1106,158 @@ fn a_revision_that_excludes_is_invalid() {
         let e = refused(args, &f.repo.dir, f.home.path());
         assert_eq!(e["code"], "invalid_revision", "{args:?}: {e}");
     }
+    // More history would not make an exclusion a commit.
+    let clone = f.repo.tmp.path().join("clone");
+    clone_of(&f.repo, &clone, &["--depth", "1"]);
+    let e = refused(&["--base", "^HEAD"], &clone, f.home.path());
+    assert_eq!(e["code"], "invalid_revision", "{e}");
+}
+
+/// In `<rev>:<path>` git reads a suffix as part of the path: the text is resolved as it stands.
+#[test]
+fn a_revision_is_never_completed_into_another_name() {
+    let r = GitRepo::new();
+    r.write("dir/a", "a\n");
+    r.write("dir^{commit}/b", "b\n");
+    let first = r.commit_all("first");
+    r.write("dir/a", "changed\n");
+    let second = r.commit_all("second");
+    for (name, id) in [("sub", &first), ("sub^{commit}", &second)] {
+        let entry = format!("160000,{id},{name}");
+        r.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    r.git(&["commit", "-q", "-m", "links"]);
+    let home = tempfile::tempdir().unwrap();
+    let selections = |spec: &'static str| {
+        [
+            vec!["--base", spec],
+            vec!["--base", "HEAD", "--head", spec],
+            vec!["--commit", spec],
+            vec!["--staged", "--base", spec],
+            vec!["--base", spec, "--merge-base"],
+        ]
+    };
+    for spec in ["HEAD:dir", ":dir"] {
+        for args in selections(spec) {
+            let e = refused(&args, &r.dir, home.path());
+            assert_eq!(e["code"], "invalid_revision", "{args:?}: {e}");
+        }
+    }
+    // A gitlink stands for the commit it names, never for the one of the entry beside it.
+    for spec in ["HEAD:sub", ":sub"] {
+        for args in selections(spec) {
+            let v = ok_json_env(&args, &r.dir, home.path());
+            let side = match args.contains(&"--head") || args[0] == "--commit" {
+                true => "head",
+                false => "base",
+            };
+            assert_eq!(v["selection"][side]["commit"], first, "{args:?}: {v}");
+        }
+    }
+}
+
+#[test]
+fn an_abbreviated_id_that_a_blob_shares_names_the_commit() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    let write = |kind: &str, text: &str| {
+        r.write(".git/made", text);
+        r.git(&["hash-object", "-t", kind, "-w", ".git/made"])
+    };
+    let tree = write("tree", "");
+    let who = "author t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\n";
+    let commit = write("commit", &format!("tree {tree}\n{who}\nshared\n"));
+    // Found by search: this blob's ID begins like the commit's.
+    let blob = write("blob", "110879\n");
+    assert_eq!(commit[..4], blob[..4]);
+    let home = tempfile::tempdir().unwrap();
+    let v = ok_json_env(&["--base", &commit[..4]], &r.dir, home.path());
+    assert_eq!(v["selection"]["base"]["commit"], commit, "{v}");
+}
+
+/// Git shows the first entry of a repeated name, a record would hold the last.
+#[test]
+fn a_tree_that_holds_a_path_twice_is_refused() {
+    let r = GitRepo::new();
+    r.write("a", "one\n");
+    r.write("d/x", "one\n");
+    r.commit_all("base");
+    let id = |rev: &str| r.git(&["rev-parse", rev]);
+    let mktree = |listing: String| {
+        let mut child = r
+            .command()
+            .arg("mktree")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(listing.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let (a, d) = (id("HEAD:a"), id("HEAD:d"));
+    r.write("other", "two\n");
+    let other = r.git(&["hash-object", "-w", "other"]);
+    let d2 = mktree(format!("100644 blob {other}\tx\n"));
+    let trees = [
+        (
+            "`a`",
+            format!("100644 blob {other}\ta\n100644 blob {a}\ta\n040000 tree {d}\td\n"),
+        ),
+        (
+            "`d/x`",
+            format!("100644 blob {a}\ta\n040000 tree {d2}\td\n040000 tree {d}\td\n"),
+        ),
+    ];
+    let home = tempfile::tempdir().unwrap();
+    for (path, listing) in trees {
+        let tree = mktree(listing);
+        let commit = r.git(&["commit-tree", &tree, "-p", "HEAD", "-m", "twice"]);
+        for args in [
+            &["--commit", &commit][..],
+            &["--base", "HEAD", "--head", &commit][..],
+            &["--base", &commit][..],
+        ] {
+            let e = refused(args, &r.dir, home.path());
+            assert_eq!(e["code"], "git_failed", "{args:?}: {e}");
+            let message = e["message"].as_str().unwrap();
+            assert!(
+                message.contains(&commit) && message.contains(path),
+                "{args:?}: {e}"
+            );
+            assert!(remedy_of(&e).contains("git fsck"), "{e}");
+        }
+    }
+}
+
+#[test]
+fn the_requested_path_is_resolved_once() {
+    let [a, b] = [(); 2].map(|()| {
+        let r = GitRepo::new();
+        r.write("a.txt", "a\n");
+        r.commit_all("base");
+        r
+    });
+    let link = a.tmp.path().join("link");
+    std::os::unix::fs::symlink(&a.dir, &link).unwrap();
+    // The link is repointed after blindhunk resolved it, before git is asked about it.
+    let swap = format!("/bin/ln -sfn {} {}", b.dir.display(), link.display());
+    let stub = git_except("--version", &swap);
+    let home = tempfile::tempdir().unwrap();
+    let out = run_blindhunk_env(
+        &["snapshot", "--json", link.to_str().unwrap()],
+        a.tmp.path(),
+        &[("BLINDHUNK_HOME", home.path()), ("PATH", stub.path())],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(fs::read_link(&link).unwrap(), b.dir);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let first = ok_json_env(&[], &a.dir, home.path());
+    assert_eq!(v["root"], first["root"], "{v}");
 }
 
 /// Git would peel a tag and list a tree: neither is the parent a commit is compared with.
@@ -1138,6 +1295,11 @@ fn a_parent_that_is_no_commit_is_never_compared() {
             message.contains(commit) && message.contains(parent),
             "{parent}: {e}"
         );
+        let remedy = remedy_of(&e);
+        assert!(
+            remedy.contains("restore") && remedy.contains("--base <A> --head <B>"),
+            "{e}"
+        );
     };
     let tag = r.git(&["rev-parse", "of-commit"]);
     for parent in [
@@ -1155,6 +1317,7 @@ fn a_parent_that_is_no_commit_is_never_compared() {
     r.write(".git/shallow", &format!("{commit}\n"));
     let clone = r.tmp.path().join("clone");
     clone_of(&r, &clone, &[]);
+    assert!(clone.join(".git/shallow").is_file());
     refuse(&clone, &commit, &tag);
 }
 
@@ -1326,14 +1489,14 @@ fn a_head_lookup_cut_off_by_a_signal_is_not_a_damaged_head() {
     r.commit_all("base");
     let home = tempfile::tempdir().unwrap();
     for lookup in [
-        "*'HEAD^{commit}'*",
+        "*'--end-of-options HEAD'",
         "*symbolic-ref*",
         "*--resolve-git-dir*",
         "*--show-toplevel*",
     ] {
         // The second lookup runs only after the first found no commit.
         let first = if lookup == "*symbolic-ref*" {
-            "*'HEAD^{commit}'*) exit 1;; "
+            "*'--end-of-options HEAD') exit 1;; "
         } else {
             ""
         };

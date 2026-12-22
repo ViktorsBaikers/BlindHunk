@@ -270,6 +270,26 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// No file of this process's store holds `secret`. The tests that run in the process share the
+/// store, and its journals and SQLite side files come and go: one that is gone holds nothing.
+#[cfg(unix)]
+fn assert_home_lacks(secret: &str) {
+    let home = PathBuf::from(std::env::var_os("BLINDHUNK_HOME").unwrap());
+    let mut files = Vec::new();
+    files_under(&home, &mut files);
+    let mut read = 0;
+    for file in files {
+        let bytes = match fs::read(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            bytes => bytes.unwrap(),
+        };
+        read += 1;
+        let held = bytes.windows(secret.len()).any(|w| w == secret.as_bytes());
+        assert!(!held, "{} holds {secret}", file.display());
+    }
+    assert!(read > 0, "nothing was stored in {}", home.display());
+}
+
 /// A copy of the bundled pytest fixture, without its `.venv`, in which each named suite also has a
 /// failing `test_url` that shows the URL.
 fn pytest_copy_with_urls(urls: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
@@ -340,19 +360,7 @@ fn unrewritten_userinfo_forms_are_never_cached() {
             let reason = components(&second)[cell.as_str()].1.clone();
             assert_eq!(reason.as_deref(), Some("url_userinfo"), "{cell}");
         }
-        let home = PathBuf::from(std::env::var_os("BLINDHUNK_HOME").unwrap());
-        let mut files = Vec::new();
-        files_under(&home, &mut files);
-        for file in files {
-            let bytes = fs::read(&file).unwrap();
-            assert!(
-                !bytes
-                    .windows(password.len())
-                    .any(|w| w == password.as_bytes()),
-                "{} holds {password}",
-                file.display()
-            );
-        }
+        assert_home_lacks(password);
     }
 }
 
@@ -384,22 +392,7 @@ fn cached_observation_stores_no_url_userinfo() {
     };
     let first = run();
     assert!(assertions(&first).contains(PASSWORD), "{first:?}");
-    let assert_no_password = || {
-        let home = PathBuf::from(std::env::var_os("BLINDHUNK_HOME").unwrap());
-        let mut files = Vec::new();
-        files_under(&home, &mut files);
-        assert!(!files.is_empty());
-        for file in files {
-            let bytes = fs::read(&file).unwrap();
-            assert!(
-                !bytes
-                    .windows(PASSWORD.len())
-                    .any(|w| w == PASSWORD.as_bytes()),
-                "{} holds the password",
-                file.display()
-            );
-        }
-    };
+    let assert_no_password = || assert_home_lacks(PASSWORD);
     assert_no_password();
     // Only the old suite's cells hold the URL: they are not stored and run again, so a reused
     // result is always what was executed.

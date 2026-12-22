@@ -12,8 +12,8 @@ use blindhunk_repo::identity::{self, Content, FileEntry, root_id, worktree_id};
 use blindhunk_repo::record::Mode;
 use blindhunk_repo::snapshot::{Selection, resolve};
 use support::{
-    BIN, GitRepo, armed_config_repo, armed_dirty_repo, digest, entry, ok_json_env, run_blindhunk,
-    run_blindhunk_env, snapshot_json, stub_git, tree_manifest, twin,
+    BIN, GitRepo, armed_config_repo, armed_dirty_repo, digest, entry, error_of, ok_json_env,
+    run_blindhunk, run_blindhunk_env, snapshot_json, stub_git, tree_manifest, twin,
 };
 
 fn partial_repo() -> GitRepo {
@@ -520,6 +520,10 @@ fn a_dot_git_that_is_no_work_tree_is_never_a_plain_directory() {
         let message = e["message"].as_str().unwrap();
         let dot_git = r.path(".git").display().to_string();
         assert!(message.contains(&dot_git), "{name}: {e}");
+        assert!(
+            message.matches(&format!("`{dot_git}`")).count() <= 1,
+            "{name}: {e}"
+        );
         assert!(message.contains(said), "{name}: {e}");
         // Only Git may say that something is not there: we do not look.
         assert!(
@@ -659,10 +663,19 @@ fn a_pointer_file_that_cannot_be_read_is_named() {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
             }
         }
-        let e = assert_git_refused(&r.dir, &[]);
+        let out = snapshot_within_limit(&r.dir, &[]);
+        assert_eq!(out.status.code(), Some(3), "{name}: {out:?}");
+        let e = error_of(&out);
+        assert_eq!(e["code"], "git_failed", "{name}: {e}");
         let message = e["message"].as_str().unwrap();
         assert!(message.contains("meta/commondir"), "{name}: {e}");
         assert!(!message.contains("protocol"), "{name}: {e}");
+        if name == "mode 000" {
+            assert!(message.contains("Permission denied"), "{e}");
+        }
+        let first =
+            "check that the file the message names (a regular file, not a link) is readable";
+        assert!(e["remedy"].as_str().unwrap().starts_with(first), "{e}");
     }
 }
 

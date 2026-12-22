@@ -98,12 +98,16 @@ fn git_remedy(e: &GitError) -> Option<&'static str> {
             }
             DotGitFault::Inside => "run `blindhunk snapshot` on a directory of the work tree",
             DotGitFault::Other => {
-                "check that the `.git` named in the message is readable, and that a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree` (if it names nothing, run, from outside the repository, `git config --file <config> --unset core.worktree`), and run `git fsck`; an extension git does not know needs a newer git; then rerun `blindhunk snapshot`"
+                "check that the file the message names (a regular file, not a link) is readable, and that a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree` (if it names nothing, run, from outside the repository, `git config --file <config> --unset core.worktree`), and run `git fsck`; an extension git does not know needs a newer git; then rerun `blindhunk snapshot`"
             }
         }),
-        GitError::Repository(_) => {
-            Some("repair what the message names in the repository, then rerun `blindhunk snapshot`")
-        }
+        GitError::Repository(_) => Some(
+            "`git fsck` reports such damage; compare commits that do not hold it, then rerun `blindhunk snapshot`",
+        ),
+        // A commit cannot be edited: only what it names can come back.
+        GitError::ParentNotACommit { .. } => Some(
+            "restore the object if it is missing, or compare two commits with `blindhunk snapshot --base <A> --head <B>`",
+        ),
         GitError::ForeignWorkTree(_) => Some(
             "unset `core.worktree` (`git config --unset core.worktree`) in that repository, then rerun `blindhunk snapshot`",
         ),
