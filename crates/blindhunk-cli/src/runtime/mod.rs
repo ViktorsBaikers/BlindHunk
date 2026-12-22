@@ -7,6 +7,8 @@ pub mod runner;
 pub mod typescript;
 
 #[cfg(unix)]
+#[cfg(unix)]
+use blindhunk_repo::store::redact::redact_url;
 use blindhunk_runner::journal::{self, Journal};
 use std::io::Write;
 #[cfg(unix)]
@@ -104,7 +106,11 @@ pub fn recover(err: &mut dyn Write) {
         let report = journal::recover(&journal_dir(), &context());
         RECOVERED.store(report.recovered, Ordering::Relaxed);
         for warning in &report.warnings {
-            let _ = writeln!(err, "warning: recovery: {}", crate::render::cell(warning));
+            let _ = writeln!(
+                err,
+                "warning: recovery: {}",
+                crate::render::cell(&redact_url(warning))
+            );
         }
     }
     #[cfg(not(unix))]

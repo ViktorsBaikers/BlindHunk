@@ -131,3 +131,51 @@ fn a_relative_store_is_the_same_error_at_both_tiers() {
     }
     assert!(!dir.path().join("relative").exists());
 }
+
+/// A `docker` that answers like the real one until `fails`, and then quotes a URL with a login.
+fn docker(dir: &Path, fails: &str, pad: usize) -> String {
+    let bin = dir.join(fails);
+    fs::create_dir(&bin).unwrap();
+    let message = format!(
+        "Error response from daemon: {} https://alice:hunter2-sentinel@registry.invalid/v2/ denied",
+        "x".repeat(pad)
+    );
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do\n  [ \"$a\" = {fails} ] && {{ echo '{message}' >&2; exit 1; }}\n  [ \"$a\" = version ] && {{ echo 29.0.0; exit 0; }}\ndone\nexit 0\n"
+    );
+    let path = bin.join("docker");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:/usr/bin:/bin", bin.display())
+}
+
+#[test]
+fn a_login_in_docker_messages_is_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let shown = |args: &[&str], path: &str| {
+        let out = command(dir.path(), args)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(out, 2);
+        let all = format!("{stdout}{stderr}");
+        assert!(!all.contains("hunter2"), "{all}");
+        all
+    };
+    let version = docker(dir.path(), "version", 0);
+    let mut json = ISOLATED.to_vec();
+    json.push("--json");
+    for args in [&ISOLATED[..], &json] {
+        let all = shown(args, &version);
+        assert!(all.contains("@registry.invalid"), "{all}");
+    }
+    // The second padding makes the runner's quote of 240 characters end inside the password.
+    let apply = ["demo", "prepare", "--runtime", "python", "--apply"];
+    for pad in [0, 181] {
+        let home = dir.path().join(pad.to_string());
+        fs::create_dir(&home).unwrap();
+        let create = docker(&home, "create", pad);
+        let all = shown(&apply, &create);
+        assert!(all.contains("the create step failed"), "{all}");
+    }
+}

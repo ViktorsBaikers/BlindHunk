@@ -1,9 +1,8 @@
 //! Maps runner records onto report v1. Every match over a runner variant is exhaustive, so a new
 //! one cannot slip through as a pass.
 
-use blindhunk_core::report::{
-    self, Backend, ErrorClass, ExitKind, ExitState, Observation, TrustTier,
-};
+use blindhunk_core::report::{self, Backend, ErrorClass, ExitKind, ExitState, TrustTier};
+use blindhunk_repo::store::redact::redact_url;
 use blindhunk_runner::outcome::{
     self, Cap, CapStatus, Refusal, RefusalCode, RunResult, Termination,
 };
@@ -139,7 +138,7 @@ pub fn ending(result: &RunResult) -> Ending {
             };
             why(
                 end(ExitKind::InProcess, None, Some(class)),
-                remedy_of(refusal),
+                refusal_of(refusal).remedy,
             )
         }
         Termination::Error(reason) => why(
@@ -149,34 +148,16 @@ pub fn ending(result: &RunResult) -> Ending {
     }
 }
 
-/// Copies how `result` ended onto `obs`. An inconclusive or cancelled ending also sets the status;
-/// after a clean exit the caller counts the tests and `finish`es the observation.
-pub fn to_observation(result: &RunResult, obs: &mut Observation) {
-    let ending = ending(result);
-    obs.exit_state = ending.exit;
-    obs.duration_ms = result.duration.as_millis() as u64;
-    obs.cap = ending.cap;
-    obs.remedy = ending.remedy;
-    obs.error_class = ending.class;
-    if obs.error_class.is_some() {
-        (obs.status, obs.error_class) = obs.derive_status();
-    }
-}
-
-/// The refusal's remedy. A socket this user may not use is not a missing or stopped Docker.
-pub(crate) fn remedy_of(refusal: &Refusal) -> String {
-    let denied = "permission denied while trying to connect";
-    if !refusal.diagnostics.iter().any(|d| d.contains(denied)) {
-        return refusal.remedy.clone();
-    }
-    refusal.remedy.replacen(
-        "install or start Docker so that docker version succeeds",
-        "your user may not use the Docker socket; join the `docker` group (root-equivalent) or run rootless Docker",
-        1,
-    )
-}
-
-fn refusal_of(refusal: &Refusal) -> report::Refusal {
+/// The report's refusal. Its text quotes Docker, which may name a URL with a login. The remedy
+/// quotes 240 characters of a diagnostic, so that is quoted again after redaction: a cut before
+/// the `@` would hide the login from `redact_url`.
+pub(crate) fn refusal_of(refusal: &Refusal) -> report::Refusal {
+    let quote = |s: &str| format!("{:?}", s.chars().take(240).collect::<String>());
+    let diagnostics = refusal.diagnostics.iter();
+    let remedy = diagnostics.fold(refusal.remedy.clone(), |remedy, d| {
+        let said = d.split_once(": ").map_or(d.as_str(), |(_, said)| said);
+        remedy.replace(&quote(said), &quote(&redact_url(said)))
+    });
     report::Refusal {
         code: match refusal.code {
             RefusalCode::TierForbidsExecution => report::RefusalCode::TierForbidsExecution,
@@ -185,8 +166,8 @@ fn refusal_of(refusal: &Refusal) -> report::Refusal {
             RefusalCode::IsolationRequired => report::RefusalCode::IsolationRequired,
             RefusalCode::UnsupportedPlatform => report::RefusalCode::UnsupportedPlatform,
         },
-        remedy: remedy_of(refusal),
-        diagnostics: refusal.diagnostics.clone(),
+        remedy: redact_url(&remedy),
+        diagnostics: refusal.diagnostics.iter().map(|d| redact_url(d)).collect(),
     }
 }
 
@@ -224,14 +205,18 @@ pub fn to_execution(execution: &outcome::Execution) -> report::Execution {
                     .map(|row| report::CapabilityRow {
                         name: row.name.clone(),
                         ok: row.ok,
-                        detail: row.detail.clone(),
+                        detail: redact_url(&row.detail),
                     })
                     .collect(),
             }
         }),
         containment_note: execution.containment_note.clone(),
         refusals: execution.refusals.iter().map(refusal_of).collect(),
-        residual_risks: execution.residual_risks.clone(),
+        residual_risks: execution
+            .residual_risks
+            .iter()
+            .map(|r| redact_url(r))
+            .collect(),
         recovered_runs: super::recovered_runs(),
     }
 }
@@ -268,7 +253,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use blindhunk_core::report::{CheckStatus, ErrorClass, ExitKind, State, TrustTier};
+    use blindhunk_core::report::{
+        CheckStatus, ErrorClass, ExitKind, Observation, State, TrustTier,
+    };
     use blindhunk_runner::outcome::{Cap, RunObserver, Termination};
     use blindhunk_runner::plan::{Arg, Caps, Input, Plan, PlanKind, RunnerMapping, Tier};
     use serde_json::Value;
@@ -276,6 +263,20 @@ mod tests {
     use super::*;
     use crate::fixture::{self, Fixture, FixtureSource, Source};
     use crate::runtime::{self, ProbeResult, Runtime, blank, finish};
+
+    /// Copies how `result` ended onto `obs`. An inconclusive or cancelled ending also sets the status;
+    /// after a clean exit the caller counts the tests and `finish`es the observation.
+    fn to_observation(result: &RunResult, obs: &mut Observation) {
+        let ending = ending(result);
+        obs.exit_state = ending.exit;
+        obs.duration_ms = result.duration.as_millis() as u64;
+        obs.cap = ending.cap;
+        obs.remedy = ending.remedy;
+        obs.error_class = ending.class;
+        if obs.error_class.is_some() {
+            (obs.status, obs.error_class) = obs.derive_status();
+        }
+    }
 
     fn plan(argv: &[&str]) -> Plan {
         Plan {
@@ -444,30 +445,6 @@ mod tests {
             merge(&mut total, run(passed));
         }
         assert!(!total.unwrap().capability_check.unwrap().passed);
-    }
-
-    #[test]
-    fn a_socket_the_user_may_not_use_is_not_a_missing_docker() {
-        let refusal = |detail: &str| Refusal {
-            code: RefusalCode::IsolationUnavailable,
-            remedy: "install or start Docker so that docker version succeeds, then run it".into(),
-            diagnostics: vec![detail.into()],
-        };
-        let denied = refusal_of(&refusal(
-            "docker version: permission denied while trying to connect to the docker API",
-        ));
-        assert!(
-            denied
-                .remedy
-                .starts_with("your user may not use the Docker socket")
-                && denied.remedy.ends_with("then run it"),
-            "{}",
-            denied.remedy
-        );
-        assert_eq!(
-            refusal_of(&refusal("docker version: no such file")).remedy,
-            refusal("").remedy
-        );
     }
 
     #[test]

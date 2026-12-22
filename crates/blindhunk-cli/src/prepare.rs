@@ -209,6 +209,7 @@ mod unix {
     use std::time::Duration;
 
     use blindhunk_core::report::ErrorClass;
+    use blindhunk_repo::store::redact::redact_url;
     use blindhunk_repo::store::{Location, Store};
     use blindhunk_runner::oci::{self, PREPARED_STAMP};
     use blindhunk_runner::outcome::{RunResult, Termination};
@@ -312,6 +313,8 @@ mod unix {
                 130
             }
             Err(why) => {
+                // Docker's and the installers' own words may name a URL with a login.
+                let why = redact_url(&why);
                 let _ = writeln!(err, "error: {}", render::cell(&why));
                 let next = runtime.remedy();
                 if !why.contains(&next) {
@@ -519,15 +522,15 @@ mod unix {
                 let said = [&result.stderr, &result.stdout].map(|b| String::from_utf8_lossy(b));
                 let said = said.iter().find(|s| !s.trim().is_empty());
                 let lines: Vec<&str> = said.map_or_else(Vec::new, |s| s.trim().lines().collect());
-                let tail = lines[lines.len().saturating_sub(3)..].join("\n");
+                // Redacted before the cut, which could drop the `@` that marks a login.
+                let tail = redact_url(&lines[lines.len().saturating_sub(3)..].join("\n"));
                 let tail: String = tail.chars().take(600).collect();
                 Err(format!("`{program}` exited {code}: {tail}"))
             }
-            Termination::Refused(refusal) => Err(format!(
-                "{}; {}",
-                refusal.diagnostics.join("; "),
-                exec::remedy_of(refusal)
-            )),
+            Termination::Refused(refusal) => {
+                let told = exec::refusal_of(refusal);
+                Err(format!("{}; {}", told.diagnostics.join("; "), told.remedy))
+            }
             Termination::Timeout => Err(format!(
                 "`{program}` reached its time limit of {} s: the network or the registry is slow",
                 BUILD_LIMIT.as_secs()

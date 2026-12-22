@@ -76,15 +76,15 @@ With `--apply` it pulls the pinned image if it is not there, then builds in a co
 
 Success ends with the `demo` command to run.
 
-Containers get no proxy from the Docker client configuration: every proxy variable the client would add is set empty.
-Behind a proxy, configure the proxy in the Docker daemon (for the image pull) or use a direct connection (for `pip`
-and `npm`).
+Containers get empty proxy variables and no log driver; behind a proxy, configure it in the Docker daemon or connect
+directly for `demo prepare`. Every proxy variable the Docker client configuration would add is set empty, in runs and
+in preparation. `DOCKER_TLS_VERIFY` and `DOCKER_CERT_PATH` reach the Docker client only.
 
 The build has a wall limit of 600 s (pulling the image has its own) and no cap on the disk space `/deps` takes.
 It reports `prepare: step <n>/<total>: <step>` on stderr. The result is `<cache>/deps/<runtime>/<key>`, mounted
 read-only into runs; `<key>` changes with the image or the lockfile. `.blindhunk-prepared` is written last, so a
 failed or interrupted preparation is never used. A second preparation of the same runtime waits for the first. A
-failure names its step and exits 2, with a `remedy:` line that ends in the command to run again; SIGINT exits 130. `--offline` allows the preview only: with `--apply` it exits 3
+failure names its step, says what to do, ends with the command to run again and exits 2; SIGINT exits 130. `--offline` allows the preview only: with `--apply` it exits 3
 `conflicting_arguments`.
 
 A prepared directory is trusted by its stamp: its contents are not verified again. To rebuild it, delete
@@ -101,6 +101,7 @@ disposable. `blindhunk data purge --all` does not remove it: while `<cache>/deps
 | the image or a package cannot be downloaded, or a step reached 600 s | check the network and the registry; see the proxy note above |
 | `pip` or `npm` reported another error | fix what it reported |
 | no space is left | free disk space for Docker and for `<cache>` |
+| another Docker step failed: `the <step> step failed ("<message>")` | fix what Docker reports |
 | the lockfile is refused | restore the reviewed lockfile of the checkout |
 | the checkout the binary was built from is gone | rebuild blindhunk from your current checkout |
 
@@ -127,7 +128,7 @@ what was left behind and each capped observation with its remedy. A finding of a
 | `tier_forbids_execution` | The plan asks the `inspect` tier to execute | library callers only: use an executing tier |
 | `runner_not_approved` | The program is not the approved runner, or an argument comes from tool output | library callers only: pass the approved runner and no tool output |
 | `isolation_required` | An untrusted candidate or a preparation plan targets a tier other than `isolated` | library callers only: use the `isolated` tier |
-| `isolation_unavailable` | The isolated backend cannot meet its requirements | the report's `remedy`: meet the [prerequisites](#first-isolated-run), run `prepare --apply`, or change the named cap |
+| `isolation_unavailable` | The isolated backend cannot meet its requirements | the report's `remedy`: meet the [prerequisites](#first-isolated-run), run `prepare --apply`, change the named cap, or fix what Docker reports for the failed step |
 | `unsupported_platform` | The operating system does not support the tier | run on Linux |
 
 `isolation_required` has no CLI trigger yet: only library callers can build such a plan.
@@ -187,6 +188,8 @@ A run that does not exit by itself is inconclusive, never a pass or a fail:
 | a result file that cannot be trusted: not well formed, over 16777216 bytes, a DTD, a JUnit tag with over 64 attributes or an `xmlns` name; a repeated JSON key; a wrong probe result count; probe stdout that is not UTF-8; a probe value nested deeper than 100 levels; a probe report over 4 MiB once indented | `malformed_output` | `remedy` |
 | a result file that was not collected (a symlink or another file that is not regular); a missing report, or one that contradicts itself or the exit code; probe stdout that is not JSON; a pytest run that exits 0 after stopping early | `protocol` | `remedy` |
 
+A process record that cannot be read, or output not read to its end, ends a run as `budget_unobservable`.
+
 Cancellation is reported as `cancelled`. Three endings are ambiguous; all of them are inconclusive:
 
 - A run that fails by itself and leaves a file of at least the file-size limit reports `budget_exhausted` with
@@ -209,7 +212,8 @@ test that the corrected code breaks too is not listed: it cannot be told from a 
 ## Redaction and untrusted data
 
 Redacted: in recorded `argv`, the values of `--password`, `--token`, `--secret`, `--api-key` and `-p`,
-`Authorization:` header values and URL logins (`user:password@`); in remedies, URL logins. The attached form
+`Authorization:` header values and URL logins (`user:password@`); in remedies, refusal diagnostics, capability check details, leftover
+notes and `prepare` errors, URL logins. The attached form
 `-pSECRET` is not redacted. Environment values are stored only as keyed hashes.
 
 Not redacted: failure messages, test names, probe values and runner versions are kept verbatim. Flags outside the
@@ -274,8 +278,7 @@ Recorded in `run.execution.residual_risks` for `trusted-local`:
 - polled caps may overshoot by one poll interval before the kill;
 - a scratch tree deeper than 128 levels cannot be measured and ends the run as `budget_unobservable`.
 
-For `isolated`: the host kernel is shared, and staged inputs are readable by other local users who know their
-random path.
+For `isolated`: the host kernel is shared, so this is not a hostile multi-tenant sandbox.
 
 Recovery also leaves behind:
 

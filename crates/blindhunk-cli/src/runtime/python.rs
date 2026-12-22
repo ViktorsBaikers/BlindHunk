@@ -496,8 +496,9 @@ mod imp {
         }
         runner::note_omitted(obs);
         // `pytest.exit(returncode=0)` drops the tests it had not reached; pytest names it on a
-        // `!` line, and leaves a nameless case when called from a test. Output past the cap ends
-        // the run over budget, so the line is never cut off unnoticed.
+        // `!` line, and leaves a nameless case when called from a test. Output past the cap, or not
+        // read to its end, ends the run inconclusive before this, so the line is never lost
+        // unnoticed.
         let stopped = || {
             nameless
                 || outcome
