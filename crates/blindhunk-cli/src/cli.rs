@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::demo::{Options, StageKind};
 use crate::fixture::{FixtureError, FixtureErrorKind};
+use crate::prepare;
 use crate::render::escape;
 
 /// Every invocation error exits with this code.
@@ -352,6 +353,7 @@ pub enum RuntimeArg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum TierArg {
     TrustedLocal,
+    Isolated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -361,8 +363,14 @@ pub enum Format {
 }
 
 #[derive(Args, Debug)]
-#[command(after_help = "exit 0 = demonstration matched; per-stage verdicts are data")]
+#[command(
+    after_help = "exit 0 = demonstration matched; per-stage verdicts are data",
+    args_conflicts_with_subcommands = true,
+    disable_help_subcommand = true
+)]
 pub struct DemoArgs {
+    #[command(subcommand)]
+    pub command: Option<DemoCommand>,
     #[arg(long, value_enum, default_value = "native")]
     pub runtime: RuntimeArg,
     /// Execution tier of the python and typescript runners (default: trusted-local)
@@ -394,12 +402,31 @@ pub struct DemoArgs {
     /// Disable colour (also honours NO_COLOR)
     #[arg(long)]
     pub no_color: bool,
-    /// Accepted for compatibility; the demo never uses the network
+    /// Accepted for compatibility; does not block the network at `trusted-local`
     #[arg(long)]
     pub offline: bool,
     /// Accepted for compatibility; the demo never prompts
     #[arg(long)]
     pub no_input: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DemoCommand {
+    /// Preview or install the prepared dependencies of the isolated tier (unstable)
+    #[command(hide = true)]
+    Prepare(PrepareArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct PrepareArgs {
+    #[arg(long, value_enum)]
+    pub runtime: prepare::Runtime,
+    /// Download and install; without it only the plan is printed
+    #[arg(long)]
+    pub apply: bool,
+    /// Allow no network: only the preview is possible
+    #[arg(long, conflicts_with = "apply")]
+    pub offline: bool,
 }
 
 const SNAPSHOT_AFTER_HELP: &str = "\

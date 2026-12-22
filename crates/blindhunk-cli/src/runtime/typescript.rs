@@ -15,11 +15,22 @@ pub struct Typescript {
     #[cfg(unix)]
     executions: std::sync::Mutex<Option<blindhunk_core::report::Execution>>,
     #[cfg(unix)]
+    isolated: Option<blindhunk_runner::plan::RunnerMapping>,
+    #[cfg(unix)]
     pinned: Option<imp::Pinned>,
 }
 
 #[cfg(unix)]
 impl Typescript {
+    /// Runs inside the pinned image with the dependencies of `mapping` (`prepare::mapping`).
+    #[doc(hidden)]
+    pub fn isolated(mapping: blindhunk_runner::plan::RunnerMapping) -> Self {
+        Self {
+            isolated: Some(mapping),
+            ..Self::default()
+        }
+    }
+
     /// Uses `node` and the `vitest` package directory instead of discovery, and `timeout`
     /// per invocation instead of 60 s.
     #[doc(hidden)]
@@ -98,10 +109,12 @@ mod imp {
     use std::time::Duration;
 
     use blindhunk_core::report::{ErrorClass, Execution, ExitKind, Failure, Observation};
+    use blindhunk_runner::plan::RunnerMapping;
     use serde_json::Value;
 
     use super::Typescript;
     use crate::fixture::{Fixture, Source};
+    use crate::prepare::{invoke, lacking};
     use crate::runtime::runner::{self, Invocation, RunOutcome, Unavailable};
     use crate::runtime::{
         ProbeResult, blank, cancel_requested, cancelled, failed, finish, probe_failed,
@@ -173,50 +186,67 @@ mod imp {
 
     fn discover(
         pinned: Option<&Pinned>,
+        isolated: Option<&RunnerMapping>,
         executions: &Mutex<Option<Execution>>,
     ) -> Result<Runner, Unavailable> {
+        let remedy = |why: &str| match isolated {
+            Some(mapping) => format!("{why}; run {}", mapping.remedy),
+            None => remedy(why),
+        };
         let timeout = pinned.map_or(TIMEOUT, |p| p.2);
-        let node = match (pinned, env_path("BLINDHUNK_NODE")) {
-            (Some((node, ..)), _) => node.clone(),
-            (None, Some(node)) => node,
-            (None, None) => node_on_path()
+        let node = match (isolated, pinned, env_path("BLINDHUNK_NODE")) {
+            (Some(mapping), ..) => PathBuf::from(&mapping.program),
+            (None, Some((node, ..)), _) => node.clone(),
+            (None, None, Some(node)) => node,
+            (None, None, None) => node_on_path()
                 .ok_or_else(|| Unavailable::runner(remedy("node was not found on PATH")))?,
         };
-        if !node.is_file() {
+        // Isolated paths are container paths: the runner checks what holds them.
+        if isolated.is_none() && !node.is_file() {
             return Err(Unavailable::runner(remedy(&format!(
                 "node binary {} does not exist",
                 node.display()
             ))));
         }
-        let vitest = match (pinned, env_path("BLINDHUNK_VITEST")) {
-            (Some((_, vitest, _)), _) => vitest.clone(),
-            (None, Some(vitest)) => vitest,
-            (None, None) => {
+        let vitest = match (isolated, pinned, env_path("BLINDHUNK_VITEST")) {
+            (Some(_), ..) => PathBuf::from("/deps/node_modules/vitest"),
+            (None, Some((_, vitest, _)), _) => vitest.clone(),
+            (None, None, Some(vitest)) => vitest,
+            (None, None, None) => {
                 runner::checkout_root().join("fixtures/retry/typescript/node_modules/vitest")
             }
         };
-        if !vitest.join("vitest.mjs").is_file() {
+        if isolated.is_none() && !vitest.join("vitest.mjs").is_file() {
             return Err(Unavailable::runner(remedy(&format!(
                 "vitest package {} has no vitest.mjs",
                 vitest.display()
             ))));
         }
-        let Some(version) = vitest_version(&vitest) else {
-            return Err(Unavailable::runner(remedy(&format!(
+        // The host side of the `/deps` mount holds the isolated version.
+        let package = isolated
+            .and_then(|m| m.deps.as_ref())
+            .map_or_else(|| vitest.clone(), |d| d.join("node_modules/vitest"));
+        let version = vitest_version(&package);
+        let unreadable = || {
+            Unavailable::runner(remedy(&format!(
                 "vitest package {} has no readable package.json version",
-                vitest.display()
-            ))));
+                package.display()
+            )))
         };
+        // Isolated, the runner's refusal of unprepared dependencies must come first.
+        if version.is_none() && isolated.is_none() {
+            return Err(unreadable());
+        }
         let work = runner::work_dir()
             .map_err(|e| Unavailable::runner(format!("cannot create a work directory: {e}")))?;
         let dir = node.parent().unwrap_or(Path::new("/usr/bin"));
-        let outcome = runner::run(&Invocation {
+        let probe = Invocation {
             argv: vec![node.display().to_string(), "--version".into()],
             env: runner::sanitized_env(dir, work.path()),
             cwd: work.path().to_path_buf(),
             timeout,
-        })
-        .map_err(|e| {
+        };
+        let outcome = invoke(isolated, &probe).map_err(|e| {
             Unavailable::runner(remedy(&format!("cannot start {}: {e}", node.display())))
         })?;
         runner::note(executions, &outcome);
@@ -237,6 +267,9 @@ mod imp {
                 "node {node_version} cannot run TypeScript probes (needs node 22.18 or newer 22, 24, or 26 and newer)"
             ))));
         }
+        let Some(version) = version else {
+            return Err(unreadable());
+        };
         Ok(Runner {
             node,
             vitest,
@@ -251,7 +284,8 @@ mod imp {
         fn runner(&self) -> Result<&Runner, &Unavailable> {
             self.runner
                 .get_or_init(|| {
-                    discover(self.pinned.as_ref(), &self.executions).inspect_err(|r| {
+                    let (pinned, isolated) = (self.pinned.as_ref(), self.isolated.as_ref());
+                    discover(pinned, isolated, &self.executions).inspect_err(|r| {
                         if !cancel_requested() {
                             eprintln!("error: typescript runner unavailable: {}", r.remedy);
                         }
@@ -305,13 +339,14 @@ mod imp {
         let dir = run.node.parent().unwrap_or(Path::new("/usr/bin"));
         let mut argv = vec![run.node.display().to_string()];
         argv.extend_from_slice(args);
-        let mut outcome = runner::run(&Invocation {
+        let invocation = Invocation {
             argv,
             env: runner::sanitized_env(dir, work),
             cwd: work.to_path_buf(),
             timeout: run.timeout,
-        })
-        .map_err(|e| format!("cannot start {}: {e}", run.node.display()))?;
+        };
+        let mut outcome = invoke(ts.isolated.as_ref(), &invocation)
+            .map_err(|e| format!("cannot start {}: {e}", run.node.display()))?;
         runner::note(&ts.executions, &outcome);
         outcome.argv[0] = "{node}".into();
         let vitest = run.vitest.display().to_string();
@@ -330,6 +365,20 @@ mod imp {
             .split(':')
             .next()
             .is_some_and(|name| name.trim().starts_with("AssertionError"))
+    }
+
+    /// The first line of every error in a report: each file's own message (a load or a hook) and
+    /// each failed test's.
+    fn thrown(doc: &Value) -> Vec<&str> {
+        let files = doc["testResults"].as_array().into_iter().flatten();
+        files
+            .flat_map(|file| {
+                let cases = file["assertionResults"].as_array().into_iter().flatten();
+                std::iter::once(&file["message"])
+                    .chain(cases.map(|case| &case["failureMessages"][0]))
+            })
+            .filter_map(|said| said.as_str()?.lines().next())
+            .collect()
     }
 
     /// `path:line` of the first stack frame inside the work directory (already `{work}`-rewritten).
@@ -399,7 +448,7 @@ mod imp {
             Ok(o) => o,
             Err(e) => return failed(obs, ErrorClass::Internal, e),
         };
-        let class = match runner::forced(&outcome) {
+        let mut class = match runner::forced(&outcome) {
             Some(ErrorClass::Cancelled) => return cancelled(&production.name, Some(&suite.name)),
             Some(class) => Some(class),
             None => classify(
@@ -413,6 +462,18 @@ mod imp {
         };
         if class == Some(ErrorClass::Protocol) {
             obs.remedy = Some(protocol_cause(&outcome, run));
+        }
+        // A file that cannot load, and a hook that threw, say why only in the report.
+        if matches!(
+            class,
+            Some(ErrorClass::Collection | ErrorClass::NonAssertionFailure)
+        ) {
+            let bytes = runner::read_capped_bytes(&report).map(|(bytes, _)| bytes);
+            let doc: Value = serde_json::from_slice(&bytes.unwrap_or_default()).unwrap_or_default();
+            if let Some(remedy) = lacking(ts.isolated.as_ref(), class, &thrown(&doc)) {
+                obs.remedy = Some(remedy);
+                class = Some(ErrorClass::Dependency);
+            }
         }
         finish(obs, class)
     }
@@ -590,7 +651,13 @@ mod imp {
         }
         let report = match runner::probe_report(&outcome, work.path()) {
             Ok(report) => report,
-            Err((class, why)) => return broken(obs, &production.name, count, class, why),
+            Err((class, why)) => {
+                let (class, why) = match lacking(ts.isolated.as_ref(), Some(class), &[&why]) {
+                    Some(remedy) => (ErrorClass::Dependency, remedy),
+                    None => (class, why),
+                };
+                return broken(obs, &production.name, count, class, why);
+            }
         };
         let Some(results) = report["outputs"].as_array().filter(|o| o.len() == count) else {
             let why = "probe JSON has the wrong shape".into();

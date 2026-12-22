@@ -15,11 +15,22 @@ pub struct Python {
     #[cfg(unix)]
     executions: std::sync::Mutex<Option<blindhunk_core::report::Execution>>,
     #[cfg(unix)]
+    isolated: Option<blindhunk_runner::plan::RunnerMapping>,
+    #[cfg(unix)]
     pinned: Option<(std::path::PathBuf, std::time::Duration)>,
 }
 
 #[cfg(unix)]
 impl Python {
+    /// Runs inside the pinned image with the dependencies of `mapping` (`prepare::mapping`).
+    #[doc(hidden)]
+    pub fn isolated(mapping: blindhunk_runner::plan::RunnerMapping) -> Self {
+        Self {
+            isolated: Some(mapping),
+            ..Self::default()
+        }
+    }
+
     /// Uses `python` instead of discovery and `timeout` per invocation instead of 60 s.
     #[doc(hidden)]
     pub fn with_runner(
@@ -99,10 +110,12 @@ mod imp {
         Coverage, CoverageStatus, CoverageUnit, ErrorClass, Execution, ExitKind, Failure,
         Observation,
     };
+    use blindhunk_runner::plan::RunnerMapping;
     use serde_json::Value;
 
     use super::Python;
     use crate::fixture::{Fixture, Source};
+    use crate::prepare::{invoke, lacking};
     use crate::runtime::runner::{self, CaseOutcome, Invocation, RunOutcome, Unavailable};
     use crate::runtime::{
         ProbeResult, blank, cancel_requested, cancelled, failed, finish, probe_failed,
@@ -138,20 +151,27 @@ mod imp {
 
     fn discover(
         pinned: Option<&(PathBuf, Duration)>,
+        isolated: Option<&RunnerMapping>,
         executions: &Mutex<Option<Execution>>,
     ) -> Result<Interpreter, Unavailable> {
+        let remedy = |why: &str| match isolated {
+            Some(mapping) => format!("{why}; run {}", mapping.remedy),
+            None => remedy(why),
+        };
         let timeout = pinned.map_or(TIMEOUT, |(_, t)| *t);
-        let python = match (
-            pinned,
-            std::env::var_os("BLINDHUNK_PYTHON").filter(|v| !v.is_empty()),
-        ) {
-            (Some((path, _)), _) => path.clone(),
-            (None, Some(path)) => {
+        let env = std::env::var_os("BLINDHUNK_PYTHON").filter(|v| !v.is_empty());
+        let python = match (isolated, pinned, env) {
+            (Some(mapping), ..) => PathBuf::from(&mapping.program),
+            (None, Some((path, _)), _) => path.clone(),
+            (None, None, Some(path)) => {
                 std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(path))
             }
-            (None, None) => runner::checkout_root().join("fixtures/retry/python/.venv/bin/python"),
+            (None, None, None) => {
+                runner::checkout_root().join("fixtures/retry/python/.venv/bin/python")
+            }
         };
-        if !python.is_file() {
+        // The isolated interpreter is a container path: the runner checks what holds it.
+        if isolated.is_none() && !python.is_file() {
             return Err(Unavailable::runner(remedy(&format!(
                 "python interpreter {} does not exist",
                 python.display()
@@ -160,7 +180,7 @@ mod imp {
         let work = runner::work_dir()
             .map_err(|e| Unavailable::runner(format!("cannot create a work directory: {e}")))?;
         let dir = python.parent().unwrap_or(Path::new("/usr/bin"));
-        let outcome = runner::run(&Invocation {
+        let probe = Invocation {
             argv: vec![
                 python.display().to_string(),
                 "-I".into(),
@@ -170,8 +190,8 @@ mod imp {
             env: runner::sanitized_env(dir, work.path()),
             cwd: work.path().to_path_buf(),
             timeout,
-        })
-        .map_err(|e| {
+        };
+        let outcome = invoke(isolated, &probe).map_err(|e| {
             Unavailable::runner(remedy(&format!("cannot start {}: {e}", python.display())))
         })?;
         runner::note(executions, &outcome);
@@ -206,7 +226,8 @@ mod imp {
         fn interpreter(&self) -> Result<&Interpreter, &Unavailable> {
             self.interpreter
                 .get_or_init(|| {
-                    discover(self.pinned.as_ref(), &self.executions).inspect_err(|r| {
+                    let (pinned, isolated) = (self.pinned.as_ref(), self.isolated.as_ref());
+                    discover(pinned, isolated, &self.executions).inspect_err(|r| {
                         if !cancel_requested() {
                             eprintln!("error: python runner unavailable: {}", r.remedy);
                         }
@@ -254,13 +275,14 @@ mod imp {
         // Only pytest itself runs: a plugin on the interpreter's path must not change results.
         let mut env = runner::sanitized_env(dir, work);
         env.push(("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()));
-        let mut outcome = runner::run(&Invocation {
+        let invocation = Invocation {
             argv,
             env,
             cwd: work.to_path_buf(),
             timeout: interp.timeout,
-        })
-        .map_err(|e| format!("cannot start {}: {e}", interp.python.display()))?;
+        };
+        let mut outcome = invoke(py.isolated.as_ref(), &invocation)
+            .map_err(|e| format!("cannot start {}: {e}", interp.python.display()))?;
         runner::note(&py.executions, &outcome);
         outcome.argv[0] = "{python}".into();
         runner::record(&outcome, obs);
@@ -364,11 +386,27 @@ mod imp {
             Ok(o) => o,
             Err(e) => return failed(obs, ErrorClass::Internal, e),
         };
-        let class = match runner::forced(&outcome) {
+        let mut class = match runner::forced(&outcome) {
             Some(ErrorClass::Cancelled) => return cancelled(&production.name, Some(&suite.name)),
             Some(class) => Some(class),
             None => classify(&mut obs, fx, &outcome, &junit, work.path()),
         };
+        // What was thrown, its type first: the failed tests' messages, else pytest's `E` lines.
+        let said: Vec<&str> = match class {
+            Some(ErrorClass::NonAssertionFailure) => {
+                obs.failures.iter().map(|f| f.message.as_str()).collect()
+            }
+            _ => outcome
+                .stdout
+                .lines()
+                .filter_map(|l| l.strip_prefix("E "))
+                .map(str::trim_start)
+                .collect(),
+        };
+        if let Some(remedy) = lacking(py.isolated.as_ref(), class, &said) {
+            obs.remedy = Some(remedy);
+            class = Some(ErrorClass::Dependency);
+        }
         finish(obs, class)
     }
 
@@ -509,7 +547,13 @@ mod imp {
         }
         let report = match runner::probe_report(&outcome, work.path()) {
             Ok(report) => report,
-            Err((class, why)) => return broken(obs, &production.name, count, class, why),
+            Err((class, why)) => {
+                let (class, why) = match lacking(py.isolated.as_ref(), Some(class), &[&why]) {
+                    Some(remedy) => (ErrorClass::Dependency, remedy),
+                    None => (class, why),
+                };
+                return broken(obs, &production.name, count, class, why);
+            }
         };
         let results = report["outputs"].as_array().filter(|o| o.len() == count);
         let (Some(results), Some(executed), Some(total)) = (

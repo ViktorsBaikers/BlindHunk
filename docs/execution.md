@@ -10,7 +10,7 @@ argv, the input files, an environment allowlist, caps and the result files to co
 | --- | --- | --- |
 | `inspect` | Runs no project code; a plan at this tier is refused with `tier_forbids_execution` | not selectable (`snapshot` never executes) |
 | `trusted-local` | Private scratch copy on the host, sanitized environment, own session, polled caps and rlimits | `demo --runtime python` or `typescript`, the default; `--tier trusted-local` is the same |
-| `isolated` | OCI container from a digest-pinned image | not yet selectable; `--tier` accepts only `trusted-local` |
+| `isolated` | OCI container from a digest-pinned image with prepared dependencies | `demo --runtime python` or `typescript` with `--tier isolated` |
 
 Every report of a `python` or `typescript` run carries the tier's note in `run.containment_note` and, once something
 ran or was refused, in `run.execution`:
@@ -30,6 +30,51 @@ and container-host variables are never passed on, even when a plan lists them. T
 process of the run is killed before the run returns. SIGINT or SIGTERM cancels the run and exits 130; a second one
 ends blindhunk at once, without cleanup.
 
+## Prerequisites
+
+The `isolated` tier runs only on Linux and needs:
+
+- Docker 29 or newer, with `docker version` succeeding;
+- membership of the `docker` group (or another way to reach the daemon);
+- cgroup v2 at `/sys/fs/cgroup`: `stat -f -c %T /sys/fs/cgroup` prints `cgroup2fs`;
+- prepared dependencies, once per runtime: `blindhunk demo prepare --runtime python --apply` and
+  `blindhunk demo prepare --runtime typescript --apply`.
+
+Contributors set `BLINDHUNK_REQUIRE_DOCKER=1` for the Docker-backed tests, so a missing daemon fails them instead of
+being reported as `NOT-RUN`. `crates/blindhunk-cli/tests/execution_isolated.rs` also needs both runtimes prepared with
+`BLINDHUNK_HOME=$PWD/target/bh-isolated-home` set, from the checkout root.
+
+When the daemon, the pinned image or the dependencies are missing, the run is refused with `isolation_unavailable` and
+the command that fixes it. It never runs at another tier, pulls an image or installs anything.
+
+## Prepare
+
+`blindhunk demo prepare --runtime python|typescript [--apply]` builds the dependencies of the `isolated` tier. It is
+unstable and hidden from `--help`; a later `doctor --fix` is meant to take it over.
+
+Without `--apply` it prints the image, the lockfile and its BLAKE3, the target directory and the install commands,
+then `nothing changed`. It starts nothing and writes nothing.
+
+With `--apply` it pulls the pinned image if it is not there, then builds in a container that has a network:
+
+- `python`: a venv, then `pip install --require-hashes --only-binary=:all: --no-deps` of
+  `fixtures/retry/python/requirements-dev.txt`. An entry without `--hash=` is refused before anything starts;
+- `typescript`: `npm ci --ignore-scripts` from `fixtures/retry/typescript/package-lock.json`. A registry entry
+  whose `integrity` is not one or more well-formed `sha512` hashes is refused before anything starts.
+
+It reports `prepare: step <n>/<total>: <step>` on stderr. The result is `<cache>/deps/<runtime>/<key>`, mounted
+read-only into runs; `<key>` changes with the image or the lockfile. `.blindhunk-prepared` is written last, so a
+failed or interrupted preparation is never used. A second preparation of the same runtime waits for the first. A
+failure names its step and exits 2; SIGINT exits 130. `--offline` allows the preview only: with `--apply` it exits 3
+`conflicting_arguments`.
+
+A prepared directory is trusted by its stamp: its contents are not verified again. To rebuild it, delete
+`<cache>/deps/<runtime>/<key>` and run `--apply`.
+
+`<cache>` is `$XDG_CACHE_HOME/blindhunk` (`~/.cache/blindhunk`), or `$BLINDHUNK_HOME/cache`. `<cache>/deps` is
+disposable. `blindhunk data purge --all` does not remove it: while `<cache>/deps` is a real directory (not a link),
+`<cache>` is listed as kept with its store marker, so `cache` commands and later purges still work.
+
 ## Caps
 
 `run.execution.caps` lists every cap as `{cap, limit, status}`. `status` says how firmly the limit holds:
@@ -40,19 +85,29 @@ ends blindhunk at once, without cleanup.
 | `detected` | Measured by polling every 100 ms; the run can overshoot before it is killed |
 | `not_enforced` | Recorded only; nothing holds it |
 
-| `cap` | Unit of `limit` | Default | `trusted-local` status |
-| --- | --- | --- | --- |
-| `wall_time` | ms | 60000 | `enforced` |
-| `stdout`, `stderr` | bytes | 1048576 each | `enforced` |
-| `scratch_bytes` | bytes | 268435456 | `detected` |
-| `scratch_files` | files | 10000 | `detected` |
-| `file_size` | bytes, per file | 268435456 | `enforced` (`RLIMIT_FSIZE`) |
-| `memory` | bytes, resident, whole process tree | 2147483648 | `detected` |
-| `processes` | live processes | 256 | `detected` |
-| `cpu_time` | ms, per process, rounded up to whole seconds | 60000 | `enforced` (`RLIMIT_CPU`) |
-| `cpu_rate` | CPUs | 2 | `not_enforced` |
-| `artifact_count` | files | 64 | `enforced` |
-| `artifact_bytes` | bytes, all result files together | 268435456 | `enforced` |
+| `cap` | Unit of `limit` | Default | `trusted-local` status | `isolated` status |
+| --- | --- | --- | --- | --- |
+| `wall_time` | ms | 60000 | `enforced` | `enforced` |
+| `stdout`, `stderr` | bytes | 1048576 each | `enforced` | `enforced` |
+| `scratch_bytes` | bytes | 268435456 | `detected` | `enforced` (tmpfs) |
+| `scratch_files` | files | 10000 | `detected` | `enforced` (tmpfs) |
+| `file_size` | bytes, per file | 268435456 | `enforced` (`RLIMIT_FSIZE`) | not listed: the tmpfs bounds it |
+| `memory` | bytes, resident, whole process tree | 2147483648 | `detected` | `enforced` |
+| `processes` | live processes (threads count at `isolated`) | 256 | `detected` | `enforced` |
+| `cpu_time` | ms, per process, rounded up to whole seconds | 60000 | `enforced` (`RLIMIT_CPU`) | `not_enforced` |
+| `cpu_rate` | CPUs | 2 | `not_enforced` | `enforced` (throttled) |
+| `artifact_count` | files | 64 | `enforced` | `enforced` |
+| `artifact_bytes` | bytes, all result files together | 268435456 | `enforced` | `enforced` |
+
+At `isolated`, the cgroup event counts and the free space of the tmpfs mounts are read after a run that ended by
+itself:
+
+- attribution is inclusive: a tolerated fork failure, a host-wide OOM kill or a nearly full tmpfs can be reported as
+  a cap;
+- a breach by a background process after the main process has exited may be missed;
+- the scratch caps apply to each of the two writable mounts (`/scratch` and `/dev/shm`), not to their sum;
+- all result files share a 30 s collection deadline; on a slow host one that is not collected in time is a listed
+  refusal.
 
 On macOS `scratch_bytes`, `scratch_files`, `memory` and `processes` are `not_enforced` and a `setsid` child can
 escape the kill. A result file (JUnit XML, Vitest JSON) over 16777216 bytes is rejected when it is read.
@@ -69,6 +124,7 @@ A run that does not exit by itself is inconclusive, never a pass or a fail:
 | refused before anything started | `refused`, or `unsupported_platform` | `remedy`, `run.execution.refusals[]` |
 | killed by a signal | `non_assertion_failure` (`runner_unavailable` for the version probe) | |
 | the runner could not start or copy an input | `internal` (`runner_unavailable` for the version probe) | `remedy` |
+| `isolated` only: tests could not be collected for want of the network or a module, or a test or hook threw a network error | `dependency` | the `prepare` command as `remedy` |
 
 Cancellation is reported as `cancelled`. Three endings are ambiguous; all of them are inconclusive:
 

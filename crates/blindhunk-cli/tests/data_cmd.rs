@@ -1075,6 +1075,30 @@ fn export_ignores_an_unreadable_cache_directory() {
 }
 
 #[test]
+fn purge_keeps_the_cache_a_store_while_prepared_deps_remain() {
+    let w = World::new();
+    w.demo("app");
+    let prepared = w.home.join("cache/deps/python/0123456789abcdef");
+    fs::create_dir_all(&prepared).unwrap();
+    fs::write(prepared.join("wheel"), b"keep").unwrap();
+    let purge = &["data", "purge", "--all", "--yes"][..];
+    for args in [
+        purge,
+        &["cache", "repair"],
+        &["cache", "prune", "--yes"],
+        purge,
+    ] {
+        let out = w.run(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+    }
+    assert!(prepared.join("wheel").is_file());
+    fs::remove_dir_all(w.home.join("cache/deps")).unwrap();
+    let out = w.run(purge);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!w.home.join("data").exists() && !w.home.join("cache").exists());
+}
+
+#[test]
 fn interrupted_purge_leftovers_are_completed_by_a_rerun() {
     let w = World::new();
     w.demo("app");

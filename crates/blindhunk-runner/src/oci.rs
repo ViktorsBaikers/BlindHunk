@@ -486,7 +486,7 @@ pub fn pull(ctx: &Context, image: &Image) -> io::Result<()> {
         &args(&["pull", "--quiet", image.reference]),
         PULL_LIMIT,
         CONTROL_CAP,
-        false,
+        true,
     )?;
     match out.code {
         Some(0) => Ok(()),
@@ -1430,6 +1430,25 @@ mod tests {
             std::thread::sleep(SLICE);
         }
         fake
+    }
+
+    #[test]
+    fn cancel_interrupts_a_pull() {
+        let tmp = tempfile::tempdir().unwrap();
+        let started = tmp.path().join("started");
+        let body = format!(": > {}\nexec sleep 20", started.display());
+        let ctx = Context {
+            docker: DockerCli {
+                program: fake_docker(tmp.path(), &body),
+                env: Vec::new(),
+            },
+            cancel: Arc::new(move || started.exists()),
+            ..Context::default()
+        };
+        let began = Instant::now();
+        let ended = pull(&ctx, &images::BUSYBOX).map_err(|e| e.kind());
+        assert_eq!(ended, Err(io::ErrorKind::Interrupted));
+        assert!(began.elapsed() < Duration::from_secs(10));
     }
 
     /// Every docker call goes through `docker` and appends one `tool:docker <argv>` line.

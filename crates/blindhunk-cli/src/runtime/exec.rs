@@ -20,39 +20,9 @@ pub struct Ending {
 
 /// Runs a caller-built plan the way the adapters' runs go: cancellable, under the observer in
 /// `ctx` (`runtime::context()` supplies the bridge's).
-pub fn run_plan(mut plan: Plan, ctx: &Context) -> RunResult {
+pub fn run_plan(plan: Plan, ctx: &Context) -> RunResult {
     blindhunk_runner::cancel::install();
-    // The runner notices an output overflow only while the child still runs. One byte of slack
-    // shows an overflow by a child that had already left, which must not pass as a clean exit.
-    let (out, err) = (plan.caps.stdout, plan.caps.stderr);
-    plan.caps.stdout = out.saturating_add(1);
-    plan.caps.stderr = err.saturating_add(1);
-    let mut result = blindhunk_runner::execute(&plan, ctx);
-    for (cap, limit, bytes) in [
-        (Cap::Stdout, out, &mut result.stdout),
-        (Cap::Stderr, err, &mut result.stderr),
-    ] {
-        for record in result.execution.caps.iter_mut().filter(|r| r.cap == cap) {
-            record.limit = limit;
-        }
-        if bytes.len() as u64 <= limit {
-            continue;
-        }
-        bytes.truncate(limit as usize);
-        match result.termination {
-            Termination::Exited(_) | Termination::Signaled(_) => {
-                result.termination = Termination::CapExceeded(cap);
-                result.artifacts.clear();
-            }
-            Termination::Timeout
-            | Termination::CapExceeded(_)
-            | Termination::Cancelled
-            | Termination::BudgetUnobservable(_)
-            | Termination::Refused(_)
-            | Termination::Error(_) => {}
-        }
-    }
-    result
+    blindhunk_runner::execute(&plan, ctx)
 }
 
 fn cap_of(cap: Cap) -> (report::Cap, &'static str) {
@@ -581,5 +551,14 @@ mod tests {
             4,
             "a refusal spawns nothing"
         );
+
+        // Output of exactly the cap is within it.
+        for script in ["printf 12345678", "printf 12345678 >&2"] {
+            let mut full = plan(&["sh", "-c", script]);
+            (full.caps.stdout, full.caps.stderr) = (8, 8);
+            let result = run_plan(full, &ctx);
+            assert_eq!(result.termination, Termination::Exited(0));
+            assert_eq!(result.stdout.len().max(result.stderr.len()), 8);
+        }
     }
 }

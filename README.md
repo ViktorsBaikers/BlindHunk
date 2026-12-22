@@ -18,7 +18,7 @@ the exit code the command returns.
 ## Usage
 
 ```text
-blindhunk demo [--runtime native|python|typescript] [--tier trusted-local]
+blindhunk demo [--runtime native|python|typescript] [--tier trusted-local|isolated]
                [--stage broken|code-only|restored]... [--variant NAME] [--fixture-dir PATH] [--format text|json | --json]
                [--output PATH] [--replay FILE] [--no-color] [--offline] [--no-input]
 blindhunk snapshot [PATH] [--format text|json | --json] [--no-color]
@@ -30,7 +30,7 @@ blindhunk --help | --version
 | Flag | Meaning |
 | --- | --- |
 | `--runtime` | `native` (default, built in), `python` (pytest) or `typescript` (Vitest) |
-| `--tier` | Execution tier of `python` and `typescript`: `trusted-local` (default, see [docs/execution.md](docs/execution.md)); not for `native` |
+| `--tier` | Execution tier of `python` and `typescript`: `trusted-local` (default) or `isolated` (needs Docker and `demo prepare`; see [docs/execution.md](docs/execution.md)); not for `native` |
 | `--stage` | Report only this stage; repeatable. Default: all three |
 | `--variant` | Fixture variant; default `standard`. Every bundled fixture (native, python, typescript) also has `mixed-block` and `removed-contract` |
 | `--fixture-dir PATH` | Run the native fixture tree at PATH instead of the bundled one (native only; layout in [docs/fixture-format.md](docs/fixture-format.md)) |
@@ -38,7 +38,7 @@ blindhunk --help | --version
 | `--output PATH` | Write the report to a new file instead of stdout. Refuses an existing path and never overwrites |
 | `--replay FILE` | Re-render a stored JSON report without running anything; incompatible with `--runtime`, `--tier`, `--stage`, `--variant`, `--fixture-dir` |
 | `--no-color` | No colour; also off when stdout is not a terminal or `NO_COLOR` is set and non-empty |
-| `--offline`, `--no-input` | Accepted no-ops: the demo is always offline and non-interactive |
+| `--offline`, `--no-input` | Accepted for compatibility. `--offline` does not block the network at `trusted-local`, and `demo prepare --apply` conflicts with it; the demo never prompts |
 
 Reports follow `schemas/report.v1.schema.json`. A replayed text report starts with a `REPLAY` line and a
 replayed JSON report carries `replay.source_run_id` (the stored `run.run_id`); both exit 0 whatever the stored
@@ -57,7 +57,7 @@ The JSON record follows `schemas/snapshot.v1.schema.json`; fields are described 
 | --- | --- |
 | 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay |
 | 1 | The demonstration did not match its expectations |
-| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, or `snapshot`, `cache` or `data` found the store busy |
+| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, a run ended as `budget_exhausted`, `budget_unobservable`, `malformed_output` or `refused`, `demo prepare --apply` failed, or `snapshot`, `cache` or `data` found the store busy |
 | 3 | Invalid invocation or refusal (see Errors) |
 | 130 | Cancelled by SIGINT, or for `demo` also SIGTERM. For `demo` stdout stays empty, stderr says `cancelled; N cells not run` and no `--output` file is left behind. The other commands end by the signal, without a message, and an interrupted `data export` can leave `<output>.tmp-<hex>`, which is safe to delete. |
 
@@ -140,7 +140,7 @@ under `unmarked`; `cache prune --yes` and `cache repair` then exit 3 `store_erro
 
 ## Provisioning the external runners
 
-The native runtime needs nothing. Run these from the repository root once; the demo never installs anything.
+The native runtime needs nothing. Run these from the repository root once; running the demo never installs anything.
 
 Python (needs `uv` and Python 3; pytest and its dependencies are pinned with hashes in `requirements-dev.txt`):
 
@@ -162,10 +162,20 @@ npm ci --prefix fixtures/retry/typescript --ignore-scripts
 
 Without them `--runtime python` or `--runtime typescript` exits 2 with the exact command above in its
 `remedy`. `BLINDHUNK_PYTHON`, `BLINDHUNK_NODE` and `BLINDHUNK_VITEST` point the demo at another interpreter,
-node binary or Vitest package. External runners only ever see the bundled fixtures and run at the `trusted-local`
+node binary or Vitest package.
+
+`--tier isolated` uses neither: it runs in pinned Docker images with its own dependencies, which
+`blindhunk demo prepare --runtime python --apply` (and `--runtime typescript`) installs into the user cache.
+Without `--apply` the command prints what it would do and changes nothing; see
+[docs/execution.md](docs/execution.md#prepare).
+
+External runners only ever see the bundled fixtures and run by default at the `trusted-local`
 tier: argv-only approved runner, sanitized environment, private scratch copy, time and output limits; this is not
 hostile-code containment: the network stays open, absolute paths outside scratch stay readable, a Git worktree alone
-provides checkout separation only, and polled caps may overshoot by one poll interval before the kill. Tiers, caps
+provides checkout separation only, and polled caps may overshoot by one poll interval before the kill. At
+`isolated` they run in an OCI container from a digest-pinned image with no network, read-only inputs and
+dependencies, private tmpfs scratch, all capabilities dropped, no-new-privileges and a non-root user; the host
+kernel is shared, so this is not a hostile multi-tenant sandbox. Tiers, caps
 and residual risks are in [docs/execution.md](docs/execution.md).
 
 ## Development

@@ -161,7 +161,14 @@ pub fn plan(location: &Location, scope: PurgeScope) -> Result<PurgePlan, RootErr
         if marked(&location.data) {
             store_files.push(location.data.join("key"));
         }
-        store_files.extend(bases.iter().map(|b| b.join(MARKER)));
+        // The cache stays a store while prepared dependencies live in it.
+        let deps = std::fs::symlink_metadata(location.cache.join("deps")).is_ok_and(|m| m.is_dir());
+        store_files.extend(
+            bases
+                .iter()
+                .filter(|b| !(deps && b.as_path() == location.cache))
+                .map(|b| b.join(MARKER)),
+        );
         store_dirs.extend(bases.iter().map(|b| b.join("roots")));
         store_dirs.extend(bases.iter().map(|b| (*b).clone()));
         // Left by an earlier purge that was interrupted after deleting every file.
@@ -227,7 +234,8 @@ fn lock(db: &Path) -> Result<Option<Connection>, StoreError> {
 /// left. Refuses, deleting nothing, when a store directory is a symlink or lacks a valid marker.
 /// Files go first and the markers last, directories after, so an interruption leaves either a
 /// marked store (a rerun finishes the job) or only empty `roots/<id>` directories, which discovery
-/// reports as leftovers and a rerun of `--all` removes. A root is `remaining` when its directory is
+/// reports as leftovers and a rerun of `--all` removes. The cache marker is not planned while
+/// `<cache>/deps` is a directory, so what is left there is still a marked store. A root is `remaining` when its directory is
 /// still there afterwards (a new database, or unknown files kept inside it).
 pub fn apply(plan: &PurgePlan) -> Result<Applied, StoreError> {
     if !plan.unmarked.is_empty() {

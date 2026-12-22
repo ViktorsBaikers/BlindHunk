@@ -232,7 +232,7 @@ pub fn read_capped_bytes(path: &Path) -> io::Result<(Vec<u8>, bool)> {
 }
 
 /// Every regular file below `dir`, keyed by its path relative to `root`.
-fn inputs(root: &Path, dir: &Path, out: &mut Vec<Input>) -> io::Result<()> {
+pub(crate) fn inputs(root: &Path, dir: &Path, out: &mut Vec<Input>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -248,7 +248,7 @@ fn inputs(root: &Path, dir: &Path, out: &mut Vec<Input>) -> io::Result<()> {
 }
 
 /// `arg` with a path into the invocation's work directory turned into the run's.
-fn map_arg(arg: &str, cwd: &str) -> Arg {
+pub(crate) fn map_arg(arg: &str, cwd: &str) -> Arg {
     match arg.split_once(cwd) {
         Some((prefix, rest)) if rest.is_empty() || rest.starts_with('/') => Arg::Work {
             prefix: prefix.into(),

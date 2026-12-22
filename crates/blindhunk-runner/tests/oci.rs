@@ -749,6 +749,18 @@ fn capability_failures_refuse_isolation_unavailable() {
     );
     assert!(labelled(&id).is_empty());
 
+    // The daemon itself reports the dependencies of a `Run` plan as read-only.
+    let spy = Arc::new(Spy::default());
+    let mut held = ctx(&dir_in(tmp.path(), "held"), &run_id("deps-held"));
+    held.observer = Some(spy.clone());
+    let mut long = iso("sleep 1");
+    long.mapping.deps = Some(deps.clone());
+    assert_eq!(execute(&long, &held).termination, Termination::Exited(0));
+    let inspect = spy.inspect.lock().unwrap().clone().expect("inspected");
+    let mounts = inspect["Mounts"].as_array().unwrap();
+    let mount = mounts.iter().find(|m| m["Destination"] == "/deps");
+    assert_eq!(mount.expect("/deps mounted")["RW"], false);
+
     // A mapping without an image is refused too.
     let mut plan = iso("true");
     plan.mapping.image = None;

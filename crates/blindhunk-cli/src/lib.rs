@@ -5,6 +5,7 @@ pub mod demo;
 pub mod expect;
 pub mod fixture;
 pub mod native;
+pub mod prepare;
 pub mod render;
 pub mod replay;
 pub mod runtime;
@@ -16,10 +17,15 @@ use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use blindhunk_core::report::{CheckStatus, Report, State};
+use blindhunk_core::report::{CheckStatus, Report, State, TrustTier};
+use blindhunk_repo::store::Location;
+use blindhunk_runner::outcome::ISOLATED_NOTE;
 use clap::Parser;
 
-use cli::{Cli, CliError, Command, DemoArgs, EXIT_INVALID, ErrorCode, Format, RuntimeArg};
+use cli::{
+    Cli, CliError, Command, DemoArgs, DemoCommand, EXIT_INVALID, ErrorCode, Format, PrepareArgs,
+    RuntimeArg, TierArg,
+};
 use fixture::FixtureSource;
 use render::write_report;
 
@@ -182,6 +188,58 @@ pub fn color_for(args: &DemoArgs, stdout_is_terminal: bool, no_color_env: Option
     )
 }
 
+/// The python or typescript demo at the isolated tier; a refusal stays one, at that tier.
+fn run_isolated(args: &DemoArgs) -> Result<Report, CliError> {
+    let opts = args.options();
+    let source = source(args)?;
+    let fixture = fixture::load(opts.runtime, &opts.variant, &source)?;
+    let expected = fixture::load_expected(opts.runtime, &source)?;
+    #[cfg(unix)]
+    let rt: Box<dyn runtime::Runtime> = {
+        use runtime::{python::Python, typescript::Typescript};
+        let cache = Location::from_env()?.cache;
+        let mapping = |which| prepare::mapping(which, &cache).map_err(lockfile_error);
+        if args.runtime == RuntimeArg::Python {
+            Box::new(Python::isolated(mapping(prepare::Runtime::Python)?))
+        } else {
+            Box::new(Typescript::isolated(mapping(prepare::Runtime::Typescript)?))
+        }
+    };
+    // No external runtime runs here, at any tier.
+    #[cfg(not(unix))]
+    let rt = runtime::registry(opts.runtime);
+    let mut report = demo::run_with(&*rt, &fixture, &expected, &opts)?;
+    report.run.trust_tier = TrustTier::Isolated;
+    report.run.containment_note = ISOLATED_NOTE.into();
+    Ok(report)
+}
+
+fn lockfile_error(e: io::Error) -> CliError {
+    CliError::new(ErrorCode::IoError, e.to_string())
+}
+
+fn prepare_deps(
+    args: &PrepareArgs,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, CliError> {
+    let location = Location::from_env()?;
+    let source = args.runtime.source();
+    if !args.apply {
+        let plan = prepare::preview(args.runtime, &source, &location.cache);
+        return write_report(out, &plan.map_err(lockfile_error)?, "preview", 0);
+    }
+    #[cfg(unix)]
+    {
+        Ok(prepare::apply(args.runtime, &source, &location, out, err))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = writeln!(err, "error: preparation needs Linux");
+        Ok(2)
+    }
+}
+
 pub fn execute(args: &DemoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, CliError> {
     if let Some(path) = &args.output
         && fs::symlink_metadata(path).is_ok()
@@ -196,6 +254,7 @@ pub fn execute(args: &DemoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Res
     }
     let report = match &args.replay {
         Some(path) => replay::load(path)?,
+        None if args.tier == Some(TierArg::Isolated) => run_isolated(args)?,
         None => demo::run_in(&args.options(), &source(args)?)?,
     };
     let color = color_for(
@@ -235,7 +294,12 @@ pub fn run() -> ExitCode {
         Command::Demo(args) => {
             // Only the demo polls the flag; elsewhere a signal must end the process at once.
             runtime::cancel_install();
-            (execute(args, &mut out, &mut err), args.format())
+            match &args.command {
+                Some(DemoCommand::Prepare(prepare)) => {
+                    (prepare_deps(prepare, &mut out, &mut err), Format::Text)
+                }
+                None => (execute(args, &mut out, &mut err), args.format()),
+            }
         }
         Command::Snapshot(args) => (
             snapshot_cmd::execute(args, &mut out).map_err(|e| e.in_command("snapshot")),
