@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+mod support;
+
 use blindhunk_cli::fixture::{self, FixtureSource, Source};
 use blindhunk_cli::runtime::{self, Runtime, typescript::Typescript};
 use blindhunk_core::report::{
@@ -336,6 +338,7 @@ fn typescript_unavailable_is_inconclusive_with_remedy() {
 }
 
 fn run_custom(test_file: &str) -> Observation {
+    support::temp_home();
     require_vitest();
     let fx = fixture::load(
         RuntimeKind::TypescriptVitest,
@@ -584,6 +587,7 @@ fn vitest_sees_only_the_sanitized_env() {
 
 #[test]
 fn vitest_timeout_is_inconclusive_timeout() {
+    support::temp_home();
     let scratch = tempfile::tempdir().unwrap();
     let fake = script(
         scratch.path(),

@@ -12,7 +12,7 @@ use crate::audit;
 use crate::env::child_env;
 use crate::outcome::{
     Artifact, Backend, Cap, CapRecord, CapStatus, Execution, RunObserver, RunResult, Skipped,
-    Start, TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS, Termination,
+    Start, TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS, Termination, leftover, note_leftover,
 };
 use crate::plan::{Arg, Caps, Context, Plan};
 use crate::scratch::{self, Mode, Scratch};
@@ -128,6 +128,8 @@ struct Done {
     refused_artifacts: Vec<Skipped>,
     skipped_inputs: Vec<Skipped>,
     work_path: PathBuf,
+    /// Why the scratch is still there.
+    leftover: Option<String>,
 }
 
 impl Done {
@@ -140,6 +142,7 @@ impl Done {
             refused_artifacts: Vec::new(),
             skipped_inputs: Vec::new(),
             work_path,
+            leftover: None,
         }
     }
 
@@ -192,7 +195,7 @@ pub fn run(plan: &Plan, ctx: &Context) -> RunResult {
     if let Some(observer) = &ctx.observer {
         observer.on_end();
     }
-    RunResult {
+    let mut result = RunResult {
         run_id: ctx.run_id.clone(),
         termination: done.termination,
         stdout: done.stdout,
@@ -213,7 +216,11 @@ pub fn run(plan: &Plan, ctx: &Context) -> RunResult {
             residual_risks: TRUSTED_LOCAL_RISKS.map(String::from).to_vec(),
             recovered_runs: 0,
         },
+    };
+    if let Some(why) = done.leftover {
+        note_leftover(&mut result.execution, &why);
     }
+    result
 }
 
 fn go(plan: &Plan, ctx: &Context) -> Done {
@@ -285,6 +292,11 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         }
     }
     done.skipped_inputs = skipped_inputs;
+    // Strays are swept first, so nothing still writes into what is about to go.
+    drop(active);
+    if let Err(e) = scratch.remove() {
+        done.leftover = Some(leftover(&mut done.termination, e));
+    }
     done
 }
 
@@ -409,13 +421,10 @@ impl Drain {
         })
     }
 
-    /// Waits a bounded time for EOF (the tree is dead, so it comes at once), then takes what was
-    /// read and whether it passed the cap.
-    fn finish(self) -> (Vec<u8>, bool) {
-        for _ in 0..200 {
-            if self.handle.is_finished() {
-                break;
-            }
+    /// Waits until `end` for EOF (the tree is dead, so it comes at once), then takes what was
+    /// read and whether it passed the cap. The drains of one run share `end`.
+    fn finish(self, end: Instant) -> (Vec<u8>, bool) {
+        while !self.handle.is_finished() && Instant::now() < end {
             std::thread::sleep(SLICE);
         }
         let bytes = std::mem::take(&mut *self.buf.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1072,8 +1081,9 @@ fn supervise(
     };
     let mut done = Done::new(termination, work.clone());
     let (out_over, err_over);
-    (done.stdout, out_over) = drains.0.finish();
-    (done.stderr, err_over) = drains.1.finish();
+    let end = Instant::now() + Duration::from_secs(2);
+    (done.stdout, out_over) = drains.0.finish(end);
+    (done.stderr, err_over) = drains.1.finish(end);
     // The root can leave before the loop sees an overflow: the drains have the last word.
     if (out_over || err_over)
         && matches!(

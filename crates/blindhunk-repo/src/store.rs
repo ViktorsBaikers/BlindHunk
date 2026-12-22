@@ -413,16 +413,22 @@ fn unmarked_reason(dir: &Path) -> Option<&'static str> {
 }
 
 /// `dir` and its empty `roots/<id>` directories when a purge was interrupted after it deleted every
-/// file, marker included; `None` when anything else is there (files, symlinks, other names).
-fn leftover_dirs(dir: &Path) -> Option<Vec<PathBuf>> {
+/// file, marker included; `None` when anything else is there (files, symlinks, other names). The
+/// runner's crash journal, a real `journal` directory in the data directory, is not anything else:
+/// it is never listed, and then neither is `dir`, which holds it.
+fn leftover_dirs(dir: &Path, data: bool) -> Option<Vec<PathBuf>> {
     let real = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     if !real(dir) || std::fs::symlink_metadata(dir.join(MARKER)).is_ok() {
         return None;
     }
     let roots = dir.join("roots");
     let mut out = Vec::new();
+    let mut journaled = false;
     for e in std::fs::read_dir(dir).ok()? {
-        if e.ok()?.file_name() != "roots" {
+        let name = e.ok()?.file_name();
+        if data && name == "journal" && real(&dir.join(&name)) {
+            journaled = true;
+        } else if name != "roots" {
             return None;
         }
     }
@@ -442,7 +448,9 @@ fn leftover_dirs(dir: &Path) -> Option<Vec<PathBuf>> {
     } else if std::fs::symlink_metadata(&roots).is_ok() {
         return None;
     }
-    out.push(dir.to_path_buf());
+    if !journaled {
+        out.push(dir.to_path_buf());
+    }
     Some(out)
 }
 
@@ -548,7 +556,7 @@ pub(crate) fn discover_in(
             Ok(_) => {}
         }
         if let Some(reason) = unmarked_reason(base) {
-            if let Some(dirs) = leftover_dirs(base) {
+            if let Some(dirs) = leftover_dirs(base, is_data) {
                 leftovers.extend(dirs);
                 continue;
             }

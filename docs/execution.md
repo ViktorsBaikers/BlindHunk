@@ -27,8 +27,8 @@ ran or was refused, in `run.execution`:
 A `trusted-local` run works in a new `bh-work-*` directory under `TMPDIR` (0700) holding a copy of the inputs,
 with `HOME`, `TMPDIR` and the `XDG_*` directories inside it. Token, secret, password, cloud-credential, SSH-agent
 and container-host variables are never passed on, even when a plan lists them. The directory is removed and every
-process of the run is killed before the run returns. SIGINT or SIGTERM cancels the run and exits 130; a second one
-ends blindhunk at once, without cleanup.
+process of the run is killed before the run returns; [Recovery](#recovery) says what happens when that fails. SIGINT
+or SIGTERM cancels the run and exits 130; a second one ends blindhunk at once, without cleanup.
 
 ## Prerequisites
 
@@ -178,13 +178,66 @@ A probe report over 4 MiB once indented is `malformed_output`, and `--replay` re
 BlindHunk checks that a report agrees with itself and with the exit code, not that the tests ran: a runner that
 lies consistently can still pass, and so can a suite that stops pytest early with its own subclass of `Exit`.
 
+## Recovery
+
+Before anything can run, each run is journaled in `<data>/journal/<run id>.jsonl` (`<data>` is
+`$BLINDHUNK_HOME/data` or the XDG data directory; directory 0700, file 0600, every record but a descendant's
+fsynced): the owner's pid and start time, the boot id and pid namespace, the scratch path, the `bh-work-*` directory
+the CLI staged the runner's files in, the container name and label, then the root process before it is released, each
+descendant and the container id. No argument, environment name or value, or output is recorded. A run that cleans up
+removes its file. If the journal cannot be written, nothing runs.
+
+`demo --runtime python|typescript` and `demo prepare --apply` first recover the runs whose BlindHunk process is dead.
+`snapshot`, native `demo`, `--replay` and the preparation preview never do. Recovery:
+
+- sends SIGKILL only to a journaled pid whose start time and process group still match, and to what descends from
+  it at that moment; after a reboot it signals nothing and only removes containers and directories;
+- removes only containers labelled `blindhunk.run=<run id>`;
+- removes the scratch and the staging directory, each only when it is a real `bh-work-*` directory directly under
+  the journaled temporary root, and never any other directory for its name;
+- then removes the file. `run.execution.recovered_runs` counts each run once, at the first start that removes
+  something of it; a file that must stay is marked, so that later starts do not count the run again.
+
+It skips a run whose owner is alive, and one journaled in another or an unreadable pid namespace. It acts only on a
+file and directory that this user alone can write. A file of an unknown journal version, or one that fails these
+checks, is left alone with a warning on stderr.
+
+A cleanup that fails keeps the entry for the next start and never fails the command. All Docker work of one start has
+15 seconds and ends on Ctrl-C. When Docker is unavailable or does not answer, isolated runs keep their containers,
+directories and entry until a later start; a warning names each. A container that cannot be removed holds back only its
+own run. An isolated run that never got a container is kept for 10 minutes, because a failed
+`docker create` can still land.
+
+The mount guard and recovery are Linux only. On macOS the entries of crashed runs stay in the journal, with their
+processes, containers, scratch and staging directories.
+
+On Linux no removal of a scratch directory, at the end of a run or in recovery, and no removal of a staging directory
+in recovery, crosses a mount point. If
+`mountinfo` lists a mount at or under it, or cannot be read, nothing is removed and the entry stays.
+
+A cancel ends every Docker call under way. A container that a cut-short `docker create` still makes is removed by
+the sweep that follows or, through the entry, at a later start. After a cancel, a wall-time kill or a cap breach,
+the calls that remove the containers and the reading of their output have 4 seconds together, so the run ends within
+5 seconds; a process in uninterruptible kernel sleep is the exception. A listing whose output was not read to its end
+counts as a failed one.
+
+Whatever cannot be removed, a container or a scratch directory, is told on stderr and added to
+`run.execution.residual_risks`, and its entry stays for recovery. A timeout, cancel or cap keeps its cause; a run
+that would have ended `Exited` or `Signaled` ends in an error instead.
+
 ## Residual risks
 
 Recorded in `run.execution.residual_risks` for `trusted-local`:
 
 - the network stays open and absolute paths outside scratch stay readable;
-- a descendant spawned after the last poll and before a crash can survive;
+- a descendant whose parent exited before it was journaled can survive a crash;
 - polled caps may overshoot by one poll interval before the kill.
 
 For `isolated`: the host kernel is shared, and staged inputs are readable by other local users who know their
 random path.
+
+Recovery also leaves behind:
+
+- a journaled process that changed its process group, or a descendant whose parent already exited unjournaled;
+- the `bh-work-*` staging directory of a process killed while no journal entry named it: before the run started, or
+  between the end of the run, which removes the entry, and the CLI's own removal of the directory.

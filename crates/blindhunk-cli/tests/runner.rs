@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+mod support;
+
 use blindhunk_cli::runtime::runner::{self, Invocation};
 use blindhunk_core::report::{ExitKind, Report};
 
@@ -66,6 +68,7 @@ fn bh_entries(dir: &Path) -> Vec<String> {
 
 #[test]
 fn timeout_kills_process_group() {
+    support::temp_home();
     let scratch = tempfile::tempdir().unwrap();
     let pidfile = scratch.path().join("pids");
     let work = runner::work_dir().unwrap();
@@ -104,6 +107,7 @@ fn fake_python(dir: &Path, body: &str) -> PathBuf {
 
 #[test]
 fn oversized_output_is_budget_exhausted() {
+    support::temp_home();
     let work = runner::work_dir().unwrap();
     let outcome = runner::run(&Invocation {
         argv: vec![
@@ -188,6 +192,7 @@ fn sigint_exits_130_without_survivors() {
 }
 
 fn sh(work: &Path, body: &str, timeout: Duration) -> runner::RunOutcome {
+    support::temp_home();
     runner::run(&Invocation {
         argv: vec!["sh".into(), "-c".into(), body.into()],
         env: runner::sanitized_env(Path::new("/usr/bin"), work),

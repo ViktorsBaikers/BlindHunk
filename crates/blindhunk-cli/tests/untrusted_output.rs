@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+mod support;
+
 use blindhunk_cli::fixture::{self, Fixture, FixtureSource, Source};
 use blindhunk_cli::runtime::runner::{self, Invocation};
 use blindhunk_cli::runtime::{self, Runtime, python::Python, typescript::Typescript};
@@ -55,6 +57,7 @@ fn junit_python(junit: &str, code: u8) -> String {
 }
 
 fn suite_of(rt: &dyn Runtime, kind: RuntimeKind) -> Observation {
+    support::temp_home();
     let fx = load(kind);
     let started = Instant::now();
     let obs = rt.run_suite(&fx, fx.production("base"), fx.suite("old"));
@@ -254,6 +257,7 @@ fn utf8(bytes: &[u8]) -> &str {
 
 #[test]
 fn markup_ansi_and_fake_reproduce_stay_data() {
+    support::temp_home();
     // Real pytest: newlines and markup arrive verbatim; pytest itself spells ESC `#x1B`.
     let fx = load(RuntimeKind::PythonPytest);
     let suite = Source {
@@ -383,6 +387,7 @@ fn copy_tree(from: &Path, to: &Path) {
 
 #[test]
 fn sentinel_token_absent_from_report_and_outputs() {
+    support::temp_home();
     // "s3cr3t" is inside "s3cr3t2", so one needle finds both.
     const SECRET: &str = "s3cr3t";
     let env_secret = Path::new("s3cr3t2");
@@ -392,10 +397,20 @@ fn sentinel_token_absent_from_report_and_outputs() {
     let mut streams: Vec<Vec<u8>> = Vec::new();
 
     // A run whose argv holds the secret in every form DEC-006 covers.
+    // Finished runs delete their journal, so each fake runner copies it while it runs.
+    let copies = root.join("journal-copies");
+    fs::create_dir(&copies).unwrap();
+    let journal = PathBuf::from(std::env::var_os("BLINDHUNK_HOME").unwrap()).join("data/journal");
+    // The entry whose root is this shell: other tests of this process journal there too.
+    let own = format!(
+        "cp \"$(grep -l '\"root\",\"pid\":'$$, '{}'/*.jsonl)\" '{}/argv.jsonl'",
+        journal.display(),
+        copies.display()
+    );
     let argv = [
         "/bin/sh",
         "-c",
-        "exit 0",
+        &own,
         "sh",
         "--token",
         "s3cr3t",
@@ -482,7 +497,12 @@ fn sentinel_token_absent_from_report_and_outputs() {
     // URL userinfo in what a runner says, on every way into a remedy.
     const URL: &str = "https://ci:s3cr3t@host/simple";
     const SHOWN: &str = "https://[REDACTED]@host/simple";
-    let say = format!("echo 'cannot reach {URL}' >&2");
+    let copy_journal = format!(
+        "cp '{}'/*.jsonl '{}'",
+        root.join("home/data/journal").display(),
+        copies.display()
+    );
+    let say = format!("{copy_journal}\necho 'cannot reach {URL}' >&2");
     let dead = script(tools, "dead", &format!("{say}\nexit 1"));
     let loud = script(tools, "loud", &format!("{PY_HEAD}{say}\nexit 0"));
     let load_error = format!(
@@ -532,6 +552,17 @@ fn sentinel_token_absent_from_report_and_outputs() {
         );
         assert!(!text.contains("ci:s3c"), "{text}");
     }
+
+    let copied: Vec<_> = fs::read_dir(&copies)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.metadata().unwrap().len() > 0)
+        .map(|e| e.file_name())
+        .collect();
+    assert!(
+        copied.len() > 1 && copied.iter().any(|n| n == "argv.jsonl"),
+        "journals copied during the runs: {copied:?}"
+    );
 
     let mut stored = Vec::new();
     files(root, &mut stored);
@@ -1012,6 +1043,7 @@ fn replayed_text_starts_no_reproduce_line() {
 /// Every report a real runner writes keeps the class it had before contradictions were refused.
 #[test]
 fn real_runner_reports_are_never_refused() {
+    support::temp_home();
     use ErrorClass::{Collection, NoTests, NonAssertionFailure, Protocol};
     let fixed = "import pytest\n@pytest.fixture\ndef f():\n    yield\n";
     let python: &[(&str, String, Option<ErrorClass>)] = &[

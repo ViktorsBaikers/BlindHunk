@@ -474,7 +474,7 @@ pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
             scratch: None,
         });
     }
-    let mut result = exec::run_plan(plan(inv)?, &super::context());
+    let mut result = exec::run_plan(plan(inv)?, &super::context_staged(&inv.cwd));
     let ending = exec::ending(&result);
     let (oversized, gated) = match &result.termination {
         Termination::CapExceeded(cap) => (

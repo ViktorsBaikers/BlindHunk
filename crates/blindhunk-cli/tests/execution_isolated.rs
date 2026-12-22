@@ -8,6 +8,8 @@ use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+mod support;
+
 use blindhunk_cli::cli::{Cli, CliError, ErrorCode};
 use blindhunk_cli::fixture::{self, FixtureSource};
 use blindhunk_cli::prepare;
@@ -602,6 +604,7 @@ fn prepare_typescript_apply_ignores_scripts() {
     if !docker_gate() {
         return;
     }
+    support::temp_home();
     let source = tempfile::tempdir().unwrap();
     let real = root().join("fixtures/retry/typescript");
     fs::copy(
@@ -636,6 +639,7 @@ fn prepare_typescript_apply_ignores_scripts() {
 
 #[test]
 fn isolated_network_fetch_is_inconclusive_with_prepare_remedy() {
+    support::temp_home();
     if !docker_gate() {
         return;
     }

@@ -1183,3 +1183,74 @@ fn purge_lock_failures_other_than_busy_or_corruption_are_store_errors() {
     assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
     assert!(!w.home.join("data").exists());
 }
+
+/// The crash journal of a run lives in `<data>`, often before any store does.
+#[test]
+fn a_pending_journal_does_not_block_export_or_purge() {
+    let w = World::new();
+    let data = w.home.join("data");
+    let entry = data.join("journal/run.jsonl");
+    let pending = || {
+        fs::create_dir_all(data.join("journal")).unwrap();
+        fs::write(&entry, b"pending\n").unwrap();
+    };
+    let export = |name: &str| {
+        let out = w.out(name);
+        w.json(&[
+            "data",
+            "export",
+            "--output",
+            out.to_str().unwrap(),
+            "--json",
+        ]);
+    };
+    let purge = || {
+        let p = w.json(&["data", "purge", "--all", "--yes", "--json"]);
+        assert_eq!(p["applied"], true, "{p}");
+        assert_eq!(fs::read(&entry).unwrap(), b"pending\n", "{p}");
+    };
+    // A crash on a fresh home: the journal is all there is.
+    pending();
+    export("fresh.json");
+    purge();
+    // A purge of a used store with an entry pending, and the commands after it.
+    w.demo("app");
+    pending();
+    purge();
+    assert!(!data.join(".blindhunk-store").exists());
+    assert!(!data.join("key").exists());
+    export("after.json");
+    purge();
+}
+
+#[test]
+fn a_journal_that_is_not_a_directory_is_still_refused() {
+    let w = World::new();
+    let data = w.home.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let elsewhere = w.out("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let journal = data.join("journal");
+    let export = w.out("a.json");
+    for link in [true, false] {
+        if link {
+            symlink(&elsewhere, &journal).unwrap();
+        } else {
+            fs::write(&journal, b"not a directory").unwrap();
+        }
+        let before = files(&w.home);
+        for args in [
+            &["data", "purge", "--all", "--yes", "--json"][..],
+            &[
+                "data",
+                "export",
+                "--output",
+                export.to_str().unwrap(),
+                "--json",
+            ][..],
+        ] {
+            assert_store_error(&w, args, &["no .blindhunk-store marker"], &before);
+        }
+        fs::remove_file(&journal).unwrap();
+    }
+}

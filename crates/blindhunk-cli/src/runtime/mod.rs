@@ -6,6 +6,11 @@ pub mod python;
 pub mod runner;
 pub mod typescript;
 
+#[cfg(unix)]
+use blindhunk_runner::journal::{self, Journal};
+use std::io::Write;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use blindhunk_core::report::{
     CheckStatus, Coverage, CoverageStatus, CoverageUnit, ErrorClass, Execution, ExitKind,
     ExitState, Freshness, Observation, ObservationKind, RuntimeKind,
@@ -58,19 +63,55 @@ pub fn cancel_install() {
 }
 
 /// What the bridge runs plans under: the process's defaults with a canonical temp root, so the
-/// paths a child prints are the ones rewritten in its output. No journal observer yet.
+/// paths a child prints are the ones rewritten in its output, and the write-ahead journal.
 #[cfg(unix)]
 pub fn context() -> blindhunk_runner::plan::Context {
     let mut ctx = blindhunk_runner::plan::Context::default();
     if let Ok(root) = ctx.temp_root.canonicalize() {
         ctx.temp_root = root;
     }
+    ctx.observer = Some(std::sync::Arc::new(Journal::new(journal_dir())));
     ctx
 }
 
-/// Runs of earlier processes cleaned up at start; there is no recovery yet.
+/// `context()` whose journal also names the `bh-work-` directory the run's files are staged in,
+/// so recovery removes it too.
+#[cfg(unix)]
+pub(crate) fn context_staged(staging: &std::path::Path) -> blindhunk_runner::plan::Context {
+    let mut ctx = context();
+    let journal = Journal::new(journal_dir()).with_staging(staging);
+    ctx.observer = Some(std::sync::Arc::new(journal));
+    ctx
+}
+
+/// `<data>/journal`; empty when there is no store location, and the journal then refuses the run.
+#[cfg(unix)]
+fn journal_dir() -> std::path::PathBuf {
+    blindhunk_repo::store::Location::from_env()
+        .map(|l| l.data.join("journal"))
+        .unwrap_or_default()
+}
+
+static RECOVERED: AtomicU32 = AtomicU32::new(0);
+
+/// Cleans up after earlier processes that died mid-run. Call once, at the start of a command
+/// that executes; what could not be cleaned is warned about on `err` and never fails the command.
+pub fn recover(err: &mut dyn Write) {
+    #[cfg(unix)]
+    {
+        let report = journal::recover(&journal_dir(), &context());
+        RECOVERED.store(report.recovered, Ordering::Relaxed);
+        for warning in &report.warnings {
+            let _ = writeln!(err, "warning: recovery: {}", crate::render::cell(warning));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = err;
+}
+
+/// Runs of earlier processes cleaned up at start.
 pub fn recovered_runs() -> u32 {
-    0
+    RECOVERED.load(Ordering::Relaxed)
 }
 
 pub fn cancel_requested() -> bool {

@@ -12,7 +12,7 @@ pub const INSPECT_NOTE: &str = "inspect: no project code runs at this tier";
 /// Residual risks recorded in `execution.residual_risks`, per tier.
 pub const TRUSTED_LOCAL_RISKS: [&str; 3] = [
     "the network stays open and absolute paths outside scratch stay readable",
-    "a descendant spawned after the last poll and before a crash can survive",
+    "a descendant whose parent exited before it was journaled can survive a crash",
     "polled caps may overshoot by one poll interval before the kill",
 ];
 pub const ISOLATED_RISKS: [&str; 2] = [
@@ -123,6 +123,23 @@ pub enum Termination {
     BudgetUnobservable(String),
     Refused(Refusal),
     Error(String),
+}
+
+/// A scratch that would not go makes an ending that could pass an error; any other ending keeps
+/// its cause. Either way the reason comes back, to be told beside it.
+pub(crate) fn leftover(ending: &mut Termination, error: io::Error) -> String {
+    let why = error.to_string();
+    if matches!(ending, Termination::Exited(_) | Termination::Signaled(_)) {
+        *ending = Termination::Error(why.clone());
+    }
+    why
+}
+
+/// Puts a leftover in the report and tells it on stderr.
+pub(crate) fn note_leftover(execution: &mut Execution, why: &str) {
+    let note = format!("left behind: {}", why.replace(char::is_control, " "));
+    eprintln!("warning: {note}");
+    execution.residual_risks.push(note);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

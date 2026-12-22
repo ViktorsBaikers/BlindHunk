@@ -10,6 +10,7 @@ use blindhunk_runner::outcome::{
     Backend, Cap, CapStatus, RunResult, TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS, Termination,
 };
 use blindhunk_runner::plan::{Input, Tier};
+use blindhunk_runner::scratch::{Mode, Scratch};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -766,4 +767,112 @@ fn cpu_cap_needs_one_process_at_the_cap_not_a_busy_subtree() {
     let r = execute(&p, &context(&temp_root, Vec::new()));
     assert_eq!(r.termination, Termination::Signaled(9), "{}", text(&r));
     assert!(empty_dir(&temp_root));
+}
+
+/// Run in a new user and mount namespace, so the mount is private and goes with the process;
+/// all it can reach is this test's own temp directory.
+#[test]
+fn scratch_removal_never_crosses_a_mount() {
+    const CASE: &str = "BH_NAMESPACE_CASE";
+    if std::env::var_os(CASE).is_none() {
+        let unshare = |args: &[&str]| {
+            let mut command = Command::new("unshare");
+            command
+                .args(["-Umr", "--propagation", "private"])
+                .args(args);
+            command.env(CASE, "1").output()
+        };
+        if !unshare(&["true"]).is_ok_and(|o| o.status.success()) {
+            println!("NOT-RUN: no unprivileged user and mount namespace");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let name = "scratch_removal_never_crosses_a_mount";
+        for kernel in ["openat2", "no-openat2"] {
+            let mut command = Command::new("unshare");
+            command.args(["-Umr", "--propagation", "private"]);
+            command.arg(&exe).args([name, "--exact", "--nocapture"]);
+            let out = command.env(CASE, kernel).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{kernel}: {said}"
+            );
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var(CASE).unwrap() == "no-openat2" {
+        refuse(libc::SYS_openat2, libc::ENOSYS);
+    }
+    let (_tmp, tmp) = canonical_tmp();
+    let victim = tmp.join("victim");
+    std::fs::create_dir_all(victim.join("sub")).unwrap();
+    std::fs::write(victim.join("sub/keep"), "x").unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let scratch = Scratch::create(&tmp, Mode::Private).unwrap();
+    let path = scratch.path().to_path_buf();
+    std::fs::write(path.join("work/own"), "y").unwrap();
+    let target = path.join("work/a mnt\\x");
+    std::fs::create_dir(&target).unwrap();
+    let status = Command::new("mount")
+        .arg("--bind")
+        .args([&victim, &target])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    scratch.open_up();
+    drop(scratch);
+    assert!(
+        victim.join("sub/keep").exists(),
+        "removal crossed the mount"
+    );
+    assert_eq!(std::fs::metadata(&victim).unwrap().mode() & 0o777, 0o750);
+    assert!(path.join("work/own").exists(), "something was removed");
+    let status = Command::new("umount").arg(&target).status().unwrap();
+    assert!(status.success());
+}
+
+/// Makes this thread, and what it spawns, see a system call fail: a sandbox or an older kernel.
+#[cfg(target_os = "linux")]
+fn refuse(call: libc::c_long, errno: libc::c_int) {
+    let stmt = |code: u32, k: u32, jf: u8| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    let mut filter = [
+        stmt(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        stmt(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, call as u32, 1),
+        stmt(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | errno as u32,
+            0,
+        ),
+        stmt(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: both calls take integers and a filter program that outlives them.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        let mode = libc::SECCOMP_MODE_FILTER;
+        assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, mode, &program), 0);
+    }
+}
+
+/// A temp root the user may write and enter but not list, like a `/tmp` of mode 1733.
+#[test]
+fn a_write_only_temp_root_is_enough() {
+    let (_tmp, tmp) = canonical_tmp();
+    let root = tmp.join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let result = execute(&sh("echo ok"), &context(&root, Vec::new()));
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.termination, Termination::Exited(0));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "scratch left");
 }

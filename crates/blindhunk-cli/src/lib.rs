@@ -224,6 +224,13 @@ fn prepare_deps(
     err: &mut dyn Write,
 ) -> Result<u8, CliError> {
     let location = Location::from_env()?;
+    if args.apply {
+        runtime::recover(err);
+        let recovered = runtime::recovered_runs();
+        if recovered > 0 {
+            let _ = writeln!(err, "recovered {recovered} interrupted run(s)");
+        }
+    }
     let source = args.runtime.source();
     if !args.apply {
         let plan = prepare::preview(args.runtime, &source, &location.cache);
@@ -251,6 +258,10 @@ pub fn execute(args: &DemoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Res
             ErrorCode::TierNotApplicable,
             "--tier does not apply to the native runtime",
         ));
+    }
+    if args.replay.is_none() && args.runtime != RuntimeArg::Native {
+        source(args)?;
+        runtime::recover(err);
     }
     let report = match &args.replay {
         Some(path) => replay::load(path)?,

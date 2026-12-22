@@ -216,19 +216,27 @@ impl RunObserver for Spy {
     fn on_start(&self, start: &Start) -> io::Result<()> {
         self.events.lock().unwrap().push("start".into());
         self.starts.lock().unwrap().push(start.clone());
+        Ok(())
+    }
+    fn on_container(&self, id: &str) {
+        self.events.lock().unwrap().push("container".into());
+        self.containers.lock().unwrap().push(id.into());
+        // The inputs are imported after `on_start`, and are all there once the container is.
         if self.open_inputs {
-            let work = start.scratch.join("work");
+            let work = self
+                .starts
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .scratch
+                .join("work");
             std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777)).unwrap();
             for file in std::fs::read_dir(&work).unwrap().flatten() {
                 std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o666))
                     .unwrap();
             }
         }
-        Ok(())
-    }
-    fn on_container(&self, id: &str) {
-        self.events.lock().unwrap().push("container".into());
-        self.containers.lock().unwrap().push(id.into());
     }
     fn on_poll(&self, tick: u64) {
         self.events.lock().unwrap().push("poll".into());
@@ -597,17 +605,13 @@ fn isolated_observer_polls_after_start() {
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    let text = format!("#!/bin/sh\n[ \"$1\" = probe ] && exit\n{body}");
-    std::fs::write(&path, text).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // Another test's fork can hold the script open for writing until it execs.
-    while Command::new(&path)
-        .arg("probe")
-        .status()
-        .is_err_and(|e| e.kind() == io::ErrorKind::ExecutableFileBusy)
-    {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // `cp` writes the file that runs: a write descriptor held here would be inherited by another
+    // test's fork and make the script "Text file busy".
+    let draft = path.with_extension("draft");
+    std::fs::write(&draft, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let copy = Command::new("cp").arg("-p").args([&draft, &path]).status();
+    assert!(copy.unwrap().success());
     path
 }
 
@@ -1282,6 +1286,67 @@ fn one_oversize_artifact_ends_the_run_as_artifact_bytes() {
 }
 
 #[test]
+fn a_failed_removal_does_not_hide_why_the_run_failed() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let id = run_id("rmfail-mkdir");
+    let _cleanup = ControlLabel(id.clone());
+    let broken = script(
+        &dir_in(tmp.path(), "bin"),
+        "docker",
+        "case \"$1\" in exec) echo 'no mkdir' >&2; exit 1;; rm) echo 'rm broke' >&2; exit 1;; esac\nexec docker \"$@\"\n",
+    );
+    let r = execute(
+        &iso("true"),
+        &ctx_with(&dir_in(tmp.path(), "temp"), &id, broken),
+    );
+    let Termination::Error(message) = &r.termination else {
+        panic!("{:?}", r.termination);
+    };
+    for part in [
+        "cannot remove the container",
+        "cannot prepare the container",
+        "no mkdir",
+    ] {
+        assert!(message.contains(part), "lacks {part}: {message}");
+    }
+}
+
+#[test]
+fn a_failed_late_create_sweep_keeps_the_refusal_diagnostics() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let id = run_id("late-listing");
+    let _cleanup = ControlLabel(id.clone());
+    let once = tmp.path().join("listed");
+    let body = format!(
+        "case \"$1\" in create) echo 'create broke' >&2; exit 1;; ps) [ -e {once} ] || {{ : > {once}; echo 'ps broke' >&2; exit 1; }};; esac\nexec docker \"$@\"\n",
+        once = once.display()
+    );
+    let broken = script(&dir_in(tmp.path(), "bin"), "docker", &body);
+    let r = execute(
+        &iso("true"),
+        &ctx_with(&dir_in(tmp.path(), "temp"), &id, broken),
+    );
+    let Termination::Error(message) = &r.termination else {
+        panic!("{:?}", r.termination);
+    };
+    for part in [
+        "cannot remove a container the failed create left",
+        "ps broke",
+        "create broke",
+    ] {
+        assert!(message.contains(part), "lacks {part}: {message}");
+    }
+}
+
+#[test]
 fn failed_removal_on_a_refusal_path_is_an_error() {
     if !docker_gate() {
         return;
@@ -1400,27 +1465,171 @@ fn a_create_that_lands_after_the_call_failed_is_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let id = run_id("late-create");
     let _cleanup = ControlLabel(id.clone());
-    // The client fails after 1 s and the daemon-side create lands 2 s in, as after a killed call.
+    // The call fails at once (and the cancel arrives with it). The daemon-side create lands after
+    // the second sweep that follows has listed nothing. The container is made beforehand and only
+    // hidden until then, so a slow `docker create` cannot eat the cleanup deadline.
+    let (failed, first, landed) = (
+        tmp.path().join("failed"),
+        tmp.path().join("first"),
+        tmp.path().join("landed"),
+    );
+    let label = format!("blindhunk.run={id}");
+    let made = std::process::Command::new("docker")
+        .args(["create", "--pull", "never", "--label", &label])
+        .args([BUSYBOX.reference, "true"])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
     let late = script(
         &dir_in(tmp.path(), "bin"),
         "docker",
         &format!(
-            "case \"$1\" in create) (sleep 2; docker create --pull never --label blindhunk.run={id} {} true) >/dev/null 2>&1 & sleep 1; exit 1;; esac\nexec docker \"$@\"\n",
-            BUSYBOX.reference
+            "case \"$1\" in\ncreate) : > {failed}; exit 1;;\nps) if [ -e {failed} ] && [ ! -e {landed} ]; then\n    mkdir {first} 2>/dev/null || : > {landed}\n    exit 0\n  fi;;\nesac\nexec docker \"$@\"\n",
+            failed = failed.display(),
+            first = first.display(),
+            landed = landed.display()
         ),
     );
-    let flag = Arc::new(AtomicBool::new(false));
     let mut ctx = ctx_with(&dir_in(tmp.path(), "temp"), &id, late);
-    let f = flag.clone();
-    ctx.cancel = Arc::new(move || f.load(Ordering::SeqCst));
-    let setter = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        flag.store(true, Ordering::SeqCst);
-    });
+    ctx.cancel = Arc::new(move || failed.exists());
     let r = execute(&iso("true"), &ctx);
-    setter.join().unwrap();
     assert_eq!(r.termination, Termination::Cancelled, "{}", text(&r));
-    std::thread::sleep(Duration::from_secs(3));
+    assert!(landed.exists(), "the late create never landed");
     assert!(labelled(&id).is_empty(), "a late create leaked a container");
     assert!(empty_dir(tmp.path().join("temp").as_path()));
+}
+
+/// Notes when the run was first polled and whether it was reported as over.
+#[derive(Default)]
+struct Ending {
+    cancel: AtomicBool,
+    raise_on_start: bool,
+    polled: Mutex<Option<std::time::Instant>>,
+    ended: AtomicBool,
+}
+
+impl RunObserver for Ending {
+    fn on_start(&self, _: &Start) -> io::Result<()> {
+        if self.raise_on_start {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    fn on_poll(&self, _: u64) {
+        let mut polled = self.polled.lock().unwrap();
+        polled.get_or_insert_with(std::time::Instant::now);
+    }
+    fn on_end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    // A removal and a listing that outlast the deadline, ended by a cancel, the wall time and a
+    // cap. A wrapper that does not `exec` leaves a process holding the output pipes once it is
+    // killed, and a listing whose pipe stays held was never read to its end: it shows nothing.
+    let (cancel, wall) = (Termination::Cancelled, Termination::Timeout);
+    let cap = Termination::CapExceeded(Cap::Stdout);
+    let hung = "exec sleep 20";
+    for (tag, hangs, body, exec, ends) in [
+        ("cancel-rm", "rm", hung, "exec ", &cancel),
+        ("cancel-ps", "ps", hung, "exec ", &cancel),
+        ("timeout-rm", "rm", hung, "exec ", &wall),
+        ("cap-rm", "rm", hung, "exec ", &cap),
+        ("cancel-wrapped", "rm", "sleep 20; exit 1", "", &cancel),
+        ("cancel-unread", "ps", "sleep 6 & exit 0", "exec ", &cancel),
+    ] {
+        let id = run_id(tag);
+        let _cleanup = ControlLabel(id.clone());
+        let slow = script(
+            &dir_in(tmp.path(), &format!("bin-{tag}")),
+            "docker",
+            &format!("case \"$1\" in {hangs}) {body};; esac\n{exec}docker \"$@\"\n"),
+        );
+        let ending = Arc::new(Ending::default());
+        let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, slow);
+        ctx.observer = Some(ending.clone());
+        let raised: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
+        let (seen, at, due) = (ending.clone(), raised.clone(), *ends == cancel);
+        ctx.cancel = Arc::new(move || {
+            let due = due && seen.polled.lock().unwrap().is_some();
+            if due {
+                at.lock()
+                    .unwrap()
+                    .get_or_insert_with(std::time::Instant::now);
+            }
+            due
+        });
+        let mut plan = iso(if *ends == cap {
+            "sleep 1; yes"
+        } else {
+            "sleep 30"
+        });
+        if *ends == wall {
+            plan.caps.wall_time = Duration::from_secs(1);
+        }
+        plan.caps.stdout = 1000;
+        let r = execute(&plan, &ctx);
+        // From the cancel; otherwise from the first poll, one second before the run is stopped.
+        let (from, allowed) = match *raised.lock().unwrap() {
+            Some(at) => (at, Duration::from_secs(5)),
+            None => (
+                ending.polled.lock().unwrap().unwrap(),
+                Duration::from_secs(6),
+            ),
+        };
+        let took = from.elapsed();
+        println!("{tag}: {took:?}");
+        assert!(took < allowed, "{tag}: {took:?}");
+        assert_eq!(&r.termination, ends, "{tag}");
+        let risks = &r.execution.residual_risks;
+        let told = |r: &String| r.starts_with("left behind: cannot remove the container");
+        assert!(risks.iter().any(told), "{tag}: {risks:?}");
+        assert!(!ending.ended.load(Ordering::SeqCst), "{tag}: the run ended");
+        assert!(!labelled(&id).is_empty(), "{tag}: nothing was left");
+    }
+}
+
+#[test]
+fn a_cancel_before_create_creates_nothing() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    for (tag, raise_on_start) in [("checked", false), ("journaled", true)] {
+        let id = run_id(tag);
+        let _cleanup = ControlLabel(id.clone());
+        let checked = tmp.path().join(format!("checked-{tag}"));
+        let created = tmp.path().join(format!("created-{tag}"));
+        let spy = script(
+            &dir_in(tmp.path(), &format!("bin-{tag}")),
+            "docker",
+            &format!(
+                "case \"$1\" in image) : > {};; create) : > {};; esac\nexec docker \"$@\"\n",
+                checked.display(),
+                created.display()
+            ),
+        );
+        let ending = Arc::new(Ending {
+            raise_on_start,
+            ..Ending::default()
+        });
+        let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, spy);
+        ctx.observer = Some(ending.clone());
+        let seen = ending.clone();
+        ctx.cancel = Arc::new(move || {
+            seen.cancel.load(Ordering::SeqCst) || !raise_on_start && checked.exists()
+        });
+        let r = execute(&iso("true"), &ctx);
+        assert_eq!(r.termination, Termination::Cancelled, "{tag}: {}", text(&r));
+        assert!(!created.exists(), "{tag}: docker create ran");
+        assert!(empty_dir(tmp.path().join(tag).as_path()));
+    }
 }

@@ -721,6 +721,7 @@ fn until_spawned<T>(mut spawn: impl FnMut() -> Option<T>) -> Option<T> {
 #[cfg(unix)]
 #[test]
 fn runner_identity_tracks_interpreter_node_and_versions() {
+    support::temp_home();
     use blindhunk_cli::runtime::{Runtime, python::Python, typescript::Typescript};
     use std::time::Duration;
     let tmp = tempfile::tempdir().unwrap();
@@ -834,6 +835,7 @@ fn runner_identity_tracks_interpreter_node_and_versions() {
 #[cfg(unix)]
 #[test]
 fn python_runner_disables_plugin_autoload() {
+    support::temp_home();
     use blindhunk_cli::fixture::{self, FixtureSource};
     use blindhunk_cli::runtime::{Runtime, python::Python};
     use blindhunk_core::report::RuntimeKind;

@@ -18,12 +18,14 @@ use crate::local::procfs;
 use crate::outcome::{
     Artifact, Backend, Cap, CapRecord, CapStatus, CapabilityCheck, CapabilityRow, Execution,
     ISOLATED_NOTE, ISOLATED_RISKS, Refusal, RefusalCode, RunResult, Skipped, Start, Termination,
+    leftover, note_leftover,
 };
 use crate::plan::{Arg, Context, Plan, PlanKind};
 use crate::scratch::{self, Mode, Scratch};
 use attrib::Attribution;
 use images::Image;
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -69,6 +71,8 @@ pub struct Output {
     pub stderr: Vec<u8>,
     /// Standard output was longer than the call's cap and was cut.
     pub truncated: bool,
+    /// False when stdout was still held open and so may be cut short.
+    pub complete: bool,
 }
 
 /// Kills and reaps its child when dropped, so no path leaves a docker client behind.
@@ -85,6 +89,7 @@ impl Drop for Proc {
 struct Drain {
     buf: Arc<Mutex<Vec<u8>>>,
     exceeded: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
     handle: JoinHandle<()>,
 }
 
@@ -92,13 +97,16 @@ impl Drain {
     fn start(mut pipe: impl Read + Send + 'static, cap: u64) -> io::Result<Self> {
         let buf: Arc<Mutex<Vec<u8>>> = Arc::default();
         let exceeded: Arc<AtomicBool> = Arc::default();
-        let (b, e) = (buf.clone(), exceeded.clone());
+        let ended: Arc<AtomicBool> = Arc::default();
+        let (b, e, done) = (buf.clone(), exceeded.clone(), ended.clone());
         let handle = std::thread::Builder::new().spawn(move || {
             let mut chunk = [0u8; 8192];
             loop {
                 let n = match pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) => return done.store(true, Ordering::SeqCst),
                     Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
                 };
                 let mut buf = b.lock().unwrap_or_else(PoisonError::into_inner);
                 let room = usize::try_from(cap)
@@ -113,6 +121,7 @@ impl Drain {
         Ok(Self {
             buf,
             exceeded,
+            ended,
             handle,
         })
     }
@@ -121,18 +130,25 @@ impl Drain {
         self.exceeded.load(Ordering::SeqCst)
     }
 
-    /// Waits a bounded time for EOF (the process is gone, so it comes at once), then takes what
-    /// was read.
-    fn finish(self) -> (Vec<u8>, bool) {
-        for _ in 0..400 {
-            if self.handle.is_finished() {
-                break;
-            }
+    /// Waits until `end` for EOF (the process is gone, so it comes at once), then takes what was
+    /// read, whether it passed the cap and whether it was read to its end. A pipe something else
+    /// still holds keeps the reader alive, never the caller.
+    fn finish(self, end: Instant) -> (Vec<u8>, bool, bool) {
+        while !self.handle.is_finished() && Instant::now() < end {
             std::thread::sleep(SLICE);
         }
         let bytes = std::mem::take(&mut *self.buf.lock().unwrap_or_else(PoisonError::into_inner));
-        (bytes, self.exceeded.load(Ordering::SeqCst))
+        let ended = self.ended.load(Ordering::SeqCst);
+        (bytes, self.exceeded.load(Ordering::SeqCst), ended)
     }
+}
+
+/// Until when the two output drains of one client are awaited: 2 s together, and not past the
+/// cleanup deadline `by` beyond what reading an already written pipe takes.
+fn drain_end(by: Option<Instant>) -> Instant {
+    let now = Instant::now();
+    let end = now + Duration::from_secs(2);
+    by.map_or(end, |by| end.min(by).max(now + Duration::from_millis(100)))
 }
 
 /// The one place a docker process starts: argv only, the control env and nothing else, no
@@ -162,16 +178,52 @@ fn pipes(child: &mut Child, out_cap: u64, err_cap: u64) -> io::Result<(Drain, Dr
     ))
 }
 
-/// `watch` ends the call early, with `Interrupted`, once cancellation is requested. Cleanup calls
-/// never watch: they must finish after a cancel. Output past `cap` stops the client, with no exit
-/// code and `truncated` set.
+/// How long the cleanup calls of a cancelled or timed-out run have, together (REQ-007).
+const CANCEL_CLEANUP: Duration = Duration::from_secs(4);
+
+/// What may end a docker call before its own limit.
+#[derive(Clone, Copy)]
+enum Watch<'a> {
+    /// `Interrupted` once cancellation is requested.
+    Cancel,
+    /// A cleanup call: it outlives a cancel, but from then, or from the deadline already set for
+    /// a timed-out run, every call sharing the cell ends at the same instant.
+    Cleanup(&'a Cell<Option<Instant>>),
+}
+
+impl Watch<'_> {
+    fn check(self, ctx: &Context) -> io::Result<()> {
+        match self {
+            Watch::Cancel if (ctx.cancel)() => {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+            }
+            Watch::Cleanup(cut) => {
+                if cut.get().is_none() && (ctx.cancel)() {
+                    cut.set(Some(Instant::now() + CANCEL_CLEANUP));
+                }
+                match cut.get() {
+                    Some(at) if Instant::now() >= at => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the cleanup deadline after a cancel or a timeout passed",
+                    )),
+                    _ => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `watch` ends the call early. Output past `cap` stops the client, with no exit code and
+/// `truncated` set.
 fn call(
     ctx: &Context,
     args: &[String],
     limit: Duration,
     cap: u64,
-    watch: bool,
+    watch: Watch,
 ) -> io::Result<Output> {
+    watch.check(ctx)?;
     let mut child = Proc(spawn(ctx, args)?);
     let (out, err) = pipes(&mut child.0, cap, ERR_CAP)?;
     let end = Instant::now() + limit;
@@ -184,9 +236,7 @@ fn call(
             child.0.kill()?;
             break child.0.wait()?;
         }
-        if watch && (ctx.cancel)() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
+        watch.check(ctx)?;
         if Instant::now() >= end {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -199,20 +249,25 @@ fn call(
         }
         std::thread::sleep(SLICE);
     };
-    let ((stdout, truncated), (stderr, _)) = (out.finish(), err.finish());
+    let end = drain_end(match watch {
+        Watch::Cleanup(cut) => cut.get(),
+        Watch::Cancel => None,
+    });
+    let ((stdout, truncated, complete), (stderr, ..)) = (out.finish(end), err.finish(end));
     Ok(Output {
         code: status.code(),
         stdout,
         stderr,
         truncated,
+        complete,
     })
 }
 
 /// Runs one docker control call: argv only, the injected control env, a 30 s limit (the child is
-/// killed and reaped past it) and one `tool:docker` spawn-log line.
+/// killed and reaped past it, or on cancel) and one `tool:docker` spawn-log line.
 pub fn docker<S: AsRef<str>>(ctx: &Context, args: &[S]) -> io::Result<Output> {
     let args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
-    call(ctx, &args, CONTROL_LIMIT, CONTROL_CAP, false)
+    call(ctx, &args, CONTROL_LIMIT, CONTROL_CAP, Watch::Cancel)
 }
 
 /// First line of `bytes`, at most 200 characters.
@@ -234,11 +289,7 @@ fn describe(out: &Output) -> String {
 
 /// A setup call: it must succeed, and cancellation interrupts it.
 fn control(ctx: &Context, args: &[String]) -> Result<Output, String> {
-    setup(ctx, args, true)
-}
-
-fn setup(ctx: &Context, args: &[String], watch: bool) -> Result<Output, String> {
-    match call(ctx, args, CONTROL_LIMIT, CONTROL_CAP, watch) {
+    match call(ctx, args, CONTROL_LIMIT, CONTROL_CAP, Watch::Cancel) {
         Ok(out) if out.code == Some(0) => Ok(out),
         Ok(out) => Err(describe(&out)),
         Err(e) => Err(e.to_string()),
@@ -404,7 +455,7 @@ fn container_name(run_id: &str) -> String {
 }
 
 /// A docker-safe name part: it ends up in a container name and a label value.
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id.len() <= 64
         && id
@@ -415,39 +466,99 @@ fn valid_id(id: &str) -> bool {
 /// Removes every container labelled with `run_id` and verifies none is left. Label equality only:
 /// a container that does not carry the run's label is never touched.
 pub fn remove_by_label(ctx: &Context, run_id: &str) -> io::Result<()> {
-    sweep(ctx, run_id).map(drop)
+    sweep(ctx, run_id, Watch::Cleanup(&Cell::new(None)))
+        .map(drop)
+        .map_err(Unswept::into_error)
+}
+
+/// Why a sweep left containers behind.
+pub(crate) enum Unswept {
+    /// The daemon did not list them, or a call did not end in time: the next call would not either.
+    Daemon(io::Error),
+    /// The containers of this run would not go.
+    Containers(io::Error),
+}
+
+impl Unswept {
+    fn into_error(self) -> io::Error {
+        match self {
+            Self::Daemon(e) | Self::Containers(e) => e,
+        }
+    }
+}
+
+/// The sweep of a recovering start: every call ends by `end` or on cancel.
+pub(crate) fn sweep_by(ctx: &Context, run_id: &str, end: Instant) -> Result<bool, Unswept> {
+    sweep_with(run_id, |args| {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Docker did not answer in time",
+            ));
+        }
+        call(ctx, args, left, CONTROL_CAP, Watch::Cancel)
+    })
 }
 
 /// How long the label must stay empty after a failed create.
 const QUIET: Duration = Duration::from_secs(2);
 
 /// Removes whatever carries the run label until it has stayed empty for `QUIET`, at most for
-/// `CONTROL_LIMIT`.
-fn quiesce(ctx: &Context) -> io::Result<()> {
+/// `CONTROL_LIMIT`. False when the cleanup deadline ended the watch first.
+fn quiesce(ctx: &Context, cut: &Cell<Option<Instant>>) -> io::Result<bool> {
     let end = Instant::now() + CONTROL_LIMIT;
     let mut since = Instant::now();
     while since.elapsed() < QUIET && Instant::now() < end {
-        if sweep(ctx, &ctx.run_id)? {
+        if Watch::Cleanup(cut).check(ctx).is_err() {
+            return Ok(false);
+        }
+        if sweep(ctx, &ctx.run_id, Watch::Cleanup(cut)).map_err(Unswept::into_error)? {
             since = Instant::now();
         }
         std::thread::sleep(SLICE);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// `remove_by_label`, reporting whether anything was removed.
-fn sweep(ctx: &Context, run_id: &str) -> io::Result<bool> {
+fn sweep(ctx: &Context, run_id: &str, watch: Watch) -> Result<bool, Unswept> {
+    sweep_with(run_id, |args| {
+        call(ctx, args, CONTROL_LIMIT, CONTROL_CAP, watch)
+    })
+}
+
+/// One listing, removal and listing again, each made by `run`.
+fn sweep_with(
+    run_id: &str,
+    run: impl Fn(&[String]) -> io::Result<Output>,
+) -> Result<bool, Unswept> {
     if !valid_id(run_id) {
-        return Err(io::Error::new(
+        return Err(Unswept::Containers(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("run id {run_id:?} is not a docker-safe name"),
-        ));
+        )));
     }
     let filter = format!("label={LABEL}={run_id}");
-    let list = |ctx: &Context| -> io::Result<Vec<String>> {
-        let out = docker(ctx, &["ps", "-a", "-q", "--no-trunc", "--filter", &filter])?;
+    let list = || -> Result<Vec<String>, Unswept> {
+        let out = run(&args(&[
+            "ps",
+            "-a",
+            "-q",
+            "--no-trunc",
+            "--filter",
+            &filter,
+        ]))
+        .map_err(Unswept::Daemon)?;
         if out.code != Some(0) {
-            return Err(io::Error::other(describe(&out)));
+            return Err(Unswept::Daemon(io::Error::other(describe(&out))));
+        }
+        // Nothing listed means nothing left only when the whole listing was read.
+        if !out.complete {
+            return Err(Unswept::Daemon(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the output of docker ps was not read to its end in time",
+            )));
         }
         let text = String::from_utf8_lossy(&out.stdout);
         Ok(text
@@ -457,18 +568,18 @@ fn sweep(ctx: &Context, run_id: &str) -> io::Result<bool> {
             .map(String::from)
             .collect())
     };
-    let ids = list(ctx)?;
+    let ids = list()?;
     if ids.is_empty() {
         return Ok(false);
     }
     let mut rm = args(&["rm", "-f"]);
     rm.extend(ids);
-    let out = call(ctx, &rm, CONTROL_LIMIT, CONTROL_CAP, false)?;
-    if !list(ctx)?.is_empty() {
-        return Err(io::Error::other(format!(
+    let out = run(&rm).map_err(Unswept::Daemon)?;
+    if !list()?.is_empty() {
+        return Err(Unswept::Containers(io::Error::other(format!(
             "a container with label {LABEL}={run_id} is still present ({})",
             describe(&out)
-        )));
+        ))));
     }
     Ok(true)
 }
@@ -486,7 +597,7 @@ pub fn pull(ctx: &Context, image: &Image) -> io::Result<()> {
         &args(&["pull", "--quiet", image.reference]),
         PULL_LIMIT,
         CONTROL_CAP,
-        true,
+        Watch::Cancel,
     )?;
     match out.code {
         Some(0) => Ok(()),
@@ -499,6 +610,8 @@ pub fn pull(ctx: &Context, image: &Image) -> io::Result<()> {
 struct Container<'a> {
     ctx: &'a Context,
     clean: bool,
+    /// The deadline all cleanup calls share once the run is cancelled or timed out.
+    cut: Cell<Option<Instant>>,
 }
 
 impl Container<'_> {
@@ -506,7 +619,8 @@ impl Container<'_> {
         if self.clean {
             return Ok(());
         }
-        remove_by_label(self.ctx, &self.ctx.run_id)?;
+        let watch = Watch::Cleanup(&self.cut);
+        sweep(self.ctx, &self.ctx.run_id, watch).map_err(Unswept::into_error)?;
         self.clean = true;
         Ok(())
     }
@@ -758,6 +872,8 @@ struct Done {
     check: Option<CapabilityCheck>,
     /// `on_start` was called and no container is known to be left, so `on_end` must follow.
     started: bool,
+    /// What could not be removed, and why.
+    leftover: Vec<String>,
 }
 
 impl Done {
@@ -772,6 +888,7 @@ impl Done {
             work_path: PathBuf::new(),
             check: None,
             started: false,
+            leftover: Vec::new(),
         }
     }
 
@@ -824,6 +941,9 @@ pub fn run(plan: &Plan, ctx: &Context) -> RunResult {
         },
     };
     result.execution.capability_check = done.check;
+    for why in &done.leftover {
+        note_leftover(&mut result.execution, why);
+    }
     result.duration = started.elapsed();
     result
 }
@@ -874,6 +994,10 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         return Done::error("argv is empty");
     }
     let mut check = capability_check(plan, ctx);
+    // Before the verdict: a cancel cuts a check short, which is no reason to refuse.
+    if (ctx.cancel)() {
+        return Done::new(Termination::Cancelled);
+    }
     if !check.passed {
         return Done::refused(plan, check);
     }
@@ -894,7 +1018,6 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
     };
     let mut done = Done::new(Termination::Error(String::new()));
     done.work_path = PathBuf::from(work);
-    done.skipped_inputs = scratch.import(&plan.inputs);
     let (user, chown) = match run_user(plan, &scratch) {
         Ok(user) => user,
         Err(e) => return Done::error(e),
@@ -924,7 +1047,16 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
             ..Done::error(format!("cannot journal the run: {e}"))
         };
     }
-    let mut container = Container { ctx, clean: false };
+    done.skipped_inputs = scratch.import(&plan.inputs);
+    if (ctx.cancel)() {
+        done.termination = Termination::Cancelled;
+        return done;
+    }
+    let mut container = Container {
+        ctx,
+        clean: false,
+        cut: Cell::new(None),
+    };
     let create = match create_args(plan, ctx, reference, &scratch.work(), &user) {
         Ok(create) => create,
         Err(e) => {
@@ -941,8 +1073,9 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         done.check = Some(check);
         done
     };
-    // Not watched: a killed `create` can still land in the daemon, so it runs to its end.
-    let created = setup(ctx, &create, false).and_then(|out| {
+    // A cancel kills the client, not the daemon's work: a `create` that lands anyway is caught by
+    // the sweep below or, through the journal entry, at a later start.
+    let created = control(ctx, &create).and_then(|out| {
         let id = first_line(&out.stdout);
         let hex = !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
         hex.then_some(id)
@@ -953,14 +1086,27 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         Err(e) => {
             let done = refuse(done, check, "create", e);
             // A failed or killed create may still land in the daemon: watch the label until quiet.
-            let quiet = quiesce(ctx);
+            let quiet = quiesce(ctx, &container.cut);
+            let mut done = done;
+            // Cut short, the create may yet land: the run is not over, so its entry stays, and
+            // no further call is owed here.
+            if matches!(quiet, Ok(false)) {
+                container.clean = true;
+                done.started = false;
+            }
             let mut done = settle(ctx, done, &mut container, |c| {
                 Termination::Refused(refusal(plan, c))
             });
-            if let (Err(e), false) = (quiet, matches!(done.termination, Termination::Error(_))) {
-                done.termination = Termination::Error(format!(
-                    "cannot remove a container the failed create left: {e}"
-                ));
+            if let Err(e) = quiet {
+                let why = format!("cannot remove a container the failed create left: {e}");
+                if !matches!(
+                    done.termination,
+                    Termination::Error(_) | Termination::Cancelled
+                ) {
+                    let earlier = earlier(&done.termination);
+                    done.termination = Termination::Error(format!("{why}{earlier}"));
+                }
+                done.leftover.push(why);
             }
             return done;
         }
@@ -1078,13 +1224,15 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         std::thread::sleep(SLICE);
     };
     if !matches!(stop, Stop::Exit(_)) {
+        container.cut.set(Some(Instant::now() + CANCEL_CLEANUP));
         // Removing the container kills everything in it at once, whatever it ignores.
         let _ = container.remove();
     }
     drop(exec);
     let (out_over, err_over);
-    (done.stdout, out_over) = out.finish();
-    (done.stderr, err_over) = err.finish();
+    let end = drain_end(container.cut.get());
+    (done.stdout, out_over, _) = out.finish(end);
+    (done.stderr, err_over, _) = err.finish(end);
     let exited = matches!(stop, Stop::Exit(_));
     done.termination = match stop {
         Stop::Exit(_) if (ctx.cancel)() => Termination::Cancelled,
@@ -1114,7 +1262,7 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
             let df = |flag: &str| {
                 let mut df = args(&["exec", "--user", READER, &name, tools.df, flag]);
                 df.extend(mounts.map(|(at, _)| at.to_string()));
-                match call(ctx, &df, left(), ERR_CAP, true) {
+                match call(ctx, &df, left(), ERR_CAP, Watch::Cancel) {
                     Ok(out) if out.code == Some(0) && !out.truncated => Ok(out.stdout),
                     Ok(out) => Err(describe(&out)),
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(format!(
@@ -1160,7 +1308,11 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
     if exited && (ctx.cancel)() {
         done.termination = Termination::Cancelled;
     }
-    finish(done, &mut container)
+    let mut done = finish(done, &mut container);
+    if let Err(e) = scratch.remove() {
+        done.leftover.push(leftover(&mut done.termination, e));
+    }
+    done
 }
 
 /// Whether the container's main process has exited. Asked of the kernel: the container's cgroup
@@ -1192,20 +1344,35 @@ fn settle(
     finish(done, container)
 }
 
-/// Removes the container and turns a failed removal into the run's error: a container left
-/// behind is never a clean run, and a refusal that left one is not just a refusal.
+/// Removes the container. A failed removal is told beside the ending of a run that a cancel, the
+/// wall time or a cap stopped; any other ending becomes the error: a container left behind is never
+/// a clean run, and a refusal that left one is not just a refusal.
 fn finish(mut done: Done, container: &mut Container) -> Done {
     if let Err(e) = container.remove() {
-        let refused = match &done.termination {
-            Termination::Refused(r) => {
-                format!("; the run was refused: {}", r.diagnostics.join("; "))
-            }
-            _ => String::new(),
-        };
-        done.termination = Termination::Error(format!("cannot remove the container: {e}{refused}"));
+        let why = format!("cannot remove the container: {e}");
+        if !matches!(
+            done.termination,
+            Termination::Timeout | Termination::Cancelled | Termination::CapExceeded(_)
+        ) {
+            let earlier = earlier(&done.termination);
+            done.termination = Termination::Error(format!("{why}{earlier}"));
+        }
+        // It may still be there, so the run is not over: its entry stays for recovery.
+        done.leftover.push(why);
         done.started = false;
     }
     done
+}
+
+/// What had already gone wrong, to stay beside the cleanup error that takes its place.
+fn earlier(termination: &Termination) -> String {
+    match termination {
+        Termination::Refused(r) => format!("; the run was refused: {}", r.diagnostics.join("; ")),
+        Termination::Error(cause) | Termination::BudgetUnobservable(cause) => {
+            format!("; the run had failed: {cause}")
+        }
+        _ => String::new(),
+    }
 }
 
 /// The container user: nobody, except a `Prepare` plan, which runs as the invoking user so the
@@ -1304,7 +1471,7 @@ fn archive(
     let headers: u64 = chain.iter().map(|n| 2048 + n.len() as u64).sum();
     let cap = max.saturating_add(2 * RECORD + headers);
     // tar exits 1 or 2 for a path that is not there; the other entries are still archived.
-    let out = match call(ctx, &tar, limit, cap, true) {
+    let out = match call(ctx, &tar, limit, cap, Watch::Cancel) {
         Ok(out) if out.truncated || out.code.is_some_and(|c| c <= 2) => out,
         Ok(out) => return Err(format!("collection failed: {}", describe(&out))),
         Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(NOT_IN_TIME.into()),
@@ -1515,7 +1682,7 @@ mod tests {
             &args(&["x"]),
             Duration::from_millis(300),
             CONTROL_CAP,
-            false,
+            Watch::Cancel,
         )
         .err()
         .unwrap();
@@ -1527,7 +1694,7 @@ mod tests {
         );
         let loud = fake_docker(dir.path(), "head -c 100000 /dev/zero\n");
         ctx.docker.program = loud;
-        let out = call(&ctx, &args(&["x"]), CONTROL_LIMIT, 1000, false).unwrap();
+        let out = call(&ctx, &args(&["x"]), CONTROL_LIMIT, 1000, Watch::Cancel).unwrap();
         assert_eq!((out.stdout.len(), out.truncated), (1000, true));
     }
 

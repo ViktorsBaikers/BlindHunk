@@ -474,11 +474,21 @@ fn spawn_sites(source: &str) -> Vec<String> {
                 ";" | "," | "}" => matches!(before(i, 1), "::" | "{" | ","),
                 _ => false,
             },
-            // The one syscall used elsewhere renames a file; any other number counts.
-            "syscall" => !(i + 1..)
-                .map(word)
-                .take(5)
-                .eq(["(", "libc", "::", "SYS_renameat2", ","]),
+            // The syscalls used elsewhere rename or open a file, or find and signal a process; none
+            // starts one. Any other number counts.
+            "syscall" => ![
+                "SYS_renameat2",
+                "SYS_openat2",
+                "SYS_pidfd_open",
+                "SYS_pidfd_send_signal",
+            ]
+            .iter()
+            .any(|call| {
+                (i + 1..)
+                    .map(word)
+                    .take(5)
+                    .eq(["(", "libc", "::", call, ","])
+            }),
             "spawn" | "output" | "status" => {
                 before(i, 1) == "." && word(i + 1) == "(" && word(i + 2) == ")"
             }
@@ -538,6 +548,8 @@ fn spawn_sites_are_audited() {
         r#"include!("spawns.rs");"#,
         r#"#[path = "spawns.rs"] mod m;"#,
         "fn f() { unsafe { libc::syscall(libc::SYS_renameat2 - 257, a) }; }",
+        "fn f() { unsafe { libc::syscall(libc::SYS_openat2x, a) }; }",
+        "fn f() { unsafe { libc::syscall(libc::SYS_execve, a) }; }",
     ]
     .into_iter()
     .filter(|source| spawn_sites(source).is_empty())
@@ -549,6 +561,9 @@ fn spawn_sites_are_audited() {
         "#[cfg(test)]\npub(crate) mod tests { fn f() { Command::new(a); } }",
         "// Command::new\nuse std::process::{ExitCode, exit};\nfn f<'a>(s: &'a S) { s.spawn(|| \"fork\"); std::process::id(); }",
         "fn f() { unsafe { libc::syscall(libc::SYS_renameat2, a) }; }",
+        "fn f() { unsafe { libc::syscall(libc::SYS_openat2, a) }; }",
+        "fn f() { unsafe { libc::syscall(libc::SYS_pidfd_open, a) }; }",
+        "fn f() { unsafe { libc::syscall(libc::SYS_pidfd_send_signal, a) }; }",
     ] {
         assert_eq!(spawn_sites(harmless), Vec::<String>::new(), "{harmless}");
     }

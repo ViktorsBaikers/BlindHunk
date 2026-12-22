@@ -539,7 +539,7 @@ mod unix {
                 .collect(),
             untrusted_candidate: false,
         };
-        let result = exec::run_plan(plan, &runtime::context());
+        let result = exec::run_plan(plan, &runtime::context_staged(&inv.cwd));
         let mut ending = exec::ending(&result);
         for artifact in &result.artifacts {
             write_new(&inv.cwd.join(&artifact.rel), &artifact.bytes)?;

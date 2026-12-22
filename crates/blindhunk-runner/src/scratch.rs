@@ -1,5 +1,6 @@
 //! Private scratch directories: a `bh-work-` directory with a guarded input import, guarded
-//! artifact collection, a usage walk and removal. Nothing here follows a symlink.
+//! artifact collection, a usage walk and removal. Nothing here follows a symlink, and nothing
+//! that removes or changes modes crosses a mount point.
 
 use crate::outcome::{Artifact, Cap, Skipped};
 use crate::plan::{Caps, Input};
@@ -76,13 +77,20 @@ impl Scratch {
             Mode::ContainerReadable => 0o711,
         };
         std::fs::set_permissions(dir.path(), Permissions::from_mode(parent))?;
-        let scratch = Self { dir, mode };
+        let mut scratch = Self { dir, mode };
+        // Its own removal would cross a mount that `remove_tree` refused to.
+        scratch.dir.disable_cleanup(true);
         scratch.mkdirs(Path::new("work"))?;
         Ok(scratch)
     }
 
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// Removes the directory and says what kept it; dropping does the same silently.
+    pub fn remove(&self) -> io::Result<()> {
+        remove_tree(self.path())
     }
 
     pub fn work(&self) -> PathBuf {
@@ -287,7 +295,7 @@ impl Scratch {
     /// through that descriptor, so nothing outside the scratch can be touched. Run it once, when
     /// the tree is dead.
     pub fn open_up(&self) {
-        let Ok(root) = open_dir_at(libc::AT_FDCWD, &self.root_name(), true) else {
+        let Ok(root) = open_root(self.path()) else {
             return;
         };
         let mut stack = vec![root];
@@ -487,23 +495,96 @@ fn openat_nofollow(dirfd: libc::c_int, name: &[u8], flags: libc::c_int) -> io::R
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Opens the directory `name` of `parent` without following a symlink. With `fix`, a directory
-/// without read permission is first made accessible, and every directory opened gets mode 0700,
-/// both through the descriptor, never through a path.
+/// `openat_nofollow` that fails with `EXDEV` on a mount point (`openat2`, `RESOLVE_NO_XDEV`).
+/// Where the kernel or its sandbox lacks the call, the mount ids of the directory and its parent
+/// are compared instead, and an id that cannot be read counts as another mount.
+#[cfg(target_os = "linux")]
+fn openat_same_mount(dirfd: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: `open_how` is plain data, and zero is valid for the fields not set here.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_XDEV;
+    // SAFETY: `name` is NUL-terminated, `how` is valid for the size passed, `dirfd` is open.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dirfd,
+            name.as_ptr(),
+            &how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+        return Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) });
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENOSYS | libc::EPERM) => {
+            let fd = openat_nofollow(dirfd, name.to_bytes(), flags)?;
+            match (mount_id(fd.as_raw_fd()), mount_id(dirfd)) {
+                (Some(child), Some(parent)) if child == parent => Ok(fd),
+                _ => Err(io::Error::from_raw_os_error(libc::EXDEV)),
+            }
+        }
+        _ => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mount_id(fd: libc::c_int) -> Option<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn openat_same_mount(dirfd: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    openat_nofollow(dirfd, name.to_bytes(), flags)
+}
+
+/// Opens the directory `name` of `parent` without following a symlink. With `fix`, the directory
+/// must be on the same mount, one without read permission is first made accessible, and every
+/// directory opened gets mode 0700, both through the descriptor, never through a path.
 fn open_dir_at(parent: libc::c_int, name: &CStr, fix: bool) -> io::Result<Dir> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-    let fd = match openat_nofollow(parent, name.to_bytes(), flags) {
-        Err(e) if fix && e.raw_os_error() == Some(libc::EACCES) => {
+    if !fix {
+        return Dir::from_fd(openat_nofollow(parent, name.to_bytes(), flags)?);
+    }
+    let fd = match openat_same_mount(parent, name, flags) {
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
             make_openable(parent, name)?;
-            openat_nofollow(parent, name.to_bytes(), flags)?
+            openat_same_mount(parent, name, flags)?
         }
         opened => opened?,
     };
-    if fix {
-        // SAFETY: `fd` is an open descriptor; a failure leaves the mode as it was.
-        unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
-    }
+    // SAFETY: `fd` is an open descriptor; a failure leaves the mode as it was.
+    unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
     Dir::from_fd(fd)
+}
+
+/// `open_dir_at` with `fix` for a whole path: only its last component must not be a mount point,
+/// as the path to it may well cross some.
+fn open_root(path: &Path) -> io::Result<Dir> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let parent = CString::new(parent.as_os_str().as_bytes())?;
+    let name = CString::new(name.as_bytes())?;
+    // Only searched, so a temp root the user may enter but not list will do.
+    #[cfg(target_os = "linux")]
+    let access = libc::O_PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = libc::O_RDONLY;
+    let flags = access | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: `parent` is NUL-terminated.
+    let fd = unsafe { libc::open(parent.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+    let parent = unsafe { OwnedFd::from_raw_fd(fd) };
+    open_dir_at(parent.as_raw_fd(), &name, true)
 }
 
 /// Gives the directory `name` of `parent` owner access although it cannot be opened for reading.
@@ -511,7 +592,7 @@ fn open_dir_at(parent: libc::c_int, name: &CStr, fix: bool) -> io::Result<Dir> {
 /// through `/proc/self/fd`, so a symlink swapped in meanwhile is never followed.
 #[cfg(target_os = "linux")]
 fn make_openable(parent: libc::c_int, name: &CStr) -> io::Result<()> {
-    let pinned = openat_nofollow(parent, name.to_bytes(), libc::O_PATH)?;
+    let pinned = openat_same_mount(parent, name, libc::O_PATH)?;
     // SAFETY: `stat` is plain data and `fstat` fills it from an open descriptor.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `pinned` is open and `st` is valid for writes.
@@ -550,43 +631,99 @@ fn make_openable(parent: libc::c_int, name: &CStr) -> io::Result<()> {
     Ok(())
 }
 
+/// The first mount point at or under `dir` in the text of a `mountinfo` file.
+fn mounted_under(mountinfo: &[u8], dir: &Path) -> Option<PathBuf> {
+    mountinfo.split(|b| *b == b'\n').find_map(|line| {
+        let point = line.split(|b| *b == b' ').nth(4)?;
+        // Space, tab, newline and backslash are written as `\ooo`.
+        let mut plain = Vec::with_capacity(point.len());
+        let mut rest = point;
+        while let Some((&byte, tail)) = rest.split_first() {
+            let octal = tail
+                .get(..3)
+                .filter(|_| byte == b'\\')
+                .and_then(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok());
+            plain.push(octal.unwrap_or(byte));
+            rest = &tail[if octal.is_some() { 3 } else { 0 }..];
+        }
+        let point = PathBuf::from(std::ffi::OsStr::from_bytes(&plain));
+        point.starts_with(dir).then_some(point)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn mount_table() -> io::Result<Vec<u8>> {
+    std::fs::read("/proc/self/mountinfo")
+}
+
+/// No mount table to read here.
+#[cfg(not(target_os = "linux"))]
+fn mount_table() -> io::Result<Vec<u8>> {
+    Ok(Vec::new())
+}
+
 /// Removes `path` and everything under it without recursion, without following a symlink and
 /// with a bounded number of descriptors. A directory that would sit deeper than [`MAX_DEPTH`]
 /// is first renamed up into the root, and the moved trees are emptied from there, one after the
-/// other, so any depth ends in the same few levels.
-fn remove_tree(path: &Path) {
-    let name = CString::new(path.as_os_str().as_bytes()).unwrap_or_default();
-    let Ok(root) = open_dir_at(libc::AT_FDCWD, &name, true) else {
-        // Not a directory we can open: a symlink or file put in its place is removed as itself.
-        let _ = match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
-            Ok(_) => std::fs::remove_file(path),
-            Err(_) => Ok(()),
-        };
-        return;
+/// other, so any depth ends in the same few levels. A symlink or file put in the directory's
+/// place is removed as itself.
+///
+/// Nothing is removed when the mount table lists a mount at or under `path` or cannot be read,
+/// and a mount that appears during the walk is not entered. An error says what is left.
+pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
+    remove_tree_checked(path, mount_table())
+}
+
+fn remove_tree_checked(path: &Path, mounts: io::Result<Vec<u8>>) -> io::Result<()> {
+    let gone = |e: io::Error| match e.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
     };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return std::fs::remove_file(path).or_else(gone),
+        Err(e) => return gone(e),
+    }
+    let mounts = mounts.map_err(|e| {
+        io::Error::other(format!(
+            "cannot read the mount table, so nothing under {} was removed: {e}",
+            path.display()
+        ))
+    })?;
+    // The table holds resolved paths.
+    if let Some(point) = mounted_under(&mounts, &path.canonicalize()?) {
+        return Err(io::Error::other(format!(
+            "a mount at {} keeps {}: nothing was removed; unmount it and delete the directory",
+            point.display(),
+            path.display()
+        )));
+    }
+    let crossed = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot remove all of {}: {e}", path.display()),
+        )
+    };
+    let root = open_root(path).map_err(crossed)?;
     // SAFETY: `dup` of an open descriptor; the copy stays open while the root stream is closed.
     let anchor = unsafe { libc::dup(root.fd()) };
     if anchor < 0 {
-        return;
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: `anchor` is a fresh descriptor that nothing else owns.
     let anchor = unsafe { OwnedFd::from_raw_fd(anchor) };
     let mut moved: Vec<CString> = Vec::new();
     let mut count = 0u64;
-    empty(root, anchor.as_raw_fd(), &mut moved, &mut count);
+    empty(root, anchor.as_raw_fd(), &mut moved, &mut count).map_err(crossed)?;
     while let Some(name) = moved.pop() {
         if let Ok(dir) = open_dir_at(anchor.as_raw_fd(), &name, true) {
-            empty(dir, anchor.as_raw_fd(), &mut moved, &mut count);
+            empty(dir, anchor.as_raw_fd(), &mut moved, &mut count).map_err(crossed)?;
             // SAFETY: `name` is NUL-terminated and `anchor` is open.
             unsafe { libc::unlinkat(anchor.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
         }
     }
     drop(anchor);
-    if let Ok(path) = CString::new(path.as_os_str().as_bytes()) {
-        // SAFETY: `path` is NUL-terminated.
-        unsafe { libc::rmdir(path.as_ptr()) };
-    }
+    std::fs::remove_dir(path).or_else(gone).map_err(crossed)
 }
 
 /// Staging names tried per over-deep directory before it is left where it is.
@@ -646,7 +783,15 @@ fn rename_new(
 
 /// Deletes everything inside `top`, not `top` itself. Directories deeper than [`MAX_DEPTH`] are
 /// renamed into `anchor` (the root of the tree, on the same filesystem) and listed in `moved`.
-fn empty(top: Dir, anchor: libc::c_int, moved: &mut Vec<CString>, count: &mut u64) {
+/// Stops with `EXDEV` at a mount point; anything else that cannot go is left for the caller's
+/// `rmdir` to report.
+fn empty(
+    top: Dir,
+    anchor: libc::c_int,
+    moved: &mut Vec<CString>,
+    count: &mut u64,
+) -> io::Result<()> {
+    let mounted = |e: &io::Error| e.raw_os_error() == Some(libc::EXDEV);
     let mut stack = vec![(top, CString::default())];
     while let Some((dir, _)) = stack.last() {
         let fd = dir.fd();
@@ -669,7 +814,13 @@ fn empty(top: Dir, anchor: libc::c_int, moved: &mut Vec<CString>, count: &mut u6
             Next::Entry(entry) if stack.len() > MAX_DEPTH => {
                 // Opening it first gives it owner access, which renaming a directory to another
                 // parent needs.
-                if open_dir_at(fd, &entry.name, true).is_ok() {
+                let opened = open_dir_at(fd, &entry.name, true);
+                if let Err(e) = &opened
+                    && mounted(e)
+                {
+                    return opened.map(drop);
+                }
+                if opened.is_ok() {
                     // The names are guessable, so a child may have taken some: the next one is
                     // tried, a bounded number of times, and nothing existing is replaced.
                     for _ in 0..STAGING_TRIES {
@@ -687,13 +838,14 @@ fn empty(top: Dir, anchor: libc::c_int, moved: &mut Vec<CString>, count: &mut u6
                     }
                 }
             }
-            Next::Entry(entry) => {
-                if let Ok(child) = open_dir_at(fd, &entry.name, true) {
-                    stack.push((child, entry.name));
-                }
-            }
+            Next::Entry(entry) => match open_dir_at(fd, &entry.name, true) {
+                Ok(child) => stack.push((child, entry.name)),
+                Err(e) if mounted(&e) => return Err(e),
+                Err(_) => {}
+            },
         }
     }
+    Ok(())
 }
 
 impl Drop for Scratch {
@@ -701,13 +853,127 @@ impl Drop for Scratch {
     /// directories shut, or builds them very deep, cannot keep the scratch alive or overflow
     /// the stack.
     fn drop(&mut self) {
-        remove_tree(self.path());
+        let _ = self.remove();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_or_unreadable_mount_table_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let tree = root.join("a tree");
+        std::fs::create_dir_all(tree.join("deep\\er")).unwrap();
+        std::fs::write(tree.join("keep"), "x").unwrap();
+        let line = |point: &Path| {
+            let point = point.to_str().unwrap();
+            let point = point.replace('\\', "\\134").replace(' ', "\\040");
+            format!("36 35 0:1 / {point} rw shared:1 - tmpfs none rw\n").into_bytes()
+        };
+        for mounted in [tree.clone(), tree.join("deep\\er")] {
+            let e = remove_tree_checked(&tree, Ok(line(&mounted))).unwrap_err();
+            assert!(e.to_string().contains("mount"), "{e}");
+        }
+        let unreadable = Err(io::ErrorKind::PermissionDenied.into());
+        assert!(remove_tree_checked(&tree, unreadable).is_err());
+        assert!(tree.join("keep").exists());
+        // A sibling that merely shares the prefix, and the parent, are not under it.
+        let other = [line(&root.join("a tree2")), line(&root)].concat();
+        remove_tree_checked(&tree, Ok(other)).unwrap();
+        assert!(!tree.exists());
+    }
+
+    /// Makes this thread, and what it spawns, see a system call fail: a sandbox or an older kernel.
+    #[cfg(target_os = "linux")]
+    fn refuse(call: libc::c_long, errno: libc::c_int) {
+        let stmt = |code: u32, k: u32, jf: u8| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf,
+            k,
+        };
+        let mut filter = [
+            stmt(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+            stmt(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, call as u32, 1),
+            stmt(
+                libc::BPF_RET | libc::BPF_K,
+                libc::SECCOMP_RET_ERRNO | errno as u32,
+                0,
+            ),
+            stmt(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: both calls take integers and a filter program that outlives them.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            let mode = libc::SECCOMP_MODE_FILTER;
+            assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, mode, &program), 0);
+        }
+    }
+
+    /// The walk alone, as if the table had missed the mount: run in a private mount namespace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_walk_does_not_enter_a_mount() {
+        const CASE: &str = "BH_NAMESPACE_CASE";
+        if std::env::var_os(CASE).is_none() {
+            let unshare = |args: &[&str]| {
+                let mut command = std::process::Command::new("unshare");
+                command
+                    .args(["-Umr", "--propagation", "private"])
+                    .args(args);
+                command.env(CASE, "1").output()
+            };
+            if !unshare(&["true"]).is_ok_and(|o| o.status.success()) {
+                println!("NOT-RUN: no unprivileged user and mount namespace");
+                return;
+            }
+            let exe = std::env::current_exe().unwrap();
+            let name = "scratch::tests::the_walk_does_not_enter_a_mount";
+            for kernel in ["openat2", "no-openat2"] {
+                let mut command = std::process::Command::new("unshare");
+                command.args(["-Umr", "--propagation", "private"]);
+                command.arg(&exe).args([name, "--exact", "--nocapture"]);
+                let out = command.env(CASE, kernel).output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && said.contains("1 passed"),
+                    "{kernel}: {said}"
+                );
+            }
+            return;
+        }
+        if std::env::var(CASE).unwrap() == "no-openat2" {
+            refuse(libc::SYS_openat2, libc::ENOSYS);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (victim, tree) = (root.join("victim"), root.join("tree"));
+        let target = tree.join("a/mnt");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(victim.join("keep"), "x").unwrap();
+        std::fs::set_permissions(&victim, Permissions::from_mode(0o000)).unwrap();
+        let run = |program: &str, args: &[&Path]| {
+            let status = std::process::Command::new(program).args(args).status();
+            assert!(status.unwrap().success(), "{program}");
+        };
+        run("mount", &[Path::new("--bind"), &victim, &target]);
+        let e = remove_tree_checked(&tree, Ok(Vec::new())).unwrap_err();
+        assert!(e.to_string().contains("cannot remove all"), "{e}");
+        assert_eq!(mode(&victim), 0o000);
+        run("umount", &[&target]);
+        std::fs::set_permissions(&victim, Permissions::from_mode(0o700)).unwrap();
+        assert!(victim.join("keep").exists());
+        remove_tree_checked(&tree, Ok(Vec::new())).unwrap();
+        assert!(!tree.exists());
+    }
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777

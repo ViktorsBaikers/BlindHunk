@@ -13,6 +13,22 @@ use serde_json::Value;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 
+/// Gives this test process a temp `BLINDHUNK_HOME`, so an in-process adapter never journals into
+/// the user's data directory. Call before anything in the test reads it.
+pub fn temp_home() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        let home = tempfile::Builder::new()
+            .prefix("bh-home-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap()
+            .keep();
+        // SAFETY: readers of the variable call this first and `Once` holds them until it is set;
+        // std's other environment reads take the same lock as `set_var`.
+        unsafe { std::env::set_var("BLINDHUNK_HOME", home) };
+    });
+}
+
 pub fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }

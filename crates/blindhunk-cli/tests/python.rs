@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+mod support;
+
 use blindhunk_cli::fixture::{self, FixtureSource, Source};
 use blindhunk_cli::runtime::{self, Runtime, python::Python};
 use blindhunk_core::report::{
@@ -297,6 +299,7 @@ fn python_unavailable_is_inconclusive_with_remedy() {
 }
 
 fn run_custom(test_file: &str) -> Observation {
+    support::temp_home();
     require_pytest();
     let fx = fixture::load(
         RuntimeKind::PythonPytest,
@@ -461,6 +464,7 @@ fn oversized_junit_is_malformed_output() {
 
 #[test]
 fn pytest_timeout_is_inconclusive_timeout() {
+    support::temp_home();
     let scratch = tempfile::tempdir().unwrap();
     let fake = script(scratch.path(), "python", &format!("{FAKE_HEAD}sleep 60"));
     let fx = fixture::load(

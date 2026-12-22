@@ -3,6 +3,8 @@
 
 use std::collections::HashSet;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
 /// A process is told apart from a later reuse of its pid by its start time.
@@ -153,9 +155,38 @@ pub fn is_alive(proc_root: &Path, id: &Identity) -> bool {
 }
 
 /// Signals the process only when its start time still matches; true when a signal was sent.
+/// Through a pidfd where the kernel has one, so a pid reused after the check is not signalled.
 pub fn kill_identity(proc_root: &Path, id: &Identity, signal: i32) -> bool {
+    let pid = id.pid as libc::pid_t;
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `pidfd_open` takes only integers.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd >= 0 {
+            // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+            // The descriptor holds whatever had the pid just now, so the check is of that process.
+            let info = std::ptr::null::<libc::siginfo_t>();
+            // SAFETY: an open pidfd, a signal number, no `siginfo` and no flags.
+            let send = || unsafe {
+                libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0)
+            };
+            if !is_alive(proc_root, id) {
+                return false;
+            }
+            if send() == 0 {
+                return true;
+            }
+        }
+        // Only a kernel or sandbox without the calls falls back. A process this user may not
+        // signal gives `EPERM` too, and then `kill` fails as well.
+        let error = io::Error::last_os_error().raw_os_error();
+        if !matches!(error, Some(libc::ENOSYS | libc::EPERM)) {
+            return false;
+        }
+    }
     // SAFETY: plain `kill` on a pid whose identity was just re-checked.
-    is_alive(proc_root, id) && unsafe { libc::kill(id.pid as libc::pid_t, signal) } == 0
+    is_alive(proc_root, id) && unsafe { libc::kill(pid, signal) } == 0
 }
 
 /// Clock ticks per second, the unit of the `/proc` CPU times.
@@ -250,5 +281,73 @@ mod tests {
         assert!(rss_bytes(proc_root, me).unwrap() > 0);
         assert!(list(proc_root).unwrap().iter().any(|(pid, _)| *pid == me));
         assert!(list(Path::new("/nonexistent/proc")).is_err());
+    }
+
+    /// Makes this thread, and what it spawns, see a system call fail: a sandbox or an older kernel.
+    #[cfg(target_os = "linux")]
+    fn refuse(call: libc::c_long, errno: libc::c_int) {
+        let stmt = |code: u32, k: u32, jf: u8| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf,
+            k,
+        };
+        let mut filter = [
+            stmt(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+            stmt(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, call as u32, 1),
+            stmt(
+                libc::BPF_RET | libc::BPF_K,
+                libc::SECCOMP_RET_ERRNO | errno as u32,
+                0,
+            ),
+            stmt(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: both calls take integers and a filter program that outlives them.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            let mode = libc::SECCOMP_MODE_FILTER;
+            assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, mode, &program), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_pidfd_signal_falls_back_to_kill() {
+        let proc_root = Path::new("/proc");
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let id = read_stat(proc_root, child.id())
+                .unwrap()
+                .identity(child.id());
+            // The filter binds the thread that sets it, so each case has its own.
+            let denied = std::thread::spawn(move || {
+                refuse(libc::SYS_pidfd_send_signal, errno);
+                refuse(libc::SYS_kill, libc::EPERM);
+                kill_identity(proc_root, &id, libc::SIGKILL)
+            });
+            let denied = denied.join().unwrap();
+            let sent = std::thread::spawn(move || {
+                refuse(libc::SYS_pidfd_send_signal, errno);
+                kill_identity(proc_root, &id, libc::SIGKILL)
+            });
+            let sent = sent.join().unwrap();
+            if !sent {
+                let _ = child.kill();
+            }
+            let status = child.wait().unwrap();
+            assert!(!denied, "a refused kill counts as a failed one");
+            assert!(sent, "errno {errno}: nothing was signalled");
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(libc::SIGKILL)
+            );
+        }
     }
 }
