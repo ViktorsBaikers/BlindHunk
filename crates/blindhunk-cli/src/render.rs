@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::io::{ErrorKind, Write};
 
-use blindhunk_core::report::{CheckStatus, Finding, Report};
+use blindhunk_core::report::{CheckStatus, ErrorClass, Finding, Report};
 use serde::Serialize;
 
 use crate::cli::{CliError, ErrorCode};
@@ -183,6 +184,13 @@ fn execution(out: &mut Out, report: &Report) {
     let note = note.strip_prefix(&format!("{tier}: ")).unwrap_or(note);
     let _ = writeln!(out, "execution tier {tier}: {}", cell(note));
     let _ = writeln!(out, "  recovered runs: {}", execution.recovered_runs);
+    let mut said = HashSet::new();
+    for detail in execution.refusals.iter().flat_map(|r| &r.diagnostics) {
+        if said.insert(detail) {
+            let short: String = detail.chars().take(600).collect();
+            let _ = writeln!(out, "  diagnostics: {}", cell(&short));
+        }
+    }
     let risks = execution.residual_risks.iter();
     for left in risks.filter(|r| r.starts_with("left behind: ")) {
         let _ = writeln!(out, "  {}", cell(left));
@@ -196,6 +204,25 @@ fn execution(out: &mut Out, report: &Report) {
                 name(cap),
                 cell(o.remedy.as_deref().unwrap_or_default())
             );
+        }
+    }
+}
+
+/// The reason of an unfinished check whose run left none.
+fn reason(class: Option<ErrorClass>) -> &'static str {
+    match class {
+        Some(ErrorClass::Collection) => {
+            "the runner could not load the tests or the code; fix the import or syntax error, then rerun"
+        }
+        Some(ErrorClass::NoTests) => {
+            "no test ran; check that the suite defines tests the runner collects, then rerun"
+        }
+        Some(ErrorClass::NonAssertionFailure) => {
+            "the run failed without a test assertion; fix the crash or error, then rerun"
+        }
+        Some(_) => "rerun; if it repeats, report it with the output of `--format json`",
+        None => {
+            "a run this check needs gave no result; fix the check listed with a class, then rerun"
         }
     }
 }
@@ -221,6 +248,8 @@ pub fn text_with(report: &Report, color: bool) -> String {
         }
         out.0.push('\n');
     }
+    // Every check that did not finish says why, once however many stages share it.
+    let mut said = HashSet::new();
     for s in &report.stages {
         let _ = write!(out, "stage {}: ", cell(&s.stage));
         out.0.push_str(&paint(color, &name(&s.verdict.state)));
@@ -228,15 +257,23 @@ pub fn text_with(report: &Report, color: bool) -> String {
         for f in &s.findings {
             finding(&mut out, f);
         }
-        // What the lost-test checks say; a test named `omitted` or `unexplained` shares their id.
         for c in &s.checks {
-            let lost = matches!(
-                (c.check_id.as_str(), c.status),
-                ("protection:omitted", CheckStatus::NotRun)
-                    | ("protection:unexplained", CheckStatus::Inconclusive)
+            if matches!(c.status, CheckStatus::Pass | CheckStatus::Fail) {
+                continue;
+            }
+            let class = c
+                .error_class
+                .map_or_else(String::new, |k| format!(" {}", name(&k)));
+            let why = c.remedy.as_deref().unwrap_or_else(|| reason(c.error_class));
+            let line = format!(
+                "  check {}: {}{class}: {}",
+                cell(&c.check_id),
+                c.status.as_str(),
+                cell(why)
             );
-            if let Some(remedy) = c.remedy.as_deref().filter(|_| lost) {
-                let _ = writeln!(out, "  note: {}", cell(remedy));
+            if !said.contains(&line) {
+                let _ = writeln!(out, "{line}");
+                said.insert(line);
             }
         }
     }

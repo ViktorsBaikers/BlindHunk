@@ -1,5 +1,6 @@
-//! The cli's only bridge to `blindhunk_runner`: the adapters describe an invocation in their work
-//! directory, and it runs as a trusted-local plan over a private copy of that directory.
+//! The adapters' bridge to `blindhunk_runner`: they describe an invocation in their work
+//! directory, and it runs over a private copy of that directory, trusted-local or in the container
+//! of an isolated mapping. Preparation builds its own plan (`crate::prepare`).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -209,10 +210,11 @@ impl Unavailable {
                 cap: outcome.cap,
                 remedy: redact_url(remedy),
             }),
-            ErrorClass::Internal if remedy.starts_with(exec::JOURNAL_FAILED) => {
-                Some(Self::runner(remedy.into()))
+            // Provisioning helps only a program that is not there to start.
+            ErrorClass::Internal if remedy.starts_with("cannot start ") => {
+                Some(Self::runner(provision(remedy)))
             }
-            ErrorClass::Internal => Some(Self::runner(provision(remedy))),
+            ErrorClass::Internal => Some(Self::runner(remedy.into())),
             _ => None,
         }
     }
@@ -501,29 +503,46 @@ pub(crate) fn map_arg(arg: &str, cwd: &str) -> Arg {
     }
 }
 
-/// The trusted-local plan for `inv`; the approved runner is the interpreter the adapter resolved.
-fn plan(inv: &Invocation) -> io::Result<Plan> {
-    let Some((program, args)) = inv.argv.split_first() else {
+/// Where a container mounts the run's scratch, and its work directory in it.
+const SCRATCH: &str = "/scratch";
+const WORK: &str = "/scratch/work";
+
+/// The plan for `inv`: trusted-local, where the approved runner is the interpreter the adapter
+/// resolved, or in the container of the `isolated` mapping.
+fn plan(isolated: Option<&RunnerMapping>, inv: &Invocation) -> io::Result<Plan> {
+    let Some(program) = inv.argv.first() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
     };
     let cwd = inv.cwd.display().to_string();
-    let mut argv = vec![Arg::Lit(program.clone())];
-    argv.extend(args.iter().map(|a| map_arg(a, &cwd)));
     let mut files = Vec::new();
     inputs(&inv.cwd, &inv.cwd, &mut files)?;
+    let mut artifacts: Vec<PathBuf> = ARTIFACTS.iter().map(PathBuf::from).collect();
+    let (tier, mapping) = match isolated {
+        Some(mapping) => {
+            artifacts.retain(|a| {
+                let name = a.to_string_lossy();
+                inv.argv.iter().any(|arg| arg.ends_with(&*name))
+            });
+            (Tier::Isolated, mapping.clone())
+        }
+        None => (
+            Tier::TrustedLocal,
+            RunnerMapping {
+                id: Path::new(program)
+                    .file_name()
+                    .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned()),
+                program: program.clone(),
+                image: None,
+                deps: None,
+                remedy: String::new(),
+            },
+        ),
+    };
     Ok(Plan {
         kind: PlanKind::Run,
-        tier: Tier::TrustedLocal,
-        mapping: RunnerMapping {
-            id: Path::new(program)
-                .file_name()
-                .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned()),
-            program: program.clone(),
-            image: None,
-            deps: None,
-            remedy: String::new(),
-        },
-        argv,
+        tier,
+        mapping,
+        argv: inv.argv.iter().map(|a| map_arg(a, &cwd)).collect(),
         cwd: PathBuf::new(),
         inputs: files,
         env: inv.env.clone(),
@@ -533,7 +552,7 @@ fn plan(inv: &Invocation) -> io::Result<Plan> {
             stderr: OUTPUT_CAP,
             ..Caps::default()
         },
-        artifacts: ARTIFACTS.iter().map(PathBuf::from).collect(),
+        artifacts,
         untrusted_candidate: false,
     })
 }
@@ -552,6 +571,11 @@ pub(crate) fn unwritten(ending: &mut exec::Ending, rel: &Path, error: &io::Error
 }
 
 pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
+    invoke(None, inv)
+}
+
+/// Runs `inv` trusted-local, or inside the container of the `isolated` mapping.
+pub fn invoke(isolated: Option<&RunnerMapping>, inv: &Invocation) -> io::Result<RunOutcome> {
     let argv: Vec<String> = inv.argv.iter().map(|a| rewrite(a, &inv.cwd)).collect();
     if super::cancel_requested() {
         return Ok(RunOutcome {
@@ -573,12 +597,21 @@ pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
             garbled: false,
         });
     }
-    let mut result = exec::run_plan(plan(inv)?, &super::context_staged(&inv.cwd));
+    let mut result = exec::run_plan(plan(isolated, inv)?, &super::context_staged(&inv.cwd));
     let mut ending = exec::ending(&result);
     // A refused run has no work directory, and rewriting an empty path would mangle every string.
-    let work = (!result.work_path.as_os_str().is_empty()).then_some(result.work_path.as_path());
     // `HOME`, `TMPDIR` and `XDG_*` sit beside the work directory, under the scratch root.
-    let scratch = work.and_then(Path::parent);
+    let (work, scratch) = match isolated {
+        Some(_) => (Some(PathBuf::from(WORK)), Some(PathBuf::from(SCRATCH))),
+        None => {
+            let work = Some(result.work_path.clone()).filter(|w| !w.as_os_str().is_empty());
+            let scratch = work
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            (work, scratch)
+        }
+    };
     // Written as collected: the adapters hide run paths in the strings they parse out.
     // By value: a result file can be far over `RESULT_CAP`, so only one copy of it is held.
     for artifact in std::mem::take(&mut result.artifacts) {
@@ -591,8 +624,20 @@ pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
             unwritten(&mut ending, &artifact.rel, &e);
         }
     }
+    // A result file that was refused is never read as an empty result.
+    if ending.class.is_none()
+        && let Some(refused) = result.refused_artifacts.first()
+    {
+        ending.class = Some(ErrorClass::Protocol);
+        ending.remedy = Some(format!(
+            "result file `{}` was not collected: {}",
+            refused.rel.display(),
+            refused.reason
+        ));
+    }
+    let scratch = scratch.as_deref();
     let mut outcome = RunOutcome::finished(&result, ending, argv, scratch);
-    if let Some(work) = work {
+    if let Some(work) = &work {
         outcome.stdout = rewrite(&outcome.stdout, work);
     }
     outcome.remedy = outcome.remedy.map(|r| hide(&r, scratch));
@@ -785,6 +830,42 @@ mod tests {
         assert!(matches!(cases[2].outcome, CaseOutcome::Skipped));
         assert!(parse_junit(&xml[..40]).is_err());
         assert!(parse_junit("<html/>").is_err());
+    }
+
+    #[test]
+    fn a_refused_result_file_is_named() {
+        let work = work_dir().unwrap();
+        let link = "ln -s /etc/hostname junit.xml";
+        let outcome = invoke(
+            None,
+            &Invocation {
+                argv: ["/bin/sh", "-c", link].map(String::from).into(),
+                env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                cwd: work.path().to_path_buf(),
+                timeout: Duration::from_secs(30),
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.class, Some(ErrorClass::Protocol));
+        let remedy = outcome.remedy.unwrap();
+        assert!(remedy.contains("`junit.xml` was not collected"), "{remedy}");
+    }
+
+    #[test]
+    fn only_a_program_that_cannot_start_asks_for_provisioning() {
+        let blocked = |remedy: &str| {
+            let mut outcome = probe_outcome(0, "");
+            outcome.class = Some(ErrorClass::Internal);
+            outcome.remedy = Some(remedy.into());
+            let provision = |why: &str| format!("{why}; provision");
+            Unavailable::blocked(&outcome, provision).unwrap().remedy
+        };
+        assert_eq!(
+            blocked("cannot start py: gone"),
+            "cannot start py: gone; provision"
+        );
+        let full = "cannot prepare scratch: No space left on device";
+        assert_eq!(blocked(full), full);
     }
 
     fn probe_outcome(code: i32, stdout: &str) -> RunOutcome {

@@ -15,6 +15,23 @@ Build the binary first with `cargo build --release --locked` (or install it with
 `cargo install --path crates/blindhunk-cli --locked` and run `blindhunk`). The comment in the block states
 the exit code the command returns.
 
+## First isolated run
+
+The `python` and `typescript` runners can run the bundled tests in a container without network. This needs Linux,
+Docker 29 or newer and cgroup v2. From the repository root:
+
+```sh
+cargo build --release --locked
+docker version
+target/release/blindhunk demo prepare --runtime python --apply
+target/release/blindhunk demo --runtime python --tier isolated
+```
+
+`prepare` downloads the pinned image and packages; without `--apply` it only prints what it would do. The last command
+exits 0. blindhunk's messages say `blindhunk ...`: run `target/release/blindhunk ...` after `cargo build`, or
+`blindhunk ...` after `cargo install --path crates/blindhunk-cli --locked`. See
+[docs/execution.md](docs/execution.md#first-isolated-run).
+
 ## Usage
 
 ```text
@@ -66,7 +83,7 @@ The JSON record follows `schemas/snapshot.v1.schema.json`; fields are described 
 There are two error shapes. A refused or capped execution of `--runtime python` or `typescript` exits 2 with a
 normal report: its observations are inconclusive, `run.execution.refusals[]` carries each refusal's `code`, `remedy`
 and `diagnostics`, and the text format also prints one `refused: <code>: <remedy>` line per distinct refusal on stderr
-(see [docs/execution.md](docs/execution.md)). Everything else below is the `error` object.
+and lists every unfinished check with its class and remedy (see [docs/execution.md](docs/execution.md)). Everything else below is the `error` object.
 
 Every invalid invocation exits 3, except `store_busy`, which exits 2. With `--format json` or `--json`, stderr is
 one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
@@ -95,7 +112,7 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait; retryable |
 | `git_failed` | 3 | `snapshot` found `git` but a run timed out (120 s), failed or broke the plumbing output format; a missing `git`, or one older than 2.44 (which would lazily fetch from a partial-clone remote of the repository), is not an error (exit 2, `comparison.reason` `git unavailable`) |
-| `tier_not_applicable` | 3 | `--tier` with the native runtime: `--tier applies only to --runtime python or typescript; drop --tier for the native runtime` |
+| `tier_not_applicable` | 3 | `--tier` with the native runtime: ``add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo`` |
 
 ## Local store
 

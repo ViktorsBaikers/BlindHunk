@@ -95,6 +95,13 @@ impl ErrorCode {
     /// `command` is the failing subcommand when it is not the demo; the remedy names that command.
     fn remedy(self, command: Option<&str>) -> &'static str {
         match (command, self) {
+            (
+                Some("prepare"),
+                Self::InvalidArgument | Self::UnknownArgument | Self::ConflictingArguments,
+            ) => "`blindhunk demo prepare --help` lists the accepted values and flags",
+            (Some("prepare"), Self::IoError) => {
+                "restore the file named in the message or rebuild blindhunk from your checkout, then run `blindhunk demo prepare --runtime python|typescript --apply`"
+            }
             (Some("snapshot"), Self::InvalidArgument) => {
                 "`blindhunk snapshot --help` lists the accepted values and flags"
             }
@@ -185,7 +192,7 @@ impl ErrorCode {
                 "check that `git --version` reports 2.44 or newer, then rerun; see `blindhunk snapshot --help`"
             }
             Self::TierNotApplicable => {
-                "--tier applies only to --runtime python or typescript; drop --tier for the native runtime"
+                "add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo"
             }
         }
     }
@@ -255,10 +262,18 @@ impl CliError {
             _ => ErrorCode::InvalidArgument,
         };
         let rendered = e.render().to_string();
+        // The first paragraph: a missing argument is named on the lines below the first.
+        let first: Vec<&str> = rendered
+            .lines()
+            .take_while(|l| !l.is_empty())
+            .map(str::trim)
+            .collect();
+        let first = first.join(" ");
         let message = match e.kind() {
             ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
                 "a subcommand is required"
             }
+            ErrorKind::MissingRequiredArgument => &first,
             _ => rendered.lines().next().unwrap_or_default(),
         };
         let message = message.strip_prefix("error: ").unwrap_or(message);
@@ -354,6 +369,11 @@ pub enum RuntimeArg {
     Typescript,
 }
 
+const TIER_HELP: &str = "\
+Execution tier of the python and typescript runners (default: trusted-local)
+  trusted-local: tests run on this host with your permissions; needs a provisioned pytest or vitest
+  isolated: tests run in a container without network that shares the host kernel; needs Docker 29 or newer and `demo prepare --apply`";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum TierArg {
     TrustedLocal,
@@ -377,8 +397,7 @@ pub struct DemoArgs {
     pub command: Option<DemoCommand>,
     #[arg(long, value_enum, default_value = "native")]
     pub runtime: RuntimeArg,
-    /// Execution tier of the python and typescript runners (default: trusted-local)
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help = TIER_HELP)]
     pub tier: Option<TierArg>,
     /// Stage to report; repeatable (default: all)
     #[arg(long, value_enum)]

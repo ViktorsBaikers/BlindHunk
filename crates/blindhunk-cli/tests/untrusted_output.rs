@@ -1536,7 +1536,12 @@ fn capped_protection_findings_keep_the_stage_state() {
         assert!(omitted(broken).unwrap().starts_with("50 "));
         let text = render::text_with(&report, false);
         let notes: Vec<&str> = text.lines().filter(|l| l.contains("not listed")).collect();
-        assert_eq!(notes, [format!("  note: {}", omitted(broken).unwrap())]);
+        let line = format!(
+            "  check protection:omitted: {}: {}",
+            CheckStatus::NotRun.as_str(),
+            omitted(broken).unwrap()
+        );
+        assert_eq!(notes, [line]);
         // A confirmed behavior or protection finding decides the state either way.
         assert_eq!(broken.verdict.state, State::Fail);
         assert!(!broken.verdict.blocking.is_empty());

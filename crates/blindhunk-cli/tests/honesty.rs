@@ -1122,9 +1122,9 @@ fn lost_tests_that_no_probe_explains_are_not_a_pass() {
     let text = String::from_utf8_lossy(&out.stdout);
     let notes = text
         .lines()
-        .filter(|l| l.starts_with("  note: ") && l.contains("test_three"))
+        .filter(|l| l.starts_with("  check protection:unexplained: ") && l.contains("test_three"))
         .count();
-    assert_eq!(notes, 2, "{text}");
+    assert_eq!(notes, 1, "{text}");
 }
 
 /// A test that also fails on the corrected code counts when no probe input differs at all.
@@ -1189,4 +1189,48 @@ fn unexplained_tests_are_named_up_to_a_hundred() {
         assert!(!remedy.contains("lost_100"), "{remedy}");
         assert!(remedy.contains("and 50 more"), "{remedy}");
     }
+}
+
+/// No probe input shows an intended change, so the old test the corrected code breaks too is not
+/// explained by the difference at 0.
+#[test]
+fn a_lost_test_beside_an_unintended_difference_counts() {
+    let (_tmp, copy) = temp_copy();
+    let skip_three = |count: &str| {
+        format!("fn retries(value)\nlet count = if value == 3 then 0 else ({count})\ncount\n")
+    };
+    losing(
+        &copy,
+        &skip_three("value or 3"),
+        "test test_three: retries(3) == 3",
+    );
+    fs::write(
+        copy.join("production/corrected/retries.bhx"),
+        skip_three("if value == null then 3 else value"),
+    )
+    .unwrap();
+    let report = report(&demo_dir(&copy, &[]));
+    for stage in &report.stages[..2] {
+        let remedy = unexplained(stage).expect("protection:unexplained");
+        assert!(remedy.contains("test_three"), "{remedy}");
+    }
+}
+
+#[test]
+fn a_check_that_did_not_run_is_listed_with_its_class() {
+    let (_tmp, copy) = temp_copy();
+    fs::write(copy.join("production/candidate/retries.bhx"), "nonsense").unwrap();
+    let out = Command::new(BIN)
+        .env("BLINDHUNK_HOME", tempfile::tempdir().unwrap().path())
+        .args(["demo", "--fixture-dir"])
+        .arg(&copy)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let start = "  check cell:old@candidate: inconclusive collection: ";
+    assert_eq!(
+        text.lines().filter(|l| l.starts_with(start)).count(),
+        1,
+        "{text}"
+    );
 }

@@ -156,7 +156,7 @@ fn every_error_code_has_its_exact_remedy() {
                 "--json",
             ],
             "tier_not_applicable",
-            "--tier applies only to --runtime python or typescript; drop --tier for the native runtime",
+            "add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo",
         ),
         (
             &[

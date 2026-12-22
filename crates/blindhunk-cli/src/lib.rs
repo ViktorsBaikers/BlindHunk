@@ -128,9 +128,11 @@ pub fn deliver(
         return Ok(report.process_exit_code);
     }
     if format == Format::Text {
-        print_refusals(report, err);
+        for line in refusal_lines(report) {
+            let _ = writeln!(err, "{line}");
+        }
     }
-    let body = match (format, &report.replay) {
+    let mut body = match (format, &report.replay) {
         (Format::Json, _) => render::json(report),
         (Format::Text, None) => render::text_with(report, color),
         (Format::Text, Some(r)) => replay::banner(r) + &render::text_with(report, color),
@@ -142,6 +144,13 @@ pub fn deliver(
         report.process_exit_code
     };
     if let Some(path) = output {
+        // A file holds all of the text; on a terminal the refusals come on stderr.
+        if format == Format::Text {
+            for line in refusal_lines(report) {
+                body.push_str(&line);
+                body.push('\n');
+            }
+        }
         if write_new(path, &body)? {
             cancelled(0, err);
             return Ok(130);
@@ -152,7 +161,7 @@ pub fn deliver(
 }
 
 /// One `refused: <code>: <remedy>` line per distinct refusal, escaped like any report data.
-fn print_refusals(report: &Report, err: &mut dyn Write) {
+fn refusal_lines(report: &Report) -> Vec<String> {
     let refusals = report.run.execution.iter().flat_map(|e| &e.refusals);
     let mut lines = Vec::new();
     for refusal in refusals {
@@ -162,10 +171,10 @@ fn print_refusals(report: &Report, err: &mut dyn Write) {
             .unwrap_or_default();
         let line = format!("refused: {code}: {}", render::cell(&refusal.remedy));
         if !lines.contains(&line) {
-            let _ = writeln!(err, "{line}");
             lines.push(line);
         }
     }
+    lines
 }
 
 fn source(args: &DemoArgs) -> Result<FixtureSource, CliError> {
@@ -218,7 +227,7 @@ fn run_isolated(args: &DemoArgs) -> Result<Report, CliError> {
 }
 
 fn lockfile_error(e: io::Error) -> CliError {
-    CliError::new(ErrorCode::IoError, e.to_string())
+    CliError::new(ErrorCode::IoError, e.to_string()).in_command("prepare")
 }
 
 fn prepare_deps(
@@ -229,10 +238,7 @@ fn prepare_deps(
     let location = Location::from_env()?;
     if args.apply {
         runtime::recover(err);
-        let recovered = runtime::recovered_runs();
-        if recovered > 0 {
-            let _ = writeln!(err, "recovered {recovered} interrupted run(s)");
-        }
+        runtime::note_recovered(err);
     }
     let source = args.runtime.source();
     if !args.apply {
@@ -264,13 +270,20 @@ pub fn execute(args: &DemoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Res
     }
     if args.replay.is_none() && args.runtime != RuntimeArg::Native {
         source(args)?;
+        // Both tiers journal under the store, so a bad store location is one error for both.
+        Location::from_env()?;
         runtime::recover(err);
     }
     let report = match &args.replay {
-        Some(path) => replay::load(path)?,
-        None if args.tier == Some(TierArg::Isolated) => run_isolated(args)?,
-        None => demo::run_in(&args.options(), &source(args)?)?,
+        Some(path) => replay::load(path),
+        None if args.tier == Some(TierArg::Isolated) => run_isolated(args),
+        None => source(args).and_then(|source| Ok(demo::run_in(&args.options(), &source)?)),
     };
+    // What recovery did reaches the user even when no execution record holds the count.
+    if !report.as_ref().is_ok_and(|r| r.run.execution.is_some()) {
+        runtime::note_recovered(err);
+    }
+    let report = report?;
     let color = color_for(
         args,
         io::stdout().is_terminal(),
@@ -299,6 +312,11 @@ pub fn run() -> ExitCode {
                 if argv.get(1).is_some_and(|a| a == command) {
                     error = error.in_command(command);
                 }
+            }
+            if argv.get(1).is_some_and(|a| a == "demo")
+                && argv.get(2).is_some_and(|a| a == "prepare")
+            {
+                error = error.in_command("prepare");
             }
             error.print(cli::wants_json(&argv), &mut err);
             return ExitCode::from(EXIT_INVALID);

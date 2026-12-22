@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use blindhunk_runner::oci::images::{self, Image};
 
 #[cfg(unix)]
-pub use unix::{apply, mapping};
+pub(crate) use unix::lacking;
 #[cfg(unix)]
-pub(crate) use unix::{invoke, lacking};
+pub use unix::{apply, mapping};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Runtime {
@@ -95,8 +95,15 @@ impl Runtime {
 }
 
 fn read(path: &Path) -> io::Result<Vec<u8>> {
-    std::fs::read(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display())))
+    std::fs::read(path).map_err(|e| {
+        let gone = if path.parent().is_some_and(|dir| !dir.is_dir()) {
+            "; the checkout this binary was built from is gone: rebuild blindhunk in your checkout with `cargo build --release --locked`"
+        } else {
+            ""
+        };
+        let why = format!("cannot read {}: {e}{gone}", path.display());
+        io::Error::new(e.kind(), why)
+    })
 }
 
 fn lockfile(runtime: Runtime, source: &Path) -> PathBuf {
@@ -133,6 +140,7 @@ pub fn preview(runtime: Runtime, source: &Path, cache: &Path) -> io::Result<Stri
         out.push_str(&format!("install: {}\n", argv.join(" ")));
     }
     out.push_str("nothing changed\n");
+    out.push_str(&format!("to prepare, run: {}\n", runtime.remedy()));
     Ok(out)
 }
 
@@ -203,19 +211,15 @@ mod unix {
     use blindhunk_core::report::ErrorClass;
     use blindhunk_repo::store::{Location, Store};
     use blindhunk_runner::oci::{self, PREPARED_STAMP};
-    use blindhunk_runner::outcome::Termination;
+    use blindhunk_runner::outcome::{RunResult, Termination};
     use blindhunk_runner::plan::{Arg, Caps, ImageRef, Input, Plan, PlanKind, RunnerMapping, Tier};
 
     use super::{Runtime, deps_dir, deps_key, images, lockfile, read, unhashed, unverified};
     use crate::render;
-    use crate::runtime::runner::{self, Invocation, RunOutcome};
     use crate::runtime::{self, exec};
 
     /// A build downloads, so it gets longer than a run.
     const BUILD_LIMIT: Duration = Duration::from_secs(600);
-    /// Where the OCI backend puts a run's work directory and its private root.
-    const WORK: &str = "/scratch/work";
-    const SCRATCH: &str = "/scratch";
 
     fn stamp(image: &str, lock: &[u8]) -> String {
         format!("{image}\n{}\n", blake3::hash(lock).to_hex())
@@ -248,6 +252,43 @@ mod unix {
         })
     }
 
+    /// What to change before the next `--apply`, by what the failure says.
+    pub fn advice(why: &str) -> &'static str {
+        let has = |signs: &[&str]| signs.iter().any(|s| why.contains(s));
+        if has(&["permission denied while trying to connect"]) {
+            "let your user use the Docker socket (join the `docker` group, which is root-equivalent, or use rootless Docker)"
+        } else if has(&[
+            "connect to the docker API",
+            "Cannot connect to the Docker daemon",
+        ]) {
+            "start Docker so that `docker version` succeeds"
+        } else if has(&["cannot pull"]) && why.ends_with("No such file or directory (os error 2)") {
+            "install Docker 29 or newer so that `docker version` succeeds"
+        } else if has(&["No space left on device", "ENOSPC", "Disk quota exceeded"]) {
+            "free disk space for Docker and the cache directory"
+        } else if has(&["checkout this binary was built from is gone"]) {
+            "rebuild blindhunk from your current checkout"
+        } else if has(&[
+            "cannot pull",
+            "reached its time limit",
+            "ConnectionError",
+            "ReadTimeoutError",
+            "Temporary failure in name resolution",
+            "ENOTFOUND",
+            "EAI_AGAIN",
+            "ETIMEDOUT",
+            "ECONNRE",
+        ]) {
+            "check the network and the registry (containers get no proxy from the Docker client configuration)"
+        } else if has(&["/deps/venv/bin/python` exited"]) {
+            "fix what pip reported above; if it could not download, check the network and the registry"
+        } else if has(&["/npm` exited"]) {
+            "fix what npm reported above; if it could not download, check the network and the registry"
+        } else {
+            "fix what is named above"
+        }
+    }
+
     /// Builds the dependencies of `source`'s lockfile into the cache; returns the exit code.
     pub fn apply(
         runtime: Runtime,
@@ -259,6 +300,11 @@ mod unix {
         match install(runtime, source, location, err) {
             Ok(target) => {
                 let _ = writeln!(out, "prepared: {}", target.display());
+                let name = runtime.name();
+                let _ = writeln!(
+                    out,
+                    "now run: blindhunk demo --runtime {name} --tier isolated"
+                );
                 0
             }
             Err(_) if runtime::cancel_requested() => {
@@ -267,6 +313,10 @@ mod unix {
             }
             Err(why) => {
                 let _ = writeln!(err, "error: {}", render::cell(&why));
+                let next = runtime.remedy();
+                if !why.contains(&next) {
+                    let _ = writeln!(err, "remedy: {}, then run {next}", advice(&why));
+                }
                 2
             }
         }
@@ -307,6 +357,9 @@ mod unix {
             .create(parent)
             .map_err(io)?;
         let _held = exclusive(parent)?;
+        // The holder of the lock may have died while this waited, leaving its container running.
+        runtime::recover(err);
+        runtime::note_recovered(err);
         if prepared(&target, image.reference, lock) {
             // The refusal of a run names this command for a missing image too.
             let announce = || {
@@ -448,7 +501,11 @@ mod unix {
             artifacts: Vec::new(),
             untrusted_candidate: false,
         };
-        let result = exec::run_plan(plan, &runtime::context());
+        judge(program, &exec::run_plan(plan, &runtime::context()))
+    }
+
+    /// How one installation step ended. A time limit here is about the download, not about tests.
+    pub fn judge(program: &str, result: &RunResult) -> Result<(), String> {
         if let Some(skipped) = result.skipped_inputs.first() {
             return Err(format!(
                 "input `{}` was not copied: {}",
@@ -469,9 +526,13 @@ mod unix {
             Termination::Refused(refusal) => Err(format!(
                 "{}; {}",
                 refusal.diagnostics.join("; "),
-                refusal.remedy
+                exec::remedy_of(refusal)
             )),
-            other => Err(exec::ending(&result)
+            Termination::Timeout => Err(format!(
+                "`{program}` reached its time limit of {} s: the network or the registry is slow",
+                BUILD_LIMIT.as_secs()
+            )),
+            other => Err(exec::ending(result)
                 .remedy
                 .unwrap_or_else(|| format!("`{program}` ended early: {other:?}"))),
         }
@@ -501,65 +562,6 @@ mod unix {
             fs::remove_dir_all(target)?;
         }
         fs::rename(work, target)
-    }
-
-    /// An adapter's invocation at its tier: the bridge's trusted-local run, or the same invocation
-    /// inside the container of the `isolated` mapping.
-    pub(crate) fn invoke(
-        isolated: Option<&RunnerMapping>,
-        inv: &Invocation,
-    ) -> io::Result<RunOutcome> {
-        // After a cancel the bridge answers without starting anything.
-        let (Some(mapping), false) = (isolated, runtime::cancel_requested()) else {
-            return runner::run(inv);
-        };
-        let cwd = inv.cwd.display().to_string();
-        let mut files = Vec::new();
-        runner::inputs(&inv.cwd, &inv.cwd, &mut files)?;
-        let plan = Plan {
-            kind: PlanKind::Run,
-            tier: Tier::Isolated,
-            mapping: mapping.clone(),
-            argv: inv.argv.iter().map(|a| runner::map_arg(a, &cwd)).collect(),
-            cwd: PathBuf::new(),
-            inputs: files,
-            env: inv.env.clone(),
-            caps: Caps {
-                wall_time: inv.timeout,
-                stdout: runner::OUTPUT_CAP,
-                stderr: runner::OUTPUT_CAP,
-                ..Caps::default()
-            },
-            artifacts: ["junit.xml", "vitest.json"]
-                .into_iter()
-                .filter(|name| inv.argv.iter().any(|a| a.ends_with(name)))
-                .map(PathBuf::from)
-                .collect(),
-            untrusted_candidate: false,
-        };
-        let result = exec::run_plan(plan, &runtime::context_staged(&inv.cwd));
-        let mut ending = exec::ending(&result);
-        for artifact in &result.artifacts {
-            if let Err(e) = write_new(&inv.cwd.join(&artifact.rel), &artifact.bytes) {
-                runner::unwritten(&mut ending, &artifact.rel, &e);
-            }
-        }
-        // A result file that was refused is never read as an empty result.
-        if ending.class.is_none()
-            && let Some(refused) = result.refused_artifacts.first()
-        {
-            ending.class = Some(ErrorClass::Protocol);
-            ending.remedy = Some(format!(
-                "result file `{}` was not collected: {}",
-                refused.rel.display(),
-                refused.reason
-            ));
-        }
-        let argv = inv.argv.iter().map(|a| runner::rewrite(a, &inv.cwd));
-        let scratch = Path::new(SCRATCH);
-        let mut outcome = RunOutcome::finished(&result, ending, argv.collect(), Some(scratch));
-        outcome.stdout = outcome.stdout.replace(WORK, "{work}");
-        Ok(outcome)
     }
 
     /// Python's errors for a missing network, by the last part of their type's name: `urllib`,
@@ -709,5 +711,83 @@ mod tests {
         ] {
             assert_ne!(key, deps_key(other.0, other.1), "{other:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_preparation_says_what_to_do_and_which_command() {
+        use unix::advice;
+        for (why, todo) in [
+            (
+                "cannot pull x: permission denied while trying to connect to the docker API",
+                "Docker socket",
+            ),
+            (
+                "cannot pull x: failed to connect to the docker API at unix:///x",
+                "start Docker",
+            ),
+            (
+                "cannot pull x: No such file or directory (os error 2)",
+                "install Docker",
+            ),
+            (
+                "`pip` exited 1: OSError: [Errno 28] No space left on device",
+                "free disk space",
+            ),
+            (
+                "`/usr/local/bin/npm` reached its time limit of 600 s",
+                "network",
+            ),
+            (
+                "cannot pull x: dial tcp: lookup registry: no such host",
+                "network",
+            ),
+            ("`/usr/local/bin/npm` exited 1: npm error", "npm reported"),
+            (
+                "`/deps/venv/bin/python` exited 1: ERROR: No matching distribution",
+                "pip reported",
+            ),
+        ] {
+            assert!(advice(why).contains(todo), "{why}: {}", advice(why));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_time_limit_in_preparation_speaks_of_the_network() {
+        use blindhunk_runner::outcome::Termination;
+        let mut ctx = crate::runtime::context();
+        ctx.os = "windows".into();
+        let mapping = unix::mapping(Runtime::Python, Path::new("/nonexistent")).unwrap();
+        let plan = blindhunk_runner::plan::Plan {
+            kind: blindhunk_runner::plan::PlanKind::Prepare,
+            tier: blindhunk_runner::plan::Tier::Isolated,
+            mapping,
+            argv: Vec::new(),
+            cwd: Default::default(),
+            inputs: Vec::new(),
+            env: Vec::new(),
+            caps: Default::default(),
+            artifacts: Vec::new(),
+            untrusted_candidate: false,
+        };
+        let mut result = crate::runtime::exec::run_plan(plan, &ctx);
+        result.termination = Termination::Timeout;
+        let why = unix::judge("npm", &result).unwrap_err();
+        assert!(
+            why.contains("network or the registry") && !why.contains("test"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_checkout_that_moved_is_named_as_the_cause() {
+        let gone = Path::new("/nonexistent/checkout/fixtures/retry/python");
+        let why = preview(Runtime::Python, gone, Path::new("/nonexistent")).unwrap_err();
+        let why = why.to_string();
+        assert!(
+            why.contains("rebuild blindhunk") && why.contains("cargo build"),
+            "{why}"
+        );
     }
 }

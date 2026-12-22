@@ -731,11 +731,7 @@ pub fn stage(kind: StageKind, ev: &Evidence) -> Stage {
         .iter()
         .find(|d| d.class == Class::Preserve)
         .or_else(|| candidate.iter().find(|d| d.class == Class::Observed));
-    let differs = ev
-        .outputs("base")
-        .iter()
-        .zip(&ev.outputs("candidate"))
-        .any(|(b, c)| b.is_some() && c.is_some() && b != c);
+    let intended = candidate.iter().any(|d| d.class == Class::Intended);
     let fails_corrected: HashSet<&str> = ev
         .failing("old@corrected")
         .unwrap_or_default()
@@ -743,12 +739,12 @@ pub fn stage(kind: StageKind, ev: &Evidence) -> Stage {
         .map(String::as_str)
         .collect();
     // Without a finding. A test that also fails on the corrected code may follow an intended
-    // change, unless no input differs at all.
+    // change, so it is left out only when a probe input shows one.
     let unexplained: Vec<&str> = lost
         .iter()
         .map(String::as_str)
         .filter(|t| !(fault.is_some() && corrected(t)))
-        .filter(|t| !(differs && fails_corrected.contains(t)))
+        .filter(|t| !(intended && fails_corrected.contains(t)))
         .collect();
     let mut used = vec!["base", p];
     used.extend(ev.units(p).iter().map(|u| u.reverted.name.as_str()));

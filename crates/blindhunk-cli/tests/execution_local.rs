@@ -15,7 +15,7 @@ use blindhunk_runner::outcome::{TRUSTED_LOCAL_NOTE, TRUSTED_LOCAL_RISKS};
 
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 const REMEDY: &str =
-    "--tier applies only to --runtime python or typescript; drop --tier for the native runtime";
+    "add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo";
 
 const MATRIX: [(&str, u32, u32, &[&str]); 9] = [
     ("old@base", 6, 6, &[]),

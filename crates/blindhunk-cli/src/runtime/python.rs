@@ -116,9 +116,9 @@ mod imp {
 
     use super::Python;
     use crate::fixture::{Fixture, Source};
-    use crate::prepare::{invoke, lacking};
+    use crate::prepare::lacking;
     use crate::runtime::read_probe;
-    use crate::runtime::runner::{self, CaseOutcome, Invocation, RunOutcome, Unavailable};
+    use crate::runtime::runner::{self, CaseOutcome, Invocation, RunOutcome, Unavailable, invoke};
     use crate::runtime::{
         ProbeResult, blank, cancel_requested, cancelled, failed, finish, probe_failed,
         probe_outputs,
@@ -193,12 +193,15 @@ mod imp {
             cwd: work.path().to_path_buf(),
             timeout,
         };
-        let outcome = invoke(isolated, &probe).map_err(|e| {
-            Unavailable::runner(remedy(&format!("cannot start {}: {e}", python.display())))
-        })?;
+        let outcome = invoke(isolated, &probe)
+            .map_err(|e| Unavailable::runner(format!("cannot run {}: {e}", python.display())))?;
         runner::note(executions, &outcome);
         if let Some(blocked) = Unavailable::blocked(&outcome, remedy) {
             return Err(blocked);
+        }
+        if outcome.garbled {
+            let why = "the version probe printed bytes that are not UTF-8";
+            return Err(Unavailable::runner(remedy(why)));
         }
         let stdout = runner::hide(&outcome.stdout, outcome.scratch.as_deref());
         let (version, packages) = stdout
@@ -230,7 +233,12 @@ mod imp {
                 .get_or_init(|| {
                     let (pinned, isolated) = (self.pinned.as_ref(), self.isolated.as_ref());
                     discover(pinned, isolated, &self.executions).inspect_err(|r| {
-                        if !cancel_requested() {
+                        // A refusal is told once, by the `refused:` line.
+                        let refused = matches!(
+                            r.class,
+                            ErrorClass::Refused | ErrorClass::UnsupportedPlatform
+                        );
+                        if !cancel_requested() && !refused {
                             let why = crate::render::cell(&r.remedy);
                             eprintln!("error: python runner unavailable: {why}");
                         }

@@ -139,7 +139,7 @@ pub fn ending(result: &RunResult) -> Ending {
             };
             why(
                 end(ExitKind::InProcess, None, Some(class)),
-                refusal.remedy.clone(),
+                remedy_of(refusal),
             )
         }
         Termination::Error(reason) => why(
@@ -163,6 +163,19 @@ pub fn to_observation(result: &RunResult, obs: &mut Observation) {
     }
 }
 
+/// The refusal's remedy. A socket this user may not use is not a missing or stopped Docker.
+pub(crate) fn remedy_of(refusal: &Refusal) -> String {
+    let denied = "permission denied while trying to connect";
+    if !refusal.diagnostics.iter().any(|d| d.contains(denied)) {
+        return refusal.remedy.clone();
+    }
+    refusal.remedy.replacen(
+        "install or start Docker so that docker version succeeds",
+        "your user may not use the Docker socket; join the `docker` group (root-equivalent) or run rootless Docker",
+        1,
+    )
+}
+
 fn refusal_of(refusal: &Refusal) -> report::Refusal {
     report::Refusal {
         code: match refusal.code {
@@ -172,7 +185,7 @@ fn refusal_of(refusal: &Refusal) -> report::Refusal {
             RefusalCode::IsolationRequired => report::RefusalCode::IsolationRequired,
             RefusalCode::UnsupportedPlatform => report::RefusalCode::UnsupportedPlatform,
         },
-        remedy: refusal.remedy.clone(),
+        remedy: remedy_of(refusal),
         diagnostics: refusal.diagnostics.clone(),
     }
 }
@@ -238,7 +251,11 @@ pub fn merge(total: &mut Option<report::Execution>, next: report::Execution) {
             total.residual_risks.push(risk);
         }
     }
-    total.capability_check = total.capability_check.take().or(next.capability_check);
+    // A failed check replaces a passed one: no record shows a pass beside `isolation_unavailable`.
+    let next_failed = next.capability_check.as_ref().is_some_and(|c| !c.passed);
+    if total.capability_check.is_none() || next_failed {
+        total.capability_check = next.capability_check;
+    }
     for refusal in next.refusals {
         if !total.refusals.contains(&refusal) {
             total.refusals.push(refusal);
@@ -408,6 +425,48 @@ mod tests {
         assert_eq!(
             total.unwrap().residual_risks,
             ["static", "left behind: a", "left behind: b"]
+        );
+    }
+
+    #[test]
+    fn a_failed_capability_check_replaces_a_passed_one() {
+        let run = |passed| {
+            let mut execution =
+                to_execution(&run_plan(plan(&["/bin/true"]), &runtime::context()).execution);
+            execution.capability_check = Some(report::CapabilityCheck {
+                passed,
+                checks: Vec::new(),
+            });
+            execution
+        };
+        let mut total = None;
+        for passed in [true, false, true] {
+            merge(&mut total, run(passed));
+        }
+        assert!(!total.unwrap().capability_check.unwrap().passed);
+    }
+
+    #[test]
+    fn a_socket_the_user_may_not_use_is_not_a_missing_docker() {
+        let refusal = |detail: &str| Refusal {
+            code: RefusalCode::IsolationUnavailable,
+            remedy: "install or start Docker so that docker version succeeds, then run it".into(),
+            diagnostics: vec![detail.into()],
+        };
+        let denied = refusal_of(&refusal(
+            "docker version: permission denied while trying to connect to the docker API",
+        ));
+        assert!(
+            denied
+                .remedy
+                .starts_with("your user may not use the Docker socket")
+                && denied.remedy.ends_with("then run it"),
+            "{}",
+            denied.remedy
+        );
+        assert_eq!(
+            refusal_of(&refusal("docker version: no such file")).remedy,
+            refusal("").remedy
         );
     }
 

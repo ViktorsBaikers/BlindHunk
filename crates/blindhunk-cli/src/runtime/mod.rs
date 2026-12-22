@@ -116,6 +116,14 @@ pub fn recovered_runs() -> u32 {
     RECOVERED.load(Ordering::Relaxed)
 }
 
+/// The line that says so, for a command whose report cannot.
+pub fn note_recovered(err: &mut dyn Write) {
+    let recovered = recovered_runs();
+    if recovered > 0 {
+        let _ = writeln!(err, "recovered {recovered} interrupted run(s)");
+    }
+}
+
 pub fn cancel_requested() -> bool {
     #[cfg(unix)]
     {

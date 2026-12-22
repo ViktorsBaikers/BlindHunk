@@ -134,6 +134,47 @@ fn script(path: &Path, body: &str) -> PathBuf {
     path.to_path_buf()
 }
 
+/// The journal entry of a dead owner whose process group still lives: its sleeper, the sleeper's
+/// pid and the entry. The next recovery ends both and counts one run.
+fn plant(sandbox: &Sandbox) -> (Orphans, String, PathBuf) {
+    let orphan = Command::new("sh")
+        .args(["-c", "sleep 120 >/dev/null 2>&1 & echo $!"])
+        .output()
+        .unwrap();
+    let pid = String::from_utf8(orphan.stdout).unwrap().trim().to_owned();
+    let sleeper = Orphans(vec![pid.clone()]);
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    let (pgid, start): (u32, u64) = (fields[2].parse().unwrap(), fields[19].parse().unwrap());
+    let me = std::process::id();
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let pid_ns = fs::metadata("/proc/self/ns/pid").unwrap().ino();
+    let entry = format!(
+        "{}\n{}\n",
+        serde_json::json!({"v": 1, "type": "start", "run_id": "run-planted",
+            "owner": {"pid": me, "starttime": 1}, "tier": "trusted-local",
+            "temp_root": sandbox.tmp, "scratch": sandbox.tmp.join("bh-work-planted"),
+            "container": null, "label": null, "at": 0,
+            "boot": boot.trim(), "pid_ns": pid_ns}),
+        serde_json::json!({"v": 1, "type": "root", "pid": pid.parse::<u32>().unwrap(),
+            "starttime": start, "pgid": pgid}),
+    );
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(sandbox.journal())
+        .unwrap();
+    let planted = sandbox.journal().join("run-planted.jsonl");
+    fs::write(&planted, entry).unwrap();
+    fs::set_permissions(&planted, fs::Permissions::from_mode(0o600)).unwrap();
+    (sleeper, pid, planted)
+}
+
 /// An interpreter whose every run sleeps with a child, both ignoring SIGPIPE.
 fn sleeper(dir: &Path) -> (PathBuf, PathBuf) {
     let pids = dir.join("pids");
@@ -425,41 +466,7 @@ fn execution_journal_honors_blindhunk_home() {
 
     // A dead owner's entry waits for an executing command: snapshot, native demo and the
     // preparation preview leave it and what it names alone.
-    let orphan = Command::new("sh")
-        .args(["-c", "sleep 120 >/dev/null 2>&1 & echo $!"])
-        .output()
-        .unwrap();
-    let pid = String::from_utf8(orphan.stdout).unwrap().trim().to_owned();
-    let _sleeper = Orphans(vec![pid.clone()]);
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let fields: Vec<&str> = stat
-        .rsplit(')')
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .collect();
-    let (pgid, start): (u32, u64) = (fields[2].parse().unwrap(), fields[19].parse().unwrap());
-    let me = std::process::id();
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-    let pid_ns = fs::metadata("/proc/self/ns/pid").unwrap().ino();
-    let entry = format!(
-        "{}\n{}\n",
-        serde_json::json!({"v": 1, "type": "start", "run_id": "run-planted",
-            "owner": {"pid": me, "starttime": 1}, "tier": "trusted-local",
-            "temp_root": sandbox.tmp, "scratch": sandbox.tmp.join("bh-work-planted"),
-            "container": null, "label": null, "at": 0,
-            "boot": boot.trim(), "pid_ns": pid_ns}),
-        serde_json::json!({"v": 1, "type": "root", "pid": pid.parse::<u32>().unwrap(),
-            "starttime": start, "pgid": pgid}),
-    );
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(sandbox.journal())
-        .unwrap();
-    let planted = sandbox.journal().join("run-planted.jsonl");
-    fs::write(&planted, entry).unwrap();
-    fs::set_permissions(&planted, fs::Permissions::from_mode(0o600)).unwrap();
+    let (_sleeper, pid, planted) = plant(&sandbox);
     for args in [
         &["snapshot", "--json"][..],
         &["demo", "--runtime", "native", "--json"],
@@ -533,4 +540,66 @@ fn a_cancel_on_the_last_check_with_a_stuck_container_exits_130() {
         "{stderr}"
     );
     assert_eq!(entries, 1, "{stderr}");
+}
+
+#[test]
+fn a_recovery_without_an_execution_record_is_still_told() {
+    let sandbox = Sandbox::new();
+    let (_sleeper, _, planted) = plant(&sandbox);
+    let out = sandbox
+        .blindhunk(&DEMO)
+        .env("BLINDHUNK_PYTHON", "/nonexistent/python")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("recovered 1 interrupted run(s)"),
+        "{stderr}"
+    );
+    assert!(!planted.exists());
+}
+
+/// A run can die while a preparation waits for the lock, so it looks again once it has it.
+#[test]
+fn preparation_recovers_again_once_it_holds_its_lock() {
+    let sandbox = Sandbox::new();
+    let apply = ["demo", "prepare", "--runtime", "python", "--apply"];
+    let dead = "unix:///nonexistent/docker.sock";
+    // Creates the store and the lock file, then fails for want of a daemon.
+    let first = sandbox.blindhunk(&apply).env("DOCKER_HOST", dead).output();
+    assert_eq!(first.unwrap().status.code(), Some(2));
+    let lock = sandbox.home.join("cache/deps/python/.lock");
+    let held = fs::File::options().write(true).open(&lock).unwrap();
+    held.lock().unwrap();
+    let child = sandbox
+        .blindhunk(&apply)
+        .env("DOCKER_HOST", dead)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let fds = format!("/proc/{}/fd", child.id());
+    let waits = || {
+        fs::read_dir(&fds).is_ok_and(|dir| {
+            dir.flatten()
+                .any(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == lock))
+        })
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while !waits() {
+        assert!(
+            Instant::now() < end,
+            "the preparation never reached its lock"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    let (_sleeper, _, planted) = plant(&sandbox);
+    drop(held);
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("recovered 1 interrupted run(s)"),
+        "{stderr}"
+    );
+    assert!(!planted.exists());
 }
