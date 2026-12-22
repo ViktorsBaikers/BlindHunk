@@ -78,6 +78,15 @@ impl Evidence<'_> {
             .map(|c| &c.failing_test_ids[..])
     }
 
+    /// How often each test id fails in a cell that ran to a verdict.
+    fn counts(&self, cell: &str) -> Option<HashMap<&str, usize>> {
+        let mut counts = HashMap::new();
+        for test in self.failing(cell)? {
+            *counts.entry(test.as_str()).or_insert(0) += 1;
+        }
+        Some(counts)
+    }
+
     /// Whether a test passed in `cell`: the cell ran to a verdict and does not list it. A set,
     /// built once, since a runner can fail any number of tests.
     fn passes(&self, cell: &str) -> impl Fn(&str) -> bool + '_ {
@@ -494,16 +503,26 @@ fn test_diff(ev: &Evidence, kind: StageKind) -> String {
 }
 
 /// Tests of the old suite that pass on base, detected something on the candidate, and pass on the
-/// candidate production in the stage suite. Each id once, as first listed, however often a report
-/// repeats it.
+/// candidate production in the stage suite. Several tests can share an id, so they are counted: an
+/// id is lost when fewer of them fail than did on the candidate. Each id once, as first listed.
 fn lost(ev: &Evidence, kind: StageKind) -> Vec<String> {
     let stage_cell = format!("{}@candidate", kind.suite());
-    let cells = ["old@base", stage_cell.as_str()].map(|c| ev.passes(c));
+    let (Some(base), Some(old), Some(stage)) = (
+        ev.counts("old@base"),
+        ev.counts("old@candidate"),
+        ev.counts(&stage_cell),
+    ) else {
+        return Vec::new();
+    };
     let mut seen = HashSet::new();
     ev.failing("old@candidate")
         .unwrap_or_default()
         .iter()
-        .filter(|t| seen.insert(t.as_str()) && cells.iter().all(|passes| passes(t)))
+        .filter(|t| {
+            let t = t.as_str();
+            let fails = old.get(t);
+            seen.insert(t) && fails > base.get(t) && fails > stage.get(t)
+        })
         .cloned()
         .collect()
 }
@@ -732,19 +751,15 @@ pub fn stage(kind: StageKind, ev: &Evidence) -> Stage {
         .find(|d| d.class == Class::Preserve)
         .or_else(|| candidate.iter().find(|d| d.class == Class::Observed));
     let intended = candidate.iter().any(|d| d.class == Class::Intended);
-    let fails_corrected: HashSet<&str> = ev
-        .failing("old@corrected")
-        .unwrap_or_default()
-        .iter()
-        .map(String::as_str)
-        .collect();
+    let old = ev.counts("old@candidate").unwrap_or_default();
+    let fails_corrected = ev.counts("old@corrected").unwrap_or_default();
     // Without a finding. A test that also fails on the corrected code may follow an intended
     // change, so it is left out only when a probe input shows one.
     let unexplained: Vec<&str> = lost
         .iter()
         .map(String::as_str)
         .filter(|t| !(fault.is_some() && corrected(t)))
-        .filter(|t| !(intended && fails_corrected.contains(t)))
+        .filter(|t| !(intended && fails_corrected.get(t) >= old.get(t)))
         .collect();
     let mut used = vec!["base", p];
     used.extend(ev.units(p).iter().map(|u| u.reverted.name.as_str()));
@@ -944,6 +959,51 @@ mod tests {
             };
             let found = ev.caught("s", "p", "s@base", &args).map(|a| a.test_id);
             assert_eq!(found.as_deref(), matched, "{failing:?}");
+        }
+    }
+
+    #[test]
+    fn a_test_is_lost_when_fewer_of_its_name_fail() {
+        let kind = RuntimeKind::NativeBuiltin;
+        let embedded = crate::fixture::FixtureSource::Embedded;
+        let fixture = crate::fixture::load(kind, "standard", &embedded).unwrap();
+        type Ids = &'static [&'static str];
+        let cases: [(Ids, Ids, Ids, Ids); 5] = [
+            // Failing on base, on the candidate and in the stage suite; then what is lost.
+            (&[], &["t", "t", "u"], &["t"], &["t", "u"]),
+            (&[], &["t", "t"], &["t", "t"], &[]),
+            (&["t"], &["t", "t"], &["t"], &["t"]),
+            (&["t", "t"], &["t", "t"], &[], &[]),
+            (&[], &["u"], &["u"], &[]),
+        ];
+        for (base, old, stage, want) in cases {
+            let cells = [
+                ("old@base", base),
+                ("old@candidate", old),
+                ("candidate@candidate", stage),
+            ]
+            .map(|(id, failing)| MatrixCell {
+                cell_id: id.into(),
+                suite: String::new(),
+                production: String::new(),
+                observation_id: format!("cell:{id}"),
+                passed: 0,
+                total: 3,
+                failing_test_ids: failing.iter().map(|s| s.to_string()).collect(),
+                status: CheckStatus::Fail,
+            });
+            let ev = Evidence {
+                fixture: &fixture,
+                cells: &cells,
+                observations: &[],
+                probes: &[],
+                changes: &[],
+            };
+            assert_eq!(
+                lost(&ev, StageKind::Broken),
+                want,
+                "{base:?} {old:?} {stage:?}"
+            );
         }
     }
 

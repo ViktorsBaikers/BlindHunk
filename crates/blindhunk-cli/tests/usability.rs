@@ -187,6 +187,11 @@ fn a_version_probe_that_is_not_utf8_is_refused() {
         let (stdout, _) = text(out, 2);
         let want = "the version probe printed bytes that are not UTF-8";
         assert!(stdout.contains(want), "{runtime}: {stdout}");
+        assert!(stdout.contains("malformed_output"), "{runtime}: {stdout}");
+        assert!(
+            !stdout.contains("runner_unavailable"),
+            "{runtime}: {stdout}"
+        );
     }
 }
 

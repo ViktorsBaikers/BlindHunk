@@ -695,3 +695,19 @@ fn a_version_probe_that_times_out_is_a_timeout() {
         obs.remedy
     );
 }
+
+/// `bail` leaves the tests it did not reach `pending`; a test cannot end the process.
+#[test]
+fn an_early_stop_of_vitest_is_never_conclusive() {
+    let run = |head: &str, stop: &str| {
+        let obs = run_custom(&format!(
+            "import {{ vi }} from 'vitest'\n{head}\ntest('a', () => {{ expect(0).toBe(1) }})\ntest('b', () => {{ {stop} }})\ntest('c', () => {{}})\n"
+        ));
+        assert_eq!(obs.status, CheckStatus::Inconclusive, "{head}{stop}");
+        obs.error_class
+    };
+    let bail = run("vi.setConfig({ bail: 1 })", "");
+    assert_eq!(bail, Some(ErrorClass::Protocol));
+    let exit = run("", "process.exit(0)");
+    assert_eq!(exit, Some(ErrorClass::NonAssertionFailure));
+}

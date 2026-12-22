@@ -541,3 +541,41 @@ fn an_unwritable_journal_names_the_directory_and_the_variable() {
         assert!(!remedy.contains("uv venv"), "{remedy}");
     }
 }
+
+/// Whatever ends a session before its last test is never a conclusive result, at exit 1 as at 0.
+#[test]
+fn an_early_stop_of_pytest_is_never_conclusive() {
+    let run = |first: &str, stop: &str| {
+        let obs = run_custom(&format!(
+            "import pytest\nfrom _pytest.outcomes import Exit\n\n\nclass Mine(Exit):\n    pass\n\n\ndef test_a():\n    assert {first}\n\n\ndef test_b(request):\n    {stop}\n\n\ndef test_c():\n    assert True\n"
+        ));
+        assert_eq!(obs.status, CheckStatus::Inconclusive, "{stop}");
+        obs.error_class
+    };
+    for stop in [
+        "pytest.exit(\"x\", returncode=1)",
+        "raise Mine(\"x\", returncode=1)",
+        "request.session.shouldfail = \"enough\"",
+        // What `-x` and `--maxfail` set.
+        "request.config.option.maxfail = 1\n    assert 0",
+        // A test that prints such a line gains nothing: the failure is not conclusive either.
+        "print(\"!!! stopped !!!\")\n    assert 0",
+    ] {
+        assert_eq!(run("0 == 1", stop), Some(ErrorClass::Protocol), "{stop}");
+    }
+    let own = run("0 == 0", "raise Mine(\"x\", returncode=0)");
+    assert_eq!(own, Some(ErrorClass::Protocol));
+    // pytest ends this one with exit 2.
+    let stopped = run("0 == 1", "request.session.shouldstop = \"enough\"");
+    assert_eq!(stopped, Some(ErrorClass::Collection));
+}
+
+#[test]
+fn tests_with_one_name_keep_their_class_in_the_id() {
+    let obs = run_custom(
+        "class TestA:\n    def test_zero(self):\n        assert 0\n\n\nclass TestB:\n    class TestC:\n        def test_zero(self):\n            assert 0\n\n\ndef test_zero():\n    assert 0\n",
+    );
+    let want = ["TestA.test_zero", "TestB.TestC.test_zero", "test_zero"];
+    assert_eq!(obs.failing_test_ids, want);
+    assert_eq!(obs.failures[0].test_id, want[0]);
+}

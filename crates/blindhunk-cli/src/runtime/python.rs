@@ -200,8 +200,7 @@ mod imp {
             return Err(blocked);
         }
         if outcome.garbled {
-            let why = "the version probe printed bytes that are not UTF-8";
-            return Err(Unavailable::runner(remedy(why)));
+            return Err(Unavailable::garbled(remedy));
         }
         let stdout = runner::hide(&outcome.stdout, outcome.scratch.as_deref());
         let (version, packages) = stdout
@@ -442,6 +441,29 @@ mod imp {
         finish(obs, class)
     }
 
+    /// The plain name for a module-level test of the suite file; otherwise qualified by its
+    /// class, and by its module too when that is another file.
+    fn test_id(module: &str, class: &str, name: &str) -> String {
+        match class.strip_prefix(module) {
+            Some("") => name.into(),
+            Some(inner) if inner.starts_with('.') => format!("{}.{name}", &inner[1..]),
+            _ if class.is_empty() => name.into(),
+            _ => format!("{class}.{name}"),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_test_of_another_file_keeps_its_module() {
+        let id = |class| test_id("tests.test_a", class, "t");
+        assert_eq!(
+            [id("tests.test_a"), id("tests.test_a.TestB")],
+            ["t", "TestB.t"]
+        );
+        assert_eq!(id("tests.test_ab"), "tests.test_ab.t");
+        assert_eq!(id("tests.other.TestB"), "tests.other.TestB.t");
+    }
+
     fn classify(
         obs: &mut Observation,
         thrown: &mut Vec<String>,
@@ -462,6 +484,8 @@ mod imp {
         };
         let (mut errored, mut foreign, mut nameless) = (false, false, false);
         let rewrite = runner::rewriter(work);
+        let module = fx.suite_path.strip_suffix(".py").unwrap_or(&fx.suite_path);
+        let module = module.replace('/', ".");
         obs.tests_collected = cases.len() as u32;
         for case in cases {
             nameless |= case.name.is_none();
@@ -476,7 +500,9 @@ mod imp {
                     // Cleaned before parsing: `location` skips a path with a space in it.
                     let scratch = outcome.scratch.as_deref();
                     let clean = |s: &str| rewrite(&runner::hide(s, scratch));
-                    let name = clean(case.name.as_deref().unwrap_or_default());
+                    let name = case.name.as_deref().unwrap_or_default();
+                    let class = case.classname.as_deref().unwrap_or_default();
+                    let name = clean(&test_id(&module, class, name));
                     let (message, text) = (clean(&message), clean(&text));
                     obs.failing_test_ids.push(name.clone());
                     let first = message.lines().next().unwrap_or_default().to_owned();
@@ -495,20 +521,18 @@ mod imp {
             }
         }
         runner::note_omitted(obs);
-        // `pytest.exit(returncode=0)` drops the tests it had not reached; pytest names it on a
-        // `!` line, and leaves a nameless case when called from a test. Output past the cap, or not
-        // read to its end, ends the run inconclusive before this, so the line is never lost
-        // unnoticed.
-        let stopped = || {
-            nameless
-                || outcome
-                    .stdout
-                    .lines()
-                    .any(|l| l.starts_with('!') && l.contains("_pytest.outcomes.Exit"))
-        };
+        // An early stop drops the tests pytest had not reached. pytest names it on a `!` line
+        // (`pytest.exit`, `-x`, `--maxfail`, `session.shouldfail`), and `pytest.exit` in a test
+        // leaves a nameless case. A test that prints such a line only makes its run inconclusive.
+        // Output past the cap, or not read to its end, ends the run inconclusive before this, so
+        // the line is never lost unnoticed.
+        let stopped = nameless || outcome.stdout.lines().any(|l| l.starts_with('!'));
         if errored {
             Some(ErrorClass::Collection)
-        } else if outcome.exit.code == Some(0) && (obs.tests_failed > 0 || stopped()) {
+        } else if stopped {
+            obs.remedy = Some("pytest stopped before it ran every test (`pytest.exit`, `-x`, `--maxfail`, `session.shouldfail` or a printed line that starts with `!`); remove that and rerun".into());
+            Some(ErrorClass::Protocol)
+        } else if outcome.exit.code == Some(0) && obs.tests_failed > 0 {
             Some(ErrorClass::Protocol)
         } else if foreign {
             Some(ErrorClass::NonAssertionFailure)

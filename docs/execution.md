@@ -50,11 +50,12 @@ ran or was refused, in `run.execution`:
   is not a hostile multi-tenant sandbox.
 - `inspect`: no project code runs at this tier.
 
-A `trusted-local` run works in a new `bh-work-*` directory under `TMPDIR` (0700) holding a copy of the inputs,
-with `HOME`, `TMPDIR` and the `XDG_*` directories inside it. Token, secret, password, cloud-credential, SSH-agent
-and container-host variables are never passed on, even when a plan lists them. The directory is removed and every
-process of the run is killed before the run returns; [Recovery](#recovery) says what happens when that fails. SIGINT
-or SIGTERM cancels the run and exits 130; a second one ends blindhunk at once, without cleanup.
+A `trusted-local` run works in a new `bh-work-*` directory under `TMPDIR` (0700) holding a copy of the inputs, with
+`HOME`, `TMPDIR` and the `XDG_*` directories inside it. Token, secret, password, cloud-credential, SSH-agent and
+container-host variables are never passed on, even when a plan lists them. Before the run returns, the directory is
+removed and the processes of the run that BlindHunk can find are killed. [Residual risks](#residual-risks) lists what
+can stay, and [Recovery](#recovery) says what happens when that fails. SIGINT or SIGTERM cancels the run and exits
+130; a second one ends blindhunk at once, without cleanup.
 
 No input is copied through a symlink, in any component of its path below the snapshot root; the run then ends as
 `internal`, naming the input.
@@ -189,8 +190,13 @@ A run that does not exit by itself is inconclusive, never a pass or a fail:
 | the tests or the fixture source could not be loaded: an import or syntax error, a failing setup or teardown, a probe `load_error` | `collection` | `remedy` for a `load_error` |
 | the run finished and collected no test | `no_tests` | |
 | `isolated` only: tests could not be collected for want of the network or a module, or a test or hook threw a network error | `dependency` | the `prepare` command as `remedy` |
-| a result file that cannot be trusted: not well formed, over 16777216 bytes, a DTD, a JUnit tag with over 64 attributes or an `xmlns` name; a repeated JSON key; a wrong probe result count; probe stdout that is not UTF-8; a probe value nested deeper than 100 levels; a probe report over 4 MiB once indented | `malformed_output` | `remedy` |
-| a result file that was not collected (a symlink or another file that is not regular); a missing report, or one that contradicts itself or the exit code; probe stdout that is not JSON; a pytest run that exits 0 after stopping early | `protocol` | `remedy` |
+| a result file that cannot be trusted: not well formed, over 16777216 bytes, a DTD, a JUnit tag with over 64 attributes or an `xmlns` name; a repeated JSON key; a wrong probe result count; probe or version probe stdout that is not UTF-8; a probe value nested deeper than 100 levels; a probe report over 4 MiB once indented | `malformed_output` | `remedy` |
+| a result file that was not collected (a symlink or another file that is not regular); a missing report, or one that contradicts itself or the exit code; probe stdout that is not JSON; a pytest or Vitest run that stopped before it ran every test | `protocol` | `remedy` |
+
+pytest stopped early when, at exit 0 or 1, a test case has no name or an output line starts with `!`: `pytest.exit`,
+`-x`, `--maxfail` and `session.shouldfail` print one. A test that prints such a line itself makes its run
+inconclusive. `session.shouldstop` ends pytest with exit 2, which is `collection`. Vitest stopped early when a test is
+`pending`, as after `bail`; a lost test worker is `non_assertion_failure`.
 
 A process record that cannot be read, or output not read to its end, ends a run as `budget_unobservable`.
 
@@ -209,9 +215,12 @@ A stage lists at most 100 protection findings, fewer when their evidence would p
 
 A test that catches the candidate in the old suite, no longer fails in the stage's suite and has no protection finding
 gets the stage the required check `protection:unexplained`, so the stage cannot pass. The check names at most 100 such
-tests and their total; a renamed test counts as lost. A test must pass on the old base to count. One that also fails on
-the corrected code is left out only when a probe input shows an intended change. So with such an input, a removed
-test that the corrected code breaks too is not listed: it cannot be told from a test that the change made obsolete.
+tests and their total; a renamed test counts as lost. The id of a pytest test is its name for a module-level test of
+the suite file, and is qualified by its class, or by its module in another file, otherwise; Vitest uses the full name.
+Tests that share an id are counted: the id is lost when fewer of them fail. A test must pass on the old base to count.
+One that also fails on the corrected code is left out only when a probe input shows an intended change. So with such
+an input, a removed test that the corrected code breaks too is not listed: it cannot be told from a test that the
+change made obsolete.
 
 ## Redaction and untrusted data
 
@@ -234,7 +243,7 @@ reliable sign of a cut: a test name can imitate the last entry.
 `--replay` refuses a report over 16 MiB once indented.
 
 BlindHunk checks that a report agrees with itself and with the exit code, not that the tests ran: a runner that
-lies consistently can still pass, and so can a suite that stops pytest early with its own subclass of `Exit`.
+lies consistently can still pass.
 
 ## Recovery
 
@@ -281,12 +290,18 @@ Recorded in `run.execution.residual_risks` for `trusted-local`:
 - a descendant whose parent exited before it was journaled can survive a crash;
 - polled caps may overshoot by one poll interval before the kill;
 - a scratch tree deeper than 128 levels cannot be measured and ends the run as `budget_unobservable`;
-- only on a host whose `/proc` is mounted with `hidepid`: "/proc hides processes on this host (hidepid), so a
-  process that makes itself non-dumpable can escape the limits and outlive the run". The run states this. A process
-  known to survive is named as `left behind: process <pid> …` and makes the run an error. `isolated` cannot be
-  escaped this way, but on a `hidepid` host with rootful Docker an ordinary user cannot read the container's cgroup
-  file, so every isolated run ends `budget_unobservable`. To fix that, mount `/proc` with a `gid=` option for a group
-  that you are in, or without `hidepid`.
+- code that sets out to can leave a process running after the run on any host, for example through systemd, cron or
+  Docker;
+- on a host whose `/proc` is mounted with `hidepid`, a process that is or becomes non-dumpable can also escape the
+  limits and outlive the run. The run states this risk.
+
+A process of a `trusted-local` run that is known to survive is named as `left behind: process <pid> …`. It makes the
+run an error only if the run ended by itself; a timeout, a cancel or a cap keeps its own cause beside that note. No
+later start ends that process, so end the named pid yourself.
+
+`isolated` cannot be escaped through `hidepid`, but on such a host with rootful Docker an ordinary user cannot read
+the container's cgroup file, so every isolated run ends `budget_unobservable`. To fix that, mount `/proc` with a
+`gid=` option for a group that you are in, or without `hidepid`.
 
 For `isolated`: the host kernel is shared, so this is not a hostile multi-tenant sandbox.
 

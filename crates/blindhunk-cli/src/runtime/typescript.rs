@@ -257,8 +257,7 @@ mod imp {
             return Err(blocked);
         }
         if outcome.garbled {
-            let why = "the version probe printed bytes that are not UTF-8";
-            return Err(Unavailable::runner(remedy(why)));
+            return Err(Unavailable::garbled(remedy));
         }
         let node_version = runner::hide(outcome.stdout.trim(), outcome.scratch.as_deref());
         let node_version = node_version.as_str();
@@ -649,6 +648,7 @@ mod imp {
             runner::replace_path(&rewrite(&runner::hide(s, scratch)), &vitest, "{vitest}")
         };
         let (mut collection, mut foreign, mut failed_file) = (false, false, false);
+        let mut unrun = false;
         for file in &doc.test_results {
             // A file that declares nothing is `no_tests`; one that cannot load is a collection error.
             let message = file.message.0.as_deref().unwrap_or_default();
@@ -671,7 +671,9 @@ mod imp {
                 obs.tests_collected += 1;
                 match case.status.as_str() {
                     "passed" => obs.tests_passed += 1,
-                    "pending" | "skipped" | "todo" => {}
+                    "skipped" | "todo" => {}
+                    // Vitest reports a test it never finished, as after `bail`, as pending.
+                    "pending" => unrun = true,
                     "failed" => {
                         obs.tests_failed += 1;
                         let name = case.full_name.0.as_deref().or(case.title.0.as_deref());
@@ -718,6 +720,11 @@ mod imp {
             Some(ErrorClass::NoTests)
         } else if foreign {
             Some(ErrorClass::NonAssertionFailure)
+        } else if unrun {
+            obs.remedy = Some(
+                "vitest stopped before it ran every test (`bail`); remove that and rerun".into(),
+            );
+            Some(ErrorClass::Protocol)
         } else {
             None
         }

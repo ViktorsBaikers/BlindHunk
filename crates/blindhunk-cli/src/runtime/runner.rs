@@ -225,6 +225,15 @@ impl Unavailable {
         }
     }
 
+    /// A version probe whose answer is not UTF-8.
+    pub fn garbled(provision: impl Fn(&str) -> String) -> Self {
+        let why = "the version probe printed bytes that are not UTF-8";
+        Self {
+            class: ErrorClass::MalformedOutput,
+            ..Self::runner(provision(why))
+        }
+    }
+
     /// A version probe that never gave its answer: refused and over-budget runs keep their class,
     /// and a child that could not start is an unavailable runner explained by `provision`.
     pub fn blocked(outcome: &RunOutcome, provision: impl Fn(&str) -> String) -> Option<Self> {
@@ -690,6 +699,7 @@ pub enum CaseOutcome {
 pub struct Case {
     /// `None` without a `name` attribute, as `pytest.exit` leaves one.
     pub name: Option<String>,
+    pub classname: Option<String>,
     pub outcome: CaseOutcome,
 }
 
@@ -824,6 +834,7 @@ pub fn parse_junit(xml: &str) -> Result<Vec<Case>, ErrorClass> {
         };
         cases.push(Case {
             name: node.attribute("name").map(str::to_owned),
+            classname: node.attribute("classname").map(str::to_owned),
             outcome,
         });
     }

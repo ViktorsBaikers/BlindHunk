@@ -1258,3 +1258,13 @@ fn a_failed_check_without_a_finding_is_listed() {
     // The finding about `retry-zero` already says why that contract fails.
     assert!(!listed("contract:retry-zero"), "{text}");
 }
+
+/// Two tests share a name and only one breaks with the intended change, which says nothing about
+/// the other.
+#[test]
+fn a_lost_test_beside_its_namesake_counts() {
+    let (_tmp, copy) = temp_copy();
+    let tests = "test test_twin: retries(9) == 9\ntest test_twin: retries(3) == 3";
+    losing(&copy, HIDDEN, tests);
+    assert_unexplained(&copy, "test_twin");
+}
