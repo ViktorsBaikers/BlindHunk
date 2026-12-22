@@ -464,6 +464,42 @@ mod imp {
         assert_eq!(id("tests.other.TestB"), "tests.other.TestB.t");
     }
 
+    /// Whether pytest closed its output with a `!` banner: right before the final stats line, or
+    /// after it. What a test printed, and the failure messages of the summary, lie further up.
+    fn stop_banner(stdout: &str) -> bool {
+        let lines: Vec<&str> = stdout.lines().collect();
+        let heading =
+            |l: &&str| l.starts_with('=') && l.trim_matches('=') == " short test summary info ";
+        let lines = &lines[lines.iter().rposition(heading).unwrap_or(0)..];
+        let Some(stats) = lines.iter().rposition(|l| is_stats(l)) else {
+            return lines.iter().any(|l| l.starts_with('!'));
+        };
+        let (before, after) = lines.split_at(stats);
+        // A banner of several lines ends in the `!` run its first line starts with, or one more.
+        let closed = before.last().is_some_and(|last| {
+            let text = last.trim_end_matches('!');
+            let end = last.len() - text.len();
+            text.ends_with(' ')
+                && before.iter().any(|l| {
+                    let rest = l.trim_start_matches('!');
+                    let start = l.len() - rest.len();
+                    start > 0 && rest.starts_with(' ') && (start..=start + 1).contains(&end)
+                })
+        });
+        closed || after.iter().any(|l| l.starts_with('!'))
+    }
+
+    /// pytest's final stats line, as `1 failed in 0.09s`: between `=` unless quiet.
+    fn is_stats(line: &str) -> bool {
+        line.trim_matches('=')
+            .trim()
+            .rsplit_once(" in ")
+            .and_then(|(_, time)| time.split_once('s'))
+            .is_some_and(|(seconds, rest)| {
+                seconds.parse::<f64>().is_ok() && (rest.is_empty() || rest.starts_with(" ("))
+            })
+    }
+
     fn classify(
         obs: &mut Observation,
         thrown: &mut Vec<String>,
@@ -521,19 +557,15 @@ mod imp {
             }
         }
         runner::note_omitted(obs);
-        // An early stop drops the tests pytest had not reached. pytest names it on a `!` line
+        // An early stop drops the tests pytest had not reached. pytest names it on a `!` banner
         // (`pytest.exit`, `-x`, `--maxfail`, `session.shouldfail`), and `pytest.exit` in a test
-        // leaves a nameless case. Captured output comes before the last summary heading, so only
-        // what follows it is read. Output past the cap, or not read to its end, ends the run
-        // inconclusive before this, so the line is never lost unnoticed.
-        let heading =
-            |l: &str| l.starts_with('=') && l.trim_matches('=') == " short test summary info ";
-        let mut tail = outcome.stdout.lines().rev().take_while(|l| !heading(l));
-        let stopped = nameless || tail.any(|l| l.starts_with('!'));
+        // leaves a nameless case. Output past the cap, or not read to its end, ends the run
+        // inconclusive before this, so the banner is never lost unnoticed.
+        let stopped = nameless || stop_banner(&outcome.stdout);
         if errored {
             Some(ErrorClass::Collection)
         } else if stopped {
-            obs.remedy = Some("pytest stopped before it ran every test (`pytest.exit`, `-x`, `--maxfail`, `session.shouldfail` or a line of output that starts with `!`); remove that and rerun".into());
+            obs.remedy = Some("pytest stopped before it ran every test (`pytest.exit`, `-x`, `--maxfail`, `session.shouldfail`); remove that and rerun".into());
             Some(ErrorClass::Protocol)
         } else if outcome.exit.code == Some(0) && obs.tests_failed > 0 {
             Some(ErrorClass::Protocol)

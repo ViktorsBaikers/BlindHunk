@@ -193,11 +193,14 @@ A run that does not exit by itself is inconclusive, never a pass or a fail:
 | a result file that cannot be trusted: not well formed, over 16777216 bytes, a DTD, a JUnit tag with over 64 attributes or an `xmlns` name; a repeated JSON key; a wrong probe result count; probe or version probe stdout that is not UTF-8; a probe value nested deeper than 100 levels; a probe report over 4 MiB once indented | `malformed_output` | `remedy` |
 | a result file that was not collected (a symlink or another file that is not regular); a missing report, or one that contradicts itself or the exit code; probe stdout that is not JSON; a pytest or Vitest run that stopped before it ran every test | `protocol` | `remedy` |
 
-pytest stopped early when, at exit 0 or 1, a test case has no name, or a line of its output starts with `!` after the
-last "short test summary info" heading (anywhere when there is none): `pytest.exit`, `-x`, `--maxfail` and
-`session.shouldfail` print one. pytest shows the captured output of a failed test before that heading, so what such a
-test prints changes nothing. `session.shouldstop` ends pytest with exit 2, which is `collection`. Vitest stopped early
-when a test is `pending`, as after `bail`; a lost test worker is `non_assertion_failure`.
+pytest stopped early when, at exit 0 or 1, a test case has no name, or pytest closes its output with a `!` banner,
+directly before the final stats line or after it: `pytest.exit`, `-x`, `--maxfail` and `session.shouldfail` print one.
+Without a stats line, any `!` line after the last "short test summary info" heading counts. What a test prints or
+raises comes before these closing lines. `session.shouldstop` ends pytest with exit 2, which is `collection`. Vitest
+stopped early when a test is `pending`, as after `bail`; a lost test worker is `non_assertion_failure`.
+
+The result file is written by the process under test, so code that forges it consistently can mislead BlindHunk;
+checks on the report alone cannot prevent that.
 
 A process record that cannot be read, or output not read to its end, ends a run as `budget_unobservable`.
 
@@ -216,12 +219,12 @@ A stage lists at most 100 protection findings, fewer when their evidence would p
 
 A test that catches the candidate in the old suite, no longer fails in the stage's suite and has no protection finding
 gets the stage the required check `protection:unexplained`, so the stage cannot pass. The check names at most 100 such
-tests and their total; a renamed test counts as lost. The id of a pytest test is its name for a module-level test of
-the suite file, and is qualified by its class, or by its module in another file, otherwise; Vitest uses the full name.
-Tests that share an id are counted: the id is lost when fewer of them fail. A test must pass on the old base to count.
-One that also fails on the corrected code is left out only when a probe input shows an intended change. So with such
-an input, a removed test that the corrected code breaks too is not listed: it cannot be told from a test that the
-change made obsolete.
+tests and their total; a renamed or moved test counts as lost. The id of a pytest test is its name for a module-level
+test of the suite file, and is qualified by its class, or by its module in another file, otherwise; Vitest uses the
+full name. Tests that share an id are counted: the id is lost when fewer of them fail. Each failed pytest or
+`unittest` subtest counts as one. A test must pass on the old base to count. One that also fails on the corrected code
+is left out only when a probe input shows an intended change. So with such an input, a removed test that the corrected
+code breaks too is not listed: it cannot be told from a test that the change made obsolete.
 
 ## Redaction and untrusted data
 
@@ -249,12 +252,13 @@ lies consistently can still pass.
 ## Recovery
 
 A run that was killed with its BlindHunk process can leave processes, containers and `bh-work-*` directories. The next
-`demo --runtime python|typescript` or `demo prepare --apply` cleans them up first; there is nothing to run by hand.
-`snapshot`, native `demo`, `--replay` and the preparation preview never do. The number of recovered runs is in
-`run.execution.recovered_runs`, or on stderr when the report has no execution record. Each run is journaled in
-`<data>/journal` before it can start (`<data>` is `$BLINDHUNK_HOME/data` or the XDG data directory); if the journal
-cannot be written, nothing runs, and the remedy names the directory. No argument, environment name or value, or
-output is recorded. A cleanup that fails never fails the command.
+`demo --runtime python|typescript` or `demo prepare --apply` cleans them up first. By hand stay an entry of another
+machine or Docker daemon, as its warning says below, and a process that survived. `snapshot`, native `demo`,
+`--replay` and the preparation preview never do. The number of recovered runs is in `run.execution.recovered_runs`, or
+on stderr when the report has no execution record. Each run is journaled in `<data>/journal` before it can start
+(`<data>` is `$BLINDHUNK_HOME/data` or the XDG data directory); if the journal cannot be written, nothing runs, and
+the remedy names the directory. No argument, environment name or value, or output is recorded. A cleanup that fails
+never fails the command.
 
 What a warning on stderr or an entry in `run.execution.residual_risks` asks of you:
 
@@ -265,13 +269,14 @@ What a warning on stderr or an entry in `run.execution.residual_risks` asks of y
 - a journal file of an unknown version, or one that is not this user's alone to write, is left alone: inspect it and
   delete it yourself;
 - `written on another machine, which has to recover it; left alone`: run one of the two commands on that machine. A
-  machine whose `/etc/machine-id` changes at each boot keeps its old entries with this warning: remove what they left
-  yourself, then delete the journal file that the warning names;
+  machine whose `/etc/machine-id` changes at each boot keeps its old entries with this warning. If you will never get
+  the machine that wrote an entry back, delete the journal file and the directories that the warning names;
 - `its container is on the Docker daemon "…", not on this one ("…"); point DOCKER_HOST or the docker context at it and
-  run again`: do that, so that the next start reaches the daemon that has the container. If that daemon is gone for
-  good, delete the named journal file;
+  run again`: do that, so that the next start reaches the daemon that has the container. If you will never get that
+  daemon back, delete the journal file and the directories that the warning names;
 - `cannot tell which Docker daemon this is (…); start Docker daemon "…" or point DOCKER_HOST at it and run again`:
-  start that daemon, or point `DOCKER_HOST` at it, and run again.
+  start that daemon, or point `DOCKER_HOST` at it, and run again. If you will never get it back, delete the journal
+  file and the directories that the warning names.
 
 Limits:
 
@@ -283,8 +288,9 @@ Limits:
 - a run is counted once; when that cannot be recorded, a later start counts it again;
 - after a cancel, a wall-time kill or a cap breach, also one found only after the program ended (memory, processes,
   scratch, artifacts), the calls that remove the containers and the reading of their output have 4 seconds together,
-  so the run ends within 5 seconds; a process in uninterruptible kernel sleep is the exception. When a cut-short
-  `docker create` left no container to remove, the run says that one may still land and keeps its entry;
+  so the run ends within 5 seconds; a process in uninterruptible kernel sleep is the exception, and on a `hidepid`
+  host an unreadable process can take up to 5 s more. When a cut-short `docker create` left no container to remove,
+  the run says that one may still land and keeps its entry;
 - the mount guard and recovery are Linux only. On macOS the entries of crashed runs stay in the journal, with their
   processes, containers, scratch and staging directories;
 - on Linux no removal of a scratch directory, at the end of a run or in recovery, and no removal of a staging
@@ -307,6 +313,9 @@ A process of a `trusted-local` run that is known to survive is named as `left be
 run an error only if the run ended by itself; a timeout, a cancel or a cap keeps its own cause beside that note. No
 later start ends that process, so end the named pid yourself.
 
+A hard core limit of 0 that you set stays 0 at `trusted-local`. A piped `core_pattern` helper is then started and
+decides itself whether it stores the dump.
+
 `isolated` cannot be escaped through `hidepid`, but on such a host with rootful Docker an ordinary user cannot read
 the container's cgroup file, so every isolated run ends `budget_unobservable`. To fix that, mount `/proc` with a
 `gid=` option for a group that you are in, or without `hidepid`.
@@ -317,7 +326,11 @@ Recorded for `isolated`:
 - code that lowers its core limit to 0 can start a piped core_pattern helper on the host, which decides itself whether
   it stores the dump.
 
-Both tiers set a core limit of 1 byte, the value at which the kernel does not even start a piped `core_pattern` helper.
+Both tiers set a core limit of 1 byte, the value at which the kernel does not even start a piped `core_pattern`
+helper. Rootless Docker whose own hard limit is 0 refuses isolated runs.
+
+At both tiers: the result file is written by the process under test, so code that forges it consistently can mislead
+BlindHunk; checks on the report alone cannot prevent that.
 
 Recovery also leaves behind:
 

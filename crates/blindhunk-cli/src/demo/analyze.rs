@@ -534,6 +534,25 @@ fn mentions(line: &str, test: &str) -> bool {
         .any(|(i, m)| !line[..i].ends_with(ident) && !line[i + m.len()..].starts_with(ident))
 }
 
+/// Index of the line of `test` in `suite`: the first that names it, else, for a qualified id as
+/// `TestA.test_zero`, the method inside its classes.
+fn test_line(suite: &str, test: &str) -> Option<usize> {
+    if let Some(at) = suite.lines().position(|l| mentions(l, test)) {
+        return Some(at);
+    }
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut lines = suite.lines().enumerate();
+    let (mut at, mut outer) = (None, None);
+    for name in test.split('.') {
+        let (i, line) = lines
+            .by_ref()
+            .take_while(|(_, l)| l.trim().is_empty() || outer.is_none_or(|o| indent(l) > o))
+            .find(|(_, l)| mentions(l, name))?;
+        (at, outer) = (Some(i), Some(indent(line)));
+    }
+    at
+}
+
 /// Line of a `file:line` or `file:line:column` location.
 fn location_line(location: &str) -> Option<u32> {
     let mut parts = location.rsplit(':');
@@ -550,11 +569,7 @@ fn protection(
 ) -> Finding {
     let fx = ev.fixture;
     let failing = ev.assertion("old", "candidate", test);
-    let line = fx
-        .suite(kind.suite())
-        .text
-        .lines()
-        .position(|l| mentions(l, test))
+    let line = test_line(&fx.suite(kind.suite()).text, test)
         .map(|i| i as u32 + 1)
         .or_else(|| failing.as_ref().and_then(|a| location_line(&a.location)))
         .unwrap_or(1);
@@ -1005,6 +1020,15 @@ mod tests {
                 "{base:?} {old:?} {stage:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_qualified_test_is_found_inside_its_class() {
+        let suite = "class TestA:\n    def test_one(self):\n        pass\n\nclass TestB:\n\n    def test_zero(self):\n        pass\ntest('handles 1.5', f)\n";
+        assert_eq!(test_line(suite, "TestB.test_zero"), Some(6));
+        assert_eq!(test_line(suite, "handles 1.5"), Some(8));
+        // Gone from its class: the one of another class is not it.
+        assert_eq!(test_line(suite, "TestA.test_zero"), None);
     }
 
     #[test]

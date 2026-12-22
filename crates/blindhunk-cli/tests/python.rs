@@ -570,8 +570,28 @@ fn an_early_stop_of_pytest_is_never_conclusive() {
     // pytest ends this one with exit 2.
     let stopped = run("0 == 1", "request.session.shouldstop = \"enough\"");
     assert_eq!(stopped, early(ErrorClass::Collection));
-    let printed = run("0 == 1", "print(\"!!! warning\")\n    assert 0");
-    assert_eq!(printed, (CheckStatus::Fail, None));
+    // A reason of several lines makes a banner of several lines.
+    let long = run("0 == 1", "request.session.shouldfail = \"one\\ntwo\"");
+    assert_eq!(long, early(ErrorClass::Protocol));
+    for honest in [
+        "print(\"!!! warning\")\n    assert 0",
+        // On CI pytest repeats the whole message after its summary heading.
+        "import os\n    os.environ[\"CI\"] = \"1\"\n    raise AssertionError(\"diff:\\n! changed\\nend!\")",
+    ] {
+        assert_eq!(run("0 == 1", honest), (CheckStatus::Fail, None), "{honest}");
+    }
+}
+
+#[test]
+fn each_failed_subtest_counts_under_its_test() {
+    let obs = run_custom(
+        "import unittest\n\n\nclass TestS(unittest.TestCase):\n    def test_two(self):\n        for i in (1, 2, 3):\n            with self.subTest(i=i):\n                self.assertEqual(i, 3)\n\n\ndef test_fixture(subtests):\n    for i in (1, 2, 0):\n        with subtests.test(i=i):\n            assert i == 0\n",
+    );
+    let (two, fixture) = ("TestS.test_two", "test_fixture");
+    // pytest adds a failure of its own for the test whose `subtests` failed.
+    assert_eq!(obs.failing_test_ids, [two, two, fixture, fixture, fixture]);
+    assert_eq!((obs.tests_failed, obs.tests_collected), (5, 5));
+    assert_eq!((obs.status, obs.error_class), (CheckStatus::Fail, None));
 }
 
 #[test]

@@ -810,33 +810,46 @@ pub fn parse_junit(xml: &str) -> Result<Vec<Case>, ErrorClass> {
     }) {
         return Err(ErrorClass::Protocol);
     }
-    let mut cases = Vec::new();
+    let (mut cases, mut repeated) = (Vec::new(), 0);
     for node in doc.descendants().filter(|n| n.has_tag_name("testcase")) {
-        let detail = |tag: &str| {
-            node.children().find(|c| c.has_tag_name(tag)).map(|c| {
-                let message = c.attribute("message").unwrap_or_default().to_owned();
-                let text: String = c
-                    .children()
-                    .filter(|t| t.is_text())
-                    .filter_map(|t| t.text())
-                    .collect();
-                (message, text)
-            })
+        let children = |tag: &'static str| node.children().filter(move |c| c.has_tag_name(tag));
+        let detail = |c: roxmltree::Node| {
+            let message = c.attribute("message").unwrap_or_default().to_owned();
+            let text: String = c
+                .children()
+                .filter(|t| t.is_text())
+                .filter_map(|t| t.text())
+                .collect();
+            (message, text)
         };
-        let outcome = if let Some((message, text)) = detail("error") {
-            CaseOutcome::Errored { message, text }
-        } else if let Some((message, text)) = detail("failure") {
-            CaseOutcome::Failed { message, text }
-        } else if node.children().any(|c| c.has_tag_name("skipped")) {
-            CaseOutcome::Skipped
+        let outcomes = if let Some((message, text)) = children("error").next().map(detail) {
+            vec![CaseOutcome::Errored { message, text }]
         } else {
-            CaseOutcome::Passed
+            // One per failed subtest, so that a dropped one is noticed.
+            let failed: Vec<_> = children("failure")
+                .map(detail)
+                .map(|(message, text)| CaseOutcome::Failed { message, text })
+                .collect();
+            if !failed.is_empty() {
+                failed
+            } else if children("skipped").next().is_some() {
+                vec![CaseOutcome::Skipped]
+            } else {
+                vec![CaseOutcome::Passed]
+            }
         };
-        cases.push(Case {
-            name: node.attribute("name").map(str::to_owned),
-            classname: node.attribute("classname").map(str::to_owned),
+        let (name, classname) = (node.attribute("name"), node.attribute("classname"));
+        // The copies of a name stay within one result file, however often it failed.
+        let id = name.map_or(0, str::len) + classname.map_or(0, str::len);
+        repeated += (outcomes.len() - 1).saturating_mul(id);
+        if repeated as u64 > RESULT_CAP {
+            return Err(ErrorClass::MalformedOutput);
+        }
+        cases.extend(outcomes.into_iter().map(|outcome| Case {
+            name: name.map(str::to_owned),
+            classname: classname.map(str::to_owned),
             outcome,
-        });
+        }));
     }
     // pytest counts a failed test with a teardown error in ways the cases do not show.
     if !cases
@@ -877,6 +890,18 @@ mod tests {
         assert!(matches!(cases[2].outcome, CaseOutcome::Skipped));
         assert!(parse_junit(&xml[..40]).is_err());
         assert!(parse_junit("<html/>").is_err());
+        // One case per failed subtest; their copies of a long name stay within one result file.
+        let failed = |name: &str| {
+            let subtests = "<failure message=\"a\"/><failure message=\"b\"/><failure/>";
+            parse_junit(&format!(
+                "<testsuite><testcase name=\"{name}\">{subtests}</testcase></testsuite>"
+            ))
+        };
+        let cases = failed("t").unwrap();
+        assert_eq!(cases.len(), 3);
+        assert!(cases.iter().all(|c| c.name.as_deref() == Some("t")));
+        let long = "n".repeat(RESULT_CAP as usize / 2 + 1);
+        assert!(matches!(failed(&long), Err(ErrorClass::MalformedOutput)));
     }
 
     #[test]
