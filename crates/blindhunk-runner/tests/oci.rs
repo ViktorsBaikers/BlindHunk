@@ -29,7 +29,7 @@ use support::{
     AWS_SENTINEL, GITHUB_SENTINEL, SOCK_SENTINEL, docker_gate, script, sentinel_env, survivors,
     watchdog,
 };
-use support::{docker, remove_labelled};
+use support::{Labelled, docker};
 
 const REMEDY: &str = "blindhunk demo prepare --runtime python --apply";
 
@@ -125,16 +125,21 @@ fn empty_dir(path: &Path) -> bool {
 struct Listener {
     stop: Arc<AtomicBool>,
     hits: Arc<AtomicUsize>,
+    /// Accept calls that found no connection waiting.
+    idle: Arc<AtomicUsize>,
     port: u16,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Listener {
-    /// The accept thread may run well after the client is gone.
-    fn wait_hit(&self) {
-        while self.hits() == 0 {
+    /// The hits once every connection made before this call is counted, however late the accept
+    /// thread runs: of the next two empty accepts, the second started after the call.
+    fn settled_hits(&self) -> usize {
+        let seen = self.idle.load(Ordering::SeqCst);
+        while self.idle.load(Ordering::SeqCst) < seen + 2 {
             std::thread::sleep(Duration::from_millis(20));
         }
+        self.hits()
     }
 
     fn bind(address: &str) -> Self {
@@ -145,7 +150,8 @@ impl Listener {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)),
         );
-        let (s, h) = (stop.clone(), hits.clone());
+        let idle = Arc::new(AtomicUsize::new(0));
+        let (s, h, i) = (stop.clone(), hits.clone(), idle.clone());
         let handle = std::thread::spawn(move || {
             while !s.load(Ordering::SeqCst) {
                 match socket.accept() {
@@ -153,6 +159,7 @@ impl Listener {
                         h.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        i.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     Err(_) => return,
@@ -162,6 +169,7 @@ impl Listener {
         Self {
             stop,
             hits,
+            idle,
             port,
             handle: Some(handle),
         }
@@ -178,15 +186,6 @@ impl Drop for Listener {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-    }
-}
-
-/// Removes the containers of one test-created control run by its own label, even on a failure.
-struct ControlLabel(String);
-
-impl Drop for ControlLabel {
-    fn drop(&mut self) {
-        remove_labelled(&self.0);
     }
 }
 
@@ -337,7 +336,7 @@ fn isolated_probe_every_escape_fails() {
         ..Spy::default()
     });
     let control = format!("{id}-control");
-    let _cleanup = ControlLabel(control.clone());
+    let _cleanup = Labelled(control.clone());
     let mut ctx = ctx(&root, &id);
     ctx.observer = Some(spy.clone());
     let r = execute(&probe, &ctx);
@@ -368,7 +367,7 @@ fn isolated_probe_every_escape_fails() {
     // failed writes above fail only because `/inputs` is mounted read-only.
     assert_eq!(*spy.control.lock().unwrap(), "ctl=writable\n");
     assert_eq!(
-        listener.hits(),
+        listener.settled_hits(),
         0,
         "the isolated probe reached the host listener"
     );
@@ -426,7 +425,8 @@ fn isolated_probe_every_escape_fails() {
         String::from_utf8_lossy(&out.stdout).contains("tcp=OPEN"),
         "{out:?}"
     );
-    listener.wait_hit();
+    // One hit: the control's own, with no late one from the isolated probe.
+    assert_eq!(listener.settled_hits(), 1);
     // The DNS control: the same probe from the bridge container has a route, so it is refused by
     // the (resolver-less) gateway instead of being unreachable. Nothing leaves the host.
     let out = Command::new("docker")
@@ -787,11 +787,13 @@ fn isolated_stuck_child_container_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let id = run_id("stuck");
     let mut stuck = iso(
-        "trap '' TERM\nsetsid sh -c 'trap \"\" TERM; while :; do sleep 1; done' &\nwhile :; do sleep 1; done",
+        "trap '' TERM\nsetsid sh -c 'trap \"\" TERM; echo grandchild; while :; do sleep 1; done' &\nwhile :; do sleep 1; done",
     );
     stuck.caps.wall_time = Duration::from_secs(2);
     let r = execute(&stuck, &ctx(tmp.path(), &id));
     assert_eq!(r.termination, Termination::Timeout, "{}", text(&r));
+    // Its line is in the run's output, so the grandchild ran before the wall cap ended the run.
+    assert_eq!(String::from_utf8_lossy(&r.stdout), "grandchild\n");
     assert!(
         labelled(&id).is_empty(),
         "the container survived the timeout"
@@ -1087,7 +1089,7 @@ fn prepare_plan_runs_with_bridge_network_rw_deps_and_ro_lock() {
     ] {
         assert!(out.lines().any(|l| l == line), "missing {line}: {out}");
     }
-    listener.wait_hit();
+    assert_eq!(listener.settled_hits(), 1);
     assert_eq!(
         std::fs::read_to_string(deps.join("out.txt")).unwrap(),
         "installed\n"
@@ -1301,7 +1303,7 @@ fn a_failed_removal_does_not_hide_why_the_run_failed() {
     let _watchdog = watchdog();
     let tmp = tempfile::tempdir().unwrap();
     let id = run_id("rmfail-mkdir");
-    let _cleanup = ControlLabel(id.clone());
+    let _cleanup = Labelled(id.clone());
     let broken = script(
         &dir_in(tmp.path(), "bin").join("docker"),
         "case \"$1\" in exec) echo 'no mkdir' >&2; exit 1;; rm) echo 'rm broke' >&2; exit 1;; esac\nexec docker \"$@\"\n",
@@ -1330,7 +1332,7 @@ fn a_failed_late_create_sweep_keeps_the_refusal_diagnostics() {
     let _watchdog = watchdog();
     let tmp = tempfile::tempdir().unwrap();
     let id = run_id("late-listing");
-    let _cleanup = ControlLabel(id.clone());
+    let _cleanup = Labelled(id.clone());
     let once = tmp.path().join("listed");
     let body = format!(
         "case \"$1\" in create) echo 'create broke' >&2; exit 1;; ps) [ -e {once} ] || {{ : > {once}; echo 'ps broke' >&2; exit 1; }};; esac\nexec docker \"$@\"\n",
@@ -1381,7 +1383,7 @@ fn failed_removal_on_a_refusal_path_is_an_error() {
         let broken =
             format!("{refuse}case \"$1\" in rm) echo 'rm broke' >&2; exit 1;; esac\n{exec_real}");
         let id = run_id(&format!("rmfail-{name}"));
-        let _cleanup = ControlLabel(id.clone());
+        let _cleanup = Labelled(id.clone());
         let mut ctx = ctx(&dir_in(&dir, "temp"), &id);
         ctx.docker.program = logging_docker(&dir_in(&dir, "bin"), &log, &broken);
         let r = execute(&iso("true"), &ctx);
@@ -1475,7 +1477,7 @@ fn cancel_interrupts_a_hung_setup_call() {
     let _watchdog = watchdog();
     let tmp = tempfile::tempdir().unwrap();
     let id = run_id("setup-cancel");
-    let _cleanup = ControlLabel(id.clone());
+    let _cleanup = Labelled(id.clone());
     let marker = format!("60.{}", std::process::id());
     let started = tmp.path().join("started");
     let body = format!(
@@ -1504,7 +1506,7 @@ fn a_create_that_lands_after_the_call_failed_is_removed() {
     let _watchdog = watchdog();
     let tmp = tempfile::tempdir().unwrap();
     let id = run_id("late-create");
-    let _cleanup = ControlLabel(id.clone());
+    let _cleanup = Labelled(id.clone());
     // The call fails at once (and the cancel arrives with it). The daemon-side create lands after
     // the second sweep that follows has listed nothing. The container is made beforehand and only
     // hidden until then, so a slow `docker create` cannot eat the cleanup deadline.
@@ -1595,7 +1597,7 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         ("cancel-unread", "ps", &held, "exec ", &cancel),
     ] {
         let id = run_id(tag);
-        let _cleanup = ControlLabel(id.clone());
+        let _cleanup = Labelled(id.clone());
         let calls = tmp.path().join(format!("{tag}-calls"));
         let slow = script(
             &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
@@ -1608,8 +1610,18 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, slow);
         ctx.observer = Some(ending.clone());
         ctx.cancel_cleanup = Context::default().cancel_cleanup;
-        let (seen, due) = (ending.clone(), *ends == cancel);
-        ctx.cancel = Arc::new(move || due && seen.polled.lock().unwrap().is_some());
+        let raised: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
+        let (seen, at, due) = (ending.clone(), raised.clone(), *ends == cancel);
+        ctx.cancel = Arc::new(move || {
+            let due = due && seen.polled.lock().unwrap().is_some();
+            if due {
+                at.lock()
+                    .unwrap()
+                    .get_or_insert_with(std::time::Instant::now);
+            }
+            due
+        });
+        let late = *ends == late_df || *ends == late_tar;
         let mut plan = iso(if *ends == cap {
             "sleep 1; yes"
         } else if *ends == late_df {
@@ -1631,12 +1643,24 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         }
         plan.caps.stdout = 1000;
         let r = execute(&plan, &ctx);
+        // From the cancel; otherwise from the first poll, one second before the run is stopped.
+        let (from, allowed) = match *raised.lock().unwrap() {
+            Some(at) => (at, Duration::from_secs(5)),
+            None => (
+                ending.polled.lock().unwrap().unwrap(),
+                Duration::from_secs(6),
+            ),
+        };
+        let took = from.elapsed();
+        println!("{tag}: {took:?}");
+        // The attribution comes before the deadline there, so the reason is what bounds it.
+        assert!(late || took < allowed, "{tag}: {took:?}");
         assert_eq!(&r.termination, ends, "{tag}");
         let risks = &r.execution.residual_risks;
         let told = |r: &String| r.starts_with("left behind: cannot remove the container");
         assert!(risks.iter().any(told), "{tag}: {risks:?}");
-        // No time limit here, which load would break: the reason shows that the deadline, not
-        // the hung call's own end, stopped the cleanup, and one deadline starts no second call.
+        // The reason shows that the deadline, not the hung call's own end, stopped the cleanup,
+        // and one deadline starts no second call.
         let cut = |r: &String| {
             r.contains("the cleanup deadline after a cancel or a timeout passed")
                 || r.contains("the output of docker ps was not read to its end in time")
@@ -1648,6 +1672,24 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         assert!(!ending.ended.load(Ordering::SeqCst), "{tag}: the run ended");
         assert!(!labelled(&id).is_empty(), "{tag}: nothing was left");
     }
+}
+
+#[test]
+fn a_cleanup_time_too_large_for_the_clock_is_limited() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let id = run_id("huge-cleanup");
+    let _cleanup = Labelled(id.clone());
+    let mut ctx = ctx(tmp.path(), &id);
+    ctx.cancel_cleanup = Duration::MAX;
+    let mut plan = iso("sleep 90");
+    plan.caps.wall_time = Duration::from_secs(1);
+    let r = execute(&plan, &ctx);
+    assert_eq!(r.termination, Termination::Timeout, "{}", text(&r));
+    assert!(labelled(&id).is_empty());
 }
 
 /// DEC-041: a cancel kills the `docker create` client, not the daemon's work.
@@ -1666,7 +1708,7 @@ fn a_cancelled_create_that_may_still_land_is_told() {
     );
     for (tag, before, told) in [("create-unseen", "", true), ("create-seen", &*made, false)] {
         let id = run_id(tag);
-        let _cleanup = ControlLabel(id.clone());
+        let _cleanup = Labelled(id.clone());
         let started = tmp.path().join(format!("{tag}-started"));
         let hung = script(
             &dir_in(tmp.path(), &format!("bin-{tag}")).join("docker"),
@@ -1718,7 +1760,7 @@ fn a_cancel_before_create_creates_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     for (tag, raise_on_start) in [("checked", false), ("journaled", true)] {
         let id = run_id(tag);
-        let _cleanup = ControlLabel(id.clone());
+        let _cleanup = Labelled(id.clone());
         let checked = tmp.path().join(format!("checked-{tag}"));
         let created = tmp.path().join(format!("created-{tag}"));
         let spy = script(

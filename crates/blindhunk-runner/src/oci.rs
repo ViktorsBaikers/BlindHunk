@@ -137,6 +137,14 @@ fn pipes(child: &mut Child, out_cap: u64, err_cap: u64) -> io::Result<(Drain, Dr
     ))
 }
 
+/// When the cleanup calls that start now must all have ended. A time too large for the clock is
+/// limited, not a panic.
+fn cleanup_end(ctx: &Context) -> Instant {
+    let now = Instant::now();
+    now.checked_add(ctx.cancel_cleanup)
+        .unwrap_or(now + CONTROL_LIMIT)
+}
+
 /// What may end a docker call before its own limit.
 #[derive(Clone, Copy)]
 enum Watch<'a> {
@@ -155,7 +163,7 @@ impl Watch<'_> {
             }
             Watch::Cleanup(cut) => {
                 if cut.get().is_none() && (ctx.cancel)() {
-                    cut.set(Some(Instant::now() + ctx.cancel_cleanup));
+                    cut.set(Some(cleanup_end(ctx)));
                 }
                 match cut.get() {
                     Some(at) if Instant::now() >= at => Err(io::Error::new(
@@ -1325,7 +1333,7 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
         std::thread::sleep(SLICE);
     };
     if !matches!(stop, Stop::Exit(_)) {
-        container.cut.set(Some(Instant::now() + ctx.cancel_cleanup));
+        container.cut.set(Some(cleanup_end(ctx)));
         // Removing the container kills everything in it at once, whatever it ignores.
         let _ = container.remove();
     }
@@ -1421,7 +1429,7 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
     }
     // A cap found only now starts the same deadline as one that stopped the plan.
     if matches!(done.termination, Termination::CapExceeded(_)) && container.cut.get().is_none() {
-        container.cut.set(Some(Instant::now() + ctx.cancel_cleanup));
+        container.cut.set(Some(cleanup_end(ctx)));
     }
     finish(done, &mut container)
 }

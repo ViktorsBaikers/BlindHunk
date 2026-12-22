@@ -156,11 +156,64 @@ pub fn preview(runtime: Runtime, source: &Path, cache: &Path) -> io::Result<Stri
     Ok(out)
 }
 
-/// The first requirement of a pip requirements file that pins no hash. Physical lines are joined at
-/// a trailing `\` as pip joins them, and comments never count.
+/// Whether the requirement names a URL or a path that is not a wheel: `--only-binary` does not hold
+/// for those, so pip would build one from source.
+fn builds_from_source(entry: &str) -> bool {
+    if entry.starts_with('-') {
+        return entry.starts_with("-e") || entry.starts_with("--editable");
+    }
+    let words: Vec<&str> = entry
+        .split_whitespace()
+        .take_while(|word| !word.starts_with(['-', ';', '#']))
+        .collect();
+    let requirement = words.join(" ");
+    let named = requirement.split(';').next().unwrap_or_default();
+    let file = named.split('[').next().unwrap_or_default().trim_end();
+    let file = file.to_ascii_lowercase();
+    // What pip takes for an archive when a file of that name is there.
+    const ARCHIVES: [&str; 12] = [
+        ".whl", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".tbz", ".xz", ".txz", ".lz", ".tlz",
+        ".lzma",
+    ];
+    if named
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" -_.,[]()<>=!~*+".contains(&b))
+        && !named.starts_with('.')
+        && !ARCHIVES.iter().any(|end| file.ends_with(end))
+    {
+        return false;
+    }
+    let Some((location, before)) = words.split_last() else {
+        return false;
+    };
+    let scheme = location
+        .split_once(':')
+        .map(|(head, _)| head.rsplit('@').next().unwrap_or_default());
+    // pip reads the file name from the path, so a query or fragment ending in `.whl` names nothing.
+    let path = location.split(['?', '#']).next().unwrap_or_default();
+    let file = path.rsplit('/').next().unwrap_or_default();
+    // An escaped `/` would hide the real name, and pip takes `x.tar.whl` for a tar archive.
+    let wheel = file.strip_suffix(".whl").is_some_and(|stem| {
+        stem.bytes().any(|b| b != b'.')
+            && !stem.to_ascii_lowercase().ends_with(".tar")
+            && !stem.to_ascii_lowercase().contains("%2f")
+    });
+    !wheel
+        || before.iter().any(|word| word.contains(['/', ':']))
+        || scheme.is_some_and(|s| !["http", "https", "file"].contains(&s))
+}
+
+/// Why the first refused requirement of a pip requirements file is refused: it pins no hash, or
+/// pip would build it from source. Physical lines are joined at a trailing `\` as pip joins them,
+/// and comments never count.
 fn unhashed(requirements: &str) -> Option<String> {
     let mut entry = String::new();
-    for line in requirements.lines().chain([""]) {
+    // pip ends a line where Python's `splitlines` does, or a second requirement would hide in one.
+    let requirements = requirements.replace("\r\n", "\n");
+    let ends = [
+        '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
+    ];
+    for line in requirements.split(ends).chain([""]) {
         let line = line.trim();
         let comment = line.starts_with('#');
         let line = line.split(" #").next().unwrap_or_default().trim_end();
@@ -173,8 +226,13 @@ fn unhashed(requirements: &str) -> Option<String> {
         }
         let done = std::mem::take(&mut entry);
         let done = done.trim();
+        if builds_from_source(done) {
+            return Some(format!(
+                "`{done}` names a URL or a path that is not a .whl file"
+            ));
+        }
         if !done.is_empty() && (done.starts_with('-') || !done.contains("--hash=")) {
-            return Some(done.to_owned());
+            return Some(format!("`{done}` pins no --hash="));
         }
     }
     None
@@ -355,8 +413,7 @@ mod unix {
         }
         let lock = &files.last().ok_or("no lockfile")?.1;
         let refused = match runtime {
-            Runtime::Python => unhashed(&String::from_utf8_lossy(lock))
-                .map(|entry| format!("`{entry}` pins no --hash=")),
+            Runtime::Python => unhashed(&String::from_utf8_lossy(lock)),
             Runtime::Typescript => unverified(lock),
         };
         if let Some(why) = refused {
@@ -694,10 +751,60 @@ mod tests {
                 "--index-url http://x --hash=sha256:aa",
             ),
         ] {
-            assert_eq!(unhashed(text).as_deref(), Some(bad), "{text:?}");
+            let why = format!("`{bad}` pins no --hash=");
+            assert_eq!(unhashed(text), Some(why), "{text:?}");
         }
         let real = include_str!("../../../fixtures/retry/python/requirements-dev.txt");
         assert_eq!(unhashed(real), None);
+    }
+
+    /// `--only-binary` does not hold for a URL or a path, so pip would build any that is no wheel.
+    #[test]
+    fn direct_references_other_than_wheels_are_refused() {
+        for requirement in [
+            "x @ http://h/x-1.0.tar.gz",
+            "x@https://h/x-1.0.zip",
+            "http://h/x-1.0.tar.gz",
+            "https://h/x-1.0.tar.gz?f=y.whl",
+            "x @ https://h/x-1.0.tar.gz#egg=y.whl",
+            "http://h/x-1.0.tar.whl",
+            "http://h/x-1.0.tar.gz%2F.whl",
+            "file:///t/x-1.0.tar.gz",
+            "x @ file:./x-1.0.tar.gz",
+            "./x",
+            ".",
+            "/t/x-1.0.tar.gz",
+            "/t/x.tar.gz y.whl",
+            "x-1.0.tar.gz",
+            "x-1.0.tar.gz[extra]",
+            "git+https://h/x.git@v1.whl",
+            "x @ git+ssh://git@h/x.git",
+            "git@h:o/x.whl",
+            "-e ./x",
+            "--editable=git+https://h/x.git#egg=x",
+        ] {
+            let line = format!("{requirement} --hash=sha256:aa");
+            let why = format!("`{line}` names a URL or a path that is not a .whl file");
+            assert_eq!(unhashed(&line), Some(why), "{requirement:?}");
+        }
+        let hidden = "a==1 --hash=sha256:aa\rhttp://h/x.tar.gz --hash=sha256:aa\r\n";
+        let why =
+            "`http://h/x.tar.gz --hash=sha256:aa` names a URL or a path that is not a .whl file";
+        assert_eq!(unhashed(hidden).as_deref(), Some(why));
+        for requirement in [
+            "x @ https://u:p@h/x-1.0-py3-none-any.whl",
+            "x@https://h/x-1.0-py3-none-any.whl",
+            "http://h/x-1.0-py3-none-any.whl?y=1#sha256=aa",
+            "file:///t/x-1.0-py3-none-any.whl ; python_version < '3'",
+            "./x-1.0-py3-none-any.whl",
+            "x-1.0-py3-none-any.whl",
+            "x[a,b] (>=1, <2)",
+            "x==1.0+local;python_version >= '3'",
+            "x==1\t# http://h/x-1.0.tar.gz",
+        ] {
+            let line = format!("{requirement} --hash=sha256:aa");
+            assert_eq!(unhashed(&line), None, "{requirement:?}");
+        }
     }
 
     #[test]

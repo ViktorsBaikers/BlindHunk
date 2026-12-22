@@ -75,7 +75,7 @@ The JSON record follows `schemas/snapshot.v1.schema.json`; fields are described 
 | --- | --- |
 | 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay |
 | 1 | The demonstration did not match its expectations |
-| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, a run ended as `budget_exhausted`, `budget_unobservable`, `malformed_output` or `refused`, `demo prepare --apply` failed, or `snapshot`, `cache` or `data` found the store busy |
+| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, a run ended as `budget_exhausted` (for capped runs see [Errors](#errors)), `budget_unobservable`, `malformed_output` or `refused`, `demo prepare --apply` failed, or `snapshot`, `cache` or `data` found the store busy |
 | 3 | Invalid invocation or refusal (see Errors) |
 | 130 | Cancelled by SIGINT, or for `demo` also SIGTERM. For `demo` stdout stays empty, stderr says `cancelled; N cells not run` and no `--output` file is left behind. The other commands end by the signal, without a message, and an interrupted `data export` can leave `<output>.tmp-<hex>`, which is safe to delete. |
 

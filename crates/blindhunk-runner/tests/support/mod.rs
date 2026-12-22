@@ -203,18 +203,32 @@ pub fn remove_container(id: &str) {
         .output();
 }
 
-/// `remove_container` for whatever carries the run's label.
-pub fn remove_labelled(run_id: &str) {
-    let filter = format!("label=blindhunk.run={run_id}");
-    let listed = std::process::Command::new("docker")
-        .args(["ps", "-aq", "--filter", &filter])
-        .output();
-    for id in listed
-        .map_or_else(|_| Vec::new(), |out| out.stdout)
-        .split(|b| *b == b'\n')
-    {
-        if !id.is_empty() {
-            remove_container(&String::from_utf8_lossy(id));
+/// A run label; whatever still carries it is removed on drop, also when the test fails.
+pub struct Labelled(pub String);
+
+impl Labelled {
+    fn filter(&self) -> String {
+        format!("label=blindhunk.run={}", self.0)
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        let out = docker(&["ps", "-a", "-q", "--filter", &self.filter()]);
+        out.split_whitespace().map(String::from).collect()
+    }
+}
+
+impl Drop for Labelled {
+    fn drop(&mut self) {
+        let listed = std::process::Command::new("docker")
+            .args(["ps", "-aq", "--filter", &self.filter()])
+            .output();
+        for id in listed
+            .map_or_else(|_| Vec::new(), |out| out.stdout)
+            .split(|b| *b == b'\n')
+        {
+            if !id.is_empty() {
+                remove_container(&String::from_utf8_lossy(id));
+            }
         }
     }
 }

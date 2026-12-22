@@ -831,14 +831,20 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
     let held = fs::File::create(parent.join(".lock")).unwrap();
     held.lock().unwrap();
     let lock_file = parent.join(".lock").canonicalize().unwrap();
-    let children = [(), ()].map(|()| {
+    let mut children = [(), ()].map(|()| {
         applying(tmp.path(), &home, "python", source.path())
             .spawn()
             .unwrap()
     });
     let end = Instant::now() + Duration::from_secs(60);
     while !children.iter().all(|c| has_open(c.id(), &lock_file)) {
-        assert!(Instant::now() < end, "a preparation never reached its lock");
+        if Instant::now() >= end {
+            for child in &mut children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            panic!("a preparation never reached its lock");
+        }
         sleep(Duration::from_millis(20));
     }
     drop(held);

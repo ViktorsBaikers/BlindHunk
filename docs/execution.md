@@ -73,7 +73,8 @@ then `nothing changed` and the `--apply` command. It starts nothing and writes n
 With `--apply` it pulls the pinned image if it is not there, then builds in a container that has a network:
 
 - `python`: a venv, then `pip install --require-hashes --only-binary=:all: --no-deps` of
-  `fixtures/retry/python/requirements-dev.txt`. An entry without `--hash=` is refused before anything starts;
+  `fixtures/retry/python/requirements-dev.txt`. An entry without `--hash=`, or one that names a URL or a path other than a `.whl` file
+  (`pip` would build it despite `--only-binary`), is refused before anything starts;
 - `typescript`: `npm ci --ignore-scripts` from `fixtures/retry/typescript/package-lock.json`. A registry entry
   whose `integrity` is not one or more well-formed `sha512` hashes is refused before anything starts.
 
@@ -84,6 +85,8 @@ directly for `demo prepare`. Every proxy variable the Docker client configuratio
 in preparation. `DOCKER_TLS_VERIFY` and `DOCKER_CERT_PATH` reach the Docker client only.
 
 The build has a wall limit of 600 s (pulling the image has its own) and no cap on the disk space `/deps` takes.
+Each installation step also has the default [caps](#caps): 2 GiB of memory, 256 processes, 1 MiB each of stdout and
+stderr, and 256 MiB and 10000 files in each of `/tmp` and `/dev/shm`.
 It reports `prepare: step <n>/<total>: <step>` on stderr. The result is `<cache>/deps/<runtime>/<key>`, mounted
 read-only into runs; `<key>` changes with the image or the lockfile. `.blindhunk-prepared` is written last, so a
 failed or interrupted preparation is never used. A second preparation of the same runtime waits for the first. A
@@ -103,6 +106,7 @@ disposable. `blindhunk data purge --all` does not remove it: while `<cache>/deps
 | your user may not use the Docker socket | join the `docker` group (root-equivalent) |
 | the image or a package cannot be downloaded, or a step reached 600 s | check the network and the registry; see the proxy note above |
 | `pip` or `npm` reported another error | fix what it reported |
+| `` `<program>` was stopped at the <name> cap of an installation step `` | restore the reviewed lockfile of the checkout, or report the cap if the lockfile is unchanged (no option raises it) |
 | no space is left | free disk space for Docker and for `<cache>` |
 | another Docker step failed: `the <step> step failed ("<message>")` | fix what Docker reports |
 | the lockfile is refused | restore the reviewed lockfile of the checkout |

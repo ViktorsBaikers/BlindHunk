@@ -16,7 +16,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::{docker, docker_gate, remove_container, remove_labelled, watchdog};
+use support::{Labelled, docker, docker_gate, remove_container, watchdog};
 
 /// The wall cap of a run that is meant to reach it.
 const WALL: Duration = Duration::from_secs(3);
@@ -91,8 +91,9 @@ const LATE: [&str; 2] = [
 ];
 
 /// Runs the plan and checks what every run must leave: no scratch, and no container unless the
-/// run says its cleanup deadline cut the removal. A run that a cap or a cancel stopped also ends
-/// within its wall cap plus 5 s; one that exits is not timed.
+/// run says its cleanup deadline cut the removal. A run that a cap or a cancel stopped, or whose
+/// budget could not be read, also ends within its wall cap plus 5 s (AC-008); one that exits is
+/// not timed.
 fn run(plan: &Plan, ctx: &Context) -> RunResult {
     let (r, took) = timed(plan, ctx);
     let wall = if plan.caps.wall_time == HANG {
@@ -102,7 +103,10 @@ fn run(plan: &Plan, ctx: &Context) -> RunResult {
     };
     if matches!(
         r.termination,
-        Termination::Timeout | Termination::Cancelled | Termination::CapExceeded(_)
+        Termination::Timeout
+            | Termination::Cancelled
+            | Termination::CapExceeded(_)
+            | Termination::BudgetUnobservable(_)
     ) {
         assert!(
             took <= wall + Duration::from_secs(5),
@@ -571,9 +575,10 @@ fn the_df_calls_share_one_deadline() {
     ctx.docker.program = env
         .wrapper("slow", "case \"$*\" in *'/bin/df '*) sleep 3;; esac")
         .0;
-    // The product names the shared limit, which neither call alone would reach. No total bound:
-    // nothing else here has a deadline.
-    let (r, _) = timed(&iso("true"), &ctx);
+    // The product names the shared limit, which neither call alone would reach.
+    let (r, took) = timed(&iso("true"), &ctx);
+    // Its own allowance: the 5 s the `df` calls share, and AC-008's 5 s for the rest.
+    assert!(took <= Duration::from_secs(10), "{took:?}");
     let shared = "the df calls ran past their shared 5 s";
     assert!(unobservable(&r).contains(shared), "{:?}", r.termination);
 }
@@ -750,15 +755,6 @@ impl RunObserver for Ends {
     }
 }
 
-/// Removes what a broken `rm` left, by the test's own run label.
-struct Leftover(String);
-
-impl Drop for Leftover {
-    fn drop(&mut self) {
-        remove_labelled(&self.0);
-    }
-}
-
 /// `on_end` retires the journal, so it must not follow a container that is still there.
 #[test]
 fn on_end_is_called_once_and_only_when_the_container_is_gone() {
@@ -785,7 +781,7 @@ fn on_end_is_called_once_and_only_when_the_container_is_gone() {
         ctx.cancel_cleanup = Duration::from_secs(60);
         let seen = Arc::new(Ends::default());
         ctx.observer = Some(seen.clone());
-        let _cleanup = Leftover(ctx.run_id.clone());
+        let _cleanup = Labelled(ctx.run_id.clone());
         let mut plan = iso(script);
         if script == "sleep 30" {
             plan.caps.wall_time = WALL;
@@ -870,6 +866,32 @@ fn a_cancel_during_collection_cancels_the_run() {
     assert_eq!(calls.matches("/bin/tar ").count(), 1, "{calls}");
 }
 
+/// At the product's 4 s, a working Docker can finish the cleanup of a capped run. One clean end in
+/// three runs: the claim is that cleanup can finish in time, not that a busy daemon never overruns.
+#[test]
+fn a_working_docker_cleans_up_a_capped_run_in_the_default_time() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let mut env = Env::new("default");
+    let clean = (0..3).any(|_| {
+        let mut plan = iso("while :; do echo xxxxxxxx; done");
+        plan.caps.stdout = 1000;
+        let ctx = env.ctx();
+        let left = Labelled(ctx.run_id.clone());
+        let r = execute(&plan, &ctx);
+        let cap = Termination::CapExceeded(Cap::Stdout);
+        assert_eq!(r.termination, cap, "{}", text(&r));
+        let risks = &r.execution.residual_risks;
+        println!("{}: {risks:?}", ctx.run_id);
+        left.ids().is_empty()
+            && std::fs::read_dir(&ctx.temp_root).unwrap().next().is_none()
+            && !risks.iter().any(|r| r.starts_with("left behind: "))
+    });
+    assert!(clean, "no run of three was cleaned up in 4 s");
+}
+
 /// A healthy Docker must show that cleanup works, for a cap found during the run and for one found after it.
 #[test]
 fn isolated_cleanup_after_a_cap_leaves_nothing() {
@@ -887,7 +909,7 @@ fn isolated_cleanup_after_a_cap_leaves_nothing() {
         let mut ctx = env.ctx();
         // Strict removal, not timed: a busy Docker gets longer than the 4 s default.
         ctx.cancel_cleanup = Duration::from_secs(60);
-        let _cleanup = Leftover(ctx.run_id.clone());
+        let _cleanup = Labelled(ctx.run_id.clone());
         let r = execute(&plan, &ctx);
         assert_eq!(r.termination, Termination::CapExceeded(cap), "{}", text(&r));
         let filter = format!("label=blindhunk.run={}", ctx.run_id);

@@ -379,6 +379,21 @@ fn a_cancelled_run_has_four_seconds_to_clean_up_by_default() {
     assert_eq!(Context::default().cancel_cleanup, Duration::from_secs(4));
 }
 
+/// Stable rustdoc ignores the E0603 of the `compile_fail` tests, so the declarations are read.
+#[test]
+fn the_tier_functions_are_not_public() {
+    for source in [
+        include_str!("../src/local.rs"),
+        include_str!("../src/oci.rs"),
+    ] {
+        assert!(
+            source
+                .lines()
+                .any(|line| line.starts_with("pub(crate) fn run("))
+        );
+    }
+}
+
 #[test]
 fn default_caps_match_dec003() {
     let caps = Caps::default();

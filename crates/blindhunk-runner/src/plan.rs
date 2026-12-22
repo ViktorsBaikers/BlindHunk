@@ -177,6 +177,8 @@ pub struct Context {
     pub proc_root: PathBuf,
     pub cancel: Arc<dyn Fn() -> bool + Send + Sync>,
     /// How long the cleanup calls of a cancelled, timed-out or capped run have, together (REQ-007).
+    /// Only the isolated tier uses it; a longer value gives up the 5 s promise, a shorter one
+    /// leaves containers to the next start.
     pub cancel_cleanup: Duration,
     pub observer: Option<Arc<dyn RunObserver>>,
     pub run_id: String,

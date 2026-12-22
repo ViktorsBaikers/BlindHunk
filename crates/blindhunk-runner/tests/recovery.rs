@@ -22,7 +22,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use support::{docker, docker_gate, remove_container, remove_labelled, script, sh, watchdog};
+use support::{Labelled, docker, docker_gate, remove_container, script, sh, watchdog};
 
 fn temp() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
@@ -1506,23 +1506,6 @@ fn journal_names_the_staging_directory_and_a_normal_end_does_not_wait_for_it() {
     assert_eq!(first["staging"], json!(staged));
     journal.on_end();
     assert!(!path.exists() && staged.exists());
-}
-
-/// Removes whatever still carries the run label it holds.
-struct Labelled(String);
-
-impl Labelled {
-    fn ids(&self) -> Vec<String> {
-        let filter = format!("label=blindhunk.run={}", self.0);
-        let out = docker(&["ps", "-a", "-q", "--filter", &filter]);
-        out.split_whitespace().map(String::from).collect()
-    }
-}
-
-impl Drop for Labelled {
-    fn drop(&mut self) {
-        remove_labelled(&self.0);
-    }
 }
 
 #[test]

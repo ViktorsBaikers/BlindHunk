@@ -17,7 +17,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{Recorder, alive, context, plan, sentinel_env, sh, survivors};
 
 fn text(r: &RunResult) -> String {
@@ -368,7 +368,15 @@ fn cancel_flag_kills_tree_within_five_seconds() {
     // Cancelled once both sleeps are started and tracking has begun.
     let ready = dir.join("ready");
     let (up, seen) = (ready.clone(), recorder.clone());
-    ctx.cancel = Arc::new(move || up.exists() && seen.identities().len() >= 3);
+    let raised: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let at = raised.clone();
+    ctx.cancel = Arc::new(move || {
+        let due = up.exists() && seen.identities().len() >= 3;
+        if due {
+            at.lock().unwrap().get_or_insert_with(Instant::now);
+        }
+        due
+    });
     let r = execute(
         &sh(&format!(
             "trap '' TERM; sleep 1000 & sleep 1000 & : > {}; while :; do sleep 1; done",
@@ -376,6 +384,8 @@ fn cancel_flag_kills_tree_within_five_seconds() {
         )),
         &ctx,
     );
+    let took = raised.lock().unwrap().expect("cancelled").elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(r.termination, Termination::Cancelled);
     let ids = recorder.identities();
     assert!(ids.len() >= 3, "root and both sleeps tracked: {ids:?}");
