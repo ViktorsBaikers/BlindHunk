@@ -41,6 +41,12 @@ struct Begin {
     /// Pids mean nothing after another boot, or in another pid namespace.
     boot: String,
     pid_ns: u64,
+    /// A hash of the machine id: with the journal on a share, a different boot id is not a reboot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
+    /// The id of the Docker daemon that holds `container`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon: Option<String>,
     temp_root: PathBuf,
     scratch: PathBuf,
     /// Where the caller staged this run's files, when it did.
@@ -55,7 +61,7 @@ struct Begin {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Record {
-    Start(Begin),
+    Start(Box<Begin>),
     Root {
         pid: u32,
         starttime: u64,
@@ -128,6 +134,20 @@ fn private_dir(dir: &Path) -> io::Result<()> {
 fn boot_id(proc_root: &Path) -> Option<String> {
     let id = fs::read_to_string(proc_root.join("sys/kernel/random/boot_id")).ok()?;
     Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+}
+
+/// FNV-1a of `/etc/machine-id`: the id is confidential and only its sameness matters here.
+fn machine_id() -> Option<String> {
+    let id = fs::read_to_string("/etc/machine-id").ok()?;
+    let id = id.trim();
+    // `uninitialized` and the like name no machine.
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    Some(format!("{hash:016x}"))
 }
 
 fn pid_namespace(proc_root: &Path) -> Option<u64> {
@@ -225,19 +245,21 @@ impl RunObserver for Journal {
             scratch: start.scratch.clone(),
             awaiting_container: start.label.is_some(),
         };
-        open.append(&Record::Start(Begin {
+        open.append(&Record::Start(Box::new(Begin {
             run_id: start.run_id.clone(),
             owner: Owner { pid, starttime },
             tier: start.tier.as_str().into(),
             boot: boot.unwrap_or_default(),
             pid_ns: pid_ns.unwrap_or_default(),
+            machine: machine_id(),
+            daemon: start.daemon.clone(),
             temp_root: start.temp_root.clone(),
             scratch: start.scratch.clone(),
             staging: self.staging.clone(),
             container: start.container.clone(),
             label: start.label.clone(),
             at: now(),
-        }))?;
+        })))?;
         File::open(&self.dir)?.sync_all()?;
         *self.lock() = Some(open);
         Ok(())
@@ -534,6 +556,11 @@ fn recover_one(
     if start.run_id != id {
         return Err("names another run; left alone".into());
     }
+    if let (Some(theirs), Some(ours)) = (&start.machine, machine_id())
+        && *theirs != ours
+    {
+        return Err("written on another machine, which has to recover it; left alone".into());
+    }
     let Some(boot) = boot_id(&ctx.proc_root).filter(|_| !start.boot.is_empty()) else {
         return Err("cannot tell which boot wrote it; left alone".into());
     };
@@ -557,7 +584,33 @@ fn recover_one(
     if isolated {
         // One limit for all the Docker work of this start.
         let until = docker_until.get_or_insert_with(|| Instant::now() + DOCKER_WAIT);
-        match oci::sweep_by(ctx, id, *until) {
+        // Another daemon has no such label, which says nothing about the container.
+        let elsewhere =
+            start
+                .daemon
+                .as_ref()
+                .and_then(|theirs| match oci::daemon_id(ctx, *until) {
+                    Ok(ours) if ours == *theirs => None,
+                    Ok(ours) => Some(format!(
+                        "its container is on the Docker daemon {theirs:?}, not on this one \
+                     ({ours:?}); point DOCKER_HOST or the docker context at it and run again"
+                    )),
+                    Err(e) => {
+                        *until = Instant::now();
+                        Some(format!(
+                            "cannot tell which Docker daemon this is ({e}); start Docker daemon \
+                         {theirs:?} or point DOCKER_HOST at it and run again"
+                        ))
+                    }
+                });
+        let swept = match elsewhere {
+            Some(why) => {
+                failed = Some(why);
+                Ok(false)
+            }
+            None => oci::sweep_by(ctx, id, *until),
+        };
+        match swept {
             Ok(any) => removed |= any,
             Err(Unswept::Containers(e)) => {
                 failed = Some(format!("cannot remove its containers: {e}"));

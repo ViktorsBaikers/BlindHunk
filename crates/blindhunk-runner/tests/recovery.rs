@@ -373,6 +373,11 @@ fn journal_written_before_release() {
     );
     assert_eq!(start[0]["owner"]["pid"], std::process::id());
     assert_eq!(start[0]["temp_root"], json!(tmp));
+    // The machine is named by a hash, never by the id itself.
+    let id = fs::read_to_string("/etc/machine-id").unwrap();
+    let machine = start[0]["machine"].as_str().unwrap_or_default();
+    assert_eq!(machine.len(), 16, "{}", start[0]);
+    assert!(!id.contains(machine) && !seen[0].contains(id.trim()));
     let rooted = records(&seen[1]);
     assert_eq!(rooted.len(), 2);
     assert_eq!(rooted[1]["type"], "root");
@@ -432,6 +437,8 @@ fn journal_holds_no_argv_or_env_values() {
         "at",
         "boot",
         "pid_ns",
+        "machine",
+        "daemon",
         "pid",
         "starttime",
         "pgid",
@@ -1297,6 +1304,7 @@ fn journal_keeps_the_entry_while_the_scratch_exists() {
         scratch: dir_in(&tmp, "bh-work-still-here"),
         container: None,
         label: None,
+        daemon: None,
     };
     journal.on_start(&start).unwrap();
     journal.on_end();
@@ -1341,8 +1349,9 @@ fn isolated_records_land_before_the_inputs_create_and_start() {
     context.docker.program = script(
         &tmp.join("docker"),
         &format!(
-            "case \"$1\" in\ncreate) grep -q '\"type\":\"start\"' {file} || exit 1;;\nstart) grep -q '\"type\":\"container\"' {file} || exit 1;;\nesac\nexec docker \"$@\"",
-            file = file.display()
+            "case \"$1\" in\ncreate) grep -q '\"type\":\"start\"' {file} || exit 1; grep -q '\"daemon\":\"{daemon}\"' {file} || exit 1;;\nstart) grep -q '\"type\":\"container\"' {file} || exit 1;;\nesac\nexec docker \"$@\"",
+            file = file.display(),
+            daemon = docker(&["info", "--format", "{{.ID}}"]).trim(),
         ),
     );
     let result = execute(&plan, &context);
@@ -1450,6 +1459,7 @@ fn journal_names_the_staging_directory_and_a_normal_end_does_not_wait_for_it() {
         scratch: tmp.join("bh-work-gone"),
         container: None,
         label: None,
+        daemon: None,
     };
     journal.on_start(&start).unwrap();
     let path = dir.join("run-staged.jsonl");
@@ -1702,4 +1712,56 @@ fn recovery_judges_an_unreadable_owner_by_its_uid() {
         let warned = report.warnings.iter().any(|w| w.contains(why));
         assert_eq!(warned, !gone, "{report:?}");
     }
+}
+
+/// DEC-046: a container is looked for only on the daemon that holds it.
+#[test]
+fn recovery_keeps_the_entry_of_another_docker_daemon() {
+    let _watchdog = watchdog();
+    let (_tmp, tmp) = temp();
+    let journal = dir_in(&tmp, "journal");
+    let path = isolated_entry("run-daemon", &tmp, &journal);
+    amend(&path, |r| r["daemon"] = json!("aaaa"));
+    let other = tmp.join("other-call");
+    let mut context = ctx(&tmp);
+    for (number, (info, why)) in [
+        ("echo bbbb", "is on the Docker daemon \"aaaa\""),
+        ("exit 1", "cannot tell which Docker daemon"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = format!(
+            "case \"$1\" in info) {info};; *) : > '{}';; esac",
+            other.display()
+        );
+        context.docker.program = script(&tmp.join(format!("docker{number}")), &body);
+        let report = recover(&journal, &context);
+        assert!(path.exists() && !other.exists(), "{report:?}");
+        assert!(report.warnings[0].contains(why), "{:?}", report.warnings);
+    }
+    let same = "case \"$1\" in info) echo aaaa;; esac";
+    context.docker.program = script(&tmp.join("docker-same"), same);
+    let report = recover(&journal, &context);
+    assert!(!path.exists(), "{report:?}");
+}
+
+/// DEC-046: another machine's entry is left alone, whatever its boot id says.
+#[test]
+fn recovery_leaves_the_entry_of_another_machine() {
+    let _watchdog = watchdog();
+    let (_tmp, tmp) = temp();
+    let journal = dir_in(&tmp, "journal");
+    let mut entry = Entry::new("run-elsewhere", &tmp);
+    entry.boot = "another boot".into();
+    fs::create_dir(&entry.scratch).unwrap();
+    let path = entry.write(&journal, &[]);
+    amend(&path, |r| r["machine"] = json!("0123456789abcdef"));
+    let report = recover(&journal, &ctx(&tmp));
+    assert!(path.exists() && entry.scratch.exists(), "{report:?}");
+    assert!(
+        report.warnings[0].contains("another machine"),
+        "{:?}",
+        report.warnings
+    );
 }

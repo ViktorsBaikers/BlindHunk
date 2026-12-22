@@ -508,6 +508,21 @@ pub(crate) fn sweep_by(ctx: &Context, run_id: &str, end: Instant) -> Result<bool
     })
 }
 
+/// The id of the daemon that answers, asked before `end`.
+pub(crate) fn daemon_id(ctx: &Context, end: Instant) -> Result<String, String> {
+    let left = end.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("Docker did not answer in time".into());
+    }
+    let asked = args(&["info", "--format", "{{.ID}}"]);
+    let out = call(ctx, &asked, left, CONTROL_CAP, Watch::Cancel).map_err(|e| e.to_string())?;
+    let id = first_line(&out.stdout);
+    match out.code {
+        Some(0) if !id.is_empty() => Ok(id),
+        _ => Err(describe(&out)),
+    }
+}
+
 /// How long the label must stay empty after a failed create.
 const QUIET: Duration = Duration::from_secs(2);
 
@@ -732,6 +747,10 @@ fn create_args(
         // What the program writes to the main process's streams must not fill the host's disk.
         "--log-driver",
         "none",
+        // 1, not 0: a piped `core_pattern` ignores the limit but for 1, at which the kernel
+        // writes nothing.
+        "--ulimit",
+        "core=1",
     ]));
     // The client adds the user's configured proxies, logins included, unless a name is given.
     for name in PROXIES {
@@ -850,6 +869,13 @@ fn verify(plan: &Plan, inspect: &Value, run_id: &str, user: &str) -> Result<(), 
             "the cpu rate differs",
         ),
         (
+            host["Ulimits"].as_array().is_some_and(|all| {
+                all.iter()
+                    .any(|u| u["Name"] == "core" && u["Soft"] == 1 && u["Hard"] == 1)
+            }),
+            "the core limit differs",
+        ),
+        (
             host["LogConfig"]["Type"] == "none",
             "the container logs to the host",
         ),
@@ -963,7 +989,12 @@ pub(crate) fn run(plan: &Plan, ctx: &Context) -> RunResult {
     let started = Instant::now();
     // `go` writes the default CPU rate it resolved into its copy, which the records then name.
     let mut plan = plan.clone();
-    let done = go(&mut plan, ctx);
+    let mut scratch = None;
+    let mut done = go(&mut plan, ctx, &mut scratch);
+    // Here, so that a return from anywhere in `go` names a scratch it leaves.
+    if let Some(Err(e)) = scratch.map(|s: Scratch| s.remove()) {
+        done.leftover.push(leftover(&mut done.termination, e));
+    }
     let plan = &plan;
     // Scratch, container and docker clients are gone by now; only then is the run over. A container
     // that could not be removed leaves it open, so the observer's journal outlives the run.
@@ -1014,7 +1045,7 @@ enum Stop {
     Lost(String),
 }
 
-fn go(plan: &mut Plan, ctx: &Context) -> Done {
+fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
     if !valid_id(&ctx.run_id) {
         return Done::error(format!("run id {:?} is not a docker-safe name", ctx.run_id));
     }
@@ -1042,13 +1073,21 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
         return Done::error("argv is empty");
     }
     let mut check = capability_check(plan, ctx);
-    if check.passed && plan.caps.cpu_rate.is_none() {
-        // Unanswered, the rate stays unnamed and is two, which docker refuses on a one-CPU host.
-        plan.caps.cpu_rate = control(ctx, &args(&["info", "--format", "{{.NCPU}}"]))
+    let mut daemon = None;
+    // The daemon's id is for the journal, the CPU count for a rate the plan does not name.
+    if check.passed && (plan.caps.cpu_rate.is_none() || ctx.observer.is_some()) {
+        let info = control(ctx, &args(&["info", "--format", "{{.NCPU}} {{.ID}}"]))
             .ok()
-            .and_then(|out| first_line(&out.stdout).parse().ok())
-            .filter(|cpus| *cpus > 0)
-            .map(|cpus: u64| cpus.min(DEFAULT_CPU_RATE));
+            .map(|out| first_line(&out.stdout))
+            .unwrap_or_default();
+        let mut words = info.split_whitespace();
+        let cpus = words.next().and_then(|n| n.parse::<u64>().ok());
+        daemon = words.next().map(String::from);
+        // Unanswered, the rate stays unnamed and is two, which docker refuses on a one-CPU host.
+        if plan.caps.cpu_rate.is_none() {
+            let cpus = cpus.filter(|cpus| *cpus > 0);
+            plan.caps.cpu_rate = cpus.map(|cpus| cpus.min(DEFAULT_CPU_RATE));
+        }
     }
     let plan: &Plan = plan;
     // Before the verdict: a cancel cuts a check short, which is no reason to refuse.
@@ -1064,18 +1103,20 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
     if !ctx.temp_root.is_absolute() {
         return Done::error("temp root must be an absolute path");
     }
-    let scratch = match Scratch::create(&ctx.temp_root, Mode::ContainerReadable) {
-        Ok(scratch) => scratch,
-        Err(e) => {
-            return Done::error(format!(
-                "cannot create scratch under {}: {e}",
-                ctx.temp_root.display()
-            ));
-        }
-    };
+    let scratch = &*kept.insert(
+        match Scratch::create(&ctx.temp_root, Mode::ContainerReadable) {
+            Ok(scratch) => scratch,
+            Err(e) => {
+                return Done::error(format!(
+                    "cannot create scratch under {}: {e}",
+                    ctx.temp_root.display()
+                ));
+            }
+        },
+    );
     let mut done = Done::new(Termination::Error(String::new()));
     done.work_path = PathBuf::from(work);
-    let (user, chown) = match run_user(plan, &scratch) {
+    let (user, chown) = match run_user(plan, scratch) {
         Ok(user) => user,
         Err(e) => return Done::error(e),
     };
@@ -1096,6 +1137,7 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
         scratch: scratch.path().to_path_buf(),
         container: Some(name.clone()),
         label: Some(format!("{LABEL}={}", ctx.run_id)),
+        daemon,
     };
     done.started = true;
     if let Some(Err(e)) = ctx.observer.as_ref().map(|o| o.on_start(&start)) {
@@ -1383,11 +1425,7 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
     if matches!(done.termination, Termination::CapExceeded(_)) && container.cut.get().is_none() {
         container.cut.set(Some(Instant::now() + CANCEL_CLEANUP));
     }
-    let mut done = finish(done, &mut container);
-    if let Err(e) = scratch.remove() {
-        done.leftover.push(leftover(&mut done.termination, e));
-    }
-    done
+    finish(done, &mut container)
 }
 
 /// Whether the container's main process has exited. Asked of the kernel: the container's cgroup
@@ -1987,6 +2025,42 @@ mod tests {
         assert!(stopped(dir.path(), "4000001"));
     }
 
+    #[test]
+    fn an_early_return_names_the_scratch_it_leaves() {
+        use crate::outcome::RunObserver;
+        use std::os::unix::fs::PermissionsExt;
+        /// Makes the scratch impossible to remove, then fails the start.
+        struct Stuck;
+        impl RunObserver for Stuck {
+            fn on_start(&self, start: &Start) -> io::Result<()> {
+                std::fs::set_permissions(&start.temp_root, PermissionsExt::from_mode(0o500))?;
+                Err(io::Error::other("no journal"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("temp");
+        std::fs::create_dir(&temp).unwrap();
+        let body = "case \"$1\" in version) echo 29.0.0;; image) echo sha256:ab;; \
+                    info) echo 8;; *) exit 1;; esac\n";
+        let ctx = Context {
+            docker: DockerCli {
+                program: fake_docker(dir.path(), body),
+                env: Vec::new(),
+            },
+            temp_root: temp.clone(),
+            observer: Some(Arc::new(Stuck)),
+            ..Context::default()
+        };
+        let r = crate::execute(&sample_plan(false), &ctx);
+        std::fs::set_permissions(&temp, PermissionsExt::from_mode(0o700)).unwrap();
+        let risks = &r.execution.residual_risks;
+        assert!(
+            risks.iter().any(|risk| risk.starts_with("left behind: ")),
+            "run this test as an ordinary user: {:?} {risks:?}",
+            r.termination
+        );
+    }
+
     fn good_inspect() -> Value {
         serde_json::json!({
             "Config": {"User": NOBODY, "Labels": {"blindhunk.run": "r1"},
@@ -1998,6 +2072,7 @@ mod tests {
                 "CgroupnsMode": "private", "Memory": 2147483648u64,
                 "MemorySwap": 2147483648u64, "PidsLimit": 256, "NanoCpus": 2000000000u64,
                 "OomKillDisable": null, "LogConfig": {"Type": "none", "Config": {}},
+                "Ulimits": [{"Name": "core", "Soft": 1, "Hard": 1}],
                 "Tmpfs": {
                     "/scratch": "rw,nosuid,nodev,size=268435456,nr_inodes=10000,uid=65534,gid=65534,mode=0700",
                     "/dev/shm": "rw,noexec,nosuid,nodev,size=268435456,nr_inodes=10000,mode=1777"
@@ -2033,6 +2108,15 @@ mod tests {
             ("/HostConfig/PidsLimit", serde_json::json!(null)),
             ("/HostConfig/NanoCpus", serde_json::json!(0)),
             ("/HostConfig/LogConfig/Type", serde_json::json!("json-file")),
+            ("/HostConfig/Ulimits", serde_json::json!(null)),
+            (
+                "/HostConfig/Ulimits",
+                serde_json::json!([{"Name": "core", "Soft": -1, "Hard": -1}]),
+            ),
+            (
+                "/HostConfig/Ulimits",
+                serde_json::json!([{"Name": "core", "Soft": 0, "Hard": 0}]),
+            ),
             (
                 "/Config/Env",
                 serde_json::json!(["http_proxy=http://proxy"]),

@@ -1808,7 +1808,7 @@ fn proxies_and_the_container_log_are_cut_off() {
     }
 }
 
-/// DEC-044: output that something else still holds open is not read to its end, so it cannot pass.
+/// DEC-046: output that something else still holds open is not read to its end, so it cannot pass.
 #[test]
 fn isolated_output_held_open_is_not_a_pass() {
     if !docker_gate() {
@@ -1861,4 +1861,22 @@ fn a_denied_docker_socket_is_named_in_the_remedy() {
         "your user may not use the Docker socket; join the `docker` group (root-equivalent) or run rootless Docker, then run {REMEDY}"
     );
     assert_eq!(refusal(&r).remedy, want, "{}", text(&r));
+}
+
+/// DEC-046: a process in the container cannot leave a core dump on the host.
+#[test]
+fn a_container_process_cannot_dump_core() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    // Run through `docker exec`, as the plan is: the limit must hold there too.
+    let ctx = ctx(tmp.path(), &run_id("core"));
+    let r = execute(&iso("grep 'core file' /proc/self/limits"), &ctx);
+    let line: Vec<&str> = std::str::from_utf8(&r.stdout)
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(line, ["Max", "core", "file", "size", "1", "1", "bytes"]);
 }

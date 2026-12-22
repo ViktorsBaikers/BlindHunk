@@ -13,14 +13,15 @@ pub const INSPECT_NOTE: &str = "inspect: no project code runs at this tier";
 pub const JOURNAL_FAILED: &str = "cannot journal the run";
 
 /// Residual risks recorded in `execution.residual_risks`, per tier.
-pub const TRUSTED_LOCAL_RISKS: [&str; 4] = [
+pub const TRUSTED_LOCAL_RISKS: [&str; 5] = [
     "the network stays open and absolute paths outside scratch stay readable and writable, with your user's rights",
     "a descendant whose parent exited before it was journaled can survive a crash",
     "polled caps may overshoot by one poll interval before the kill",
     "a scratch tree deeper than 128 levels cannot be measured and ends the run as budget_unobservable",
+    "code that sets out to can leave a process running after the run, for example through systemd, cron or Docker",
 ];
 /// Added to the risks of a trusted-local run where `/proc` hides processes, or may.
-pub const HIDEPID_RISK: &str = "/proc hides processes on this host (hidepid), so a process that makes itself non-dumpable can escape the limits and outlive the run";
+pub const HIDEPID_RISK: &str = "/proc hides processes on this host (hidepid), so a process that is or becomes non-dumpable can escape the limits and outlive the run";
 pub const ISOLATED_RISKS: [&str; 1] =
     ["the host kernel is shared, so this is not a hostile multi-tenant sandbox"];
 
@@ -220,6 +221,8 @@ pub struct Start {
     pub scratch: PathBuf,
     pub container: Option<String>,
     pub label: Option<String>,
+    /// The id of the Docker daemon that holds `container`, where it answered.
+    pub daemon: Option<String>,
 }
 
 /// Hooks a backend calls as a run progresses. A failing `on_start` or `on_root` means the child

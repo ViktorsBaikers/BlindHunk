@@ -946,11 +946,60 @@ mod linux {
             "{risks:?}"
         );
         assert!(
-            risks.iter().any(|risk| risk.contains("(hidepid)")),
+            risks.iter().any(
+                |risk| risk.contains("(hidepid), so a process that is or becomes non-dumpable")
+            ),
             "{risks:?}"
         );
         assert!(
             matches!(r.termination, Termination::BudgetUnobservable(_)),
+            "{:?}",
+            r.termination
+        );
+    }
+
+    /// DEC-046: no core dump through a piped `core_pattern`, and the limits of this tier are said.
+    #[test]
+    fn a_trusted_local_run_cannot_dump_core_and_says_what_it_cannot_hold() {
+        let _watchdog = support::watchdog();
+        let (_tmp, root) = temp_root();
+        let p = sh("grep 'core file' /proc/self/limits");
+        let r = execute(&p, &context(&root, Vec::new()));
+        let line: Vec<&str> = std::str::from_utf8(&r.stdout)
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(line, ["Max", "core", "file", "size", "1", "1", "bytes"]);
+        let risks = &r.execution.residual_risks;
+        let stays = "for example through systemd, cron or Docker";
+        assert!(risks.iter().any(|risk| risk.contains(stays)), "{risks:?}");
+    }
+
+    /// Makes the scratch impossible to remove, then fails the start.
+    struct Stuck;
+
+    impl RunObserver for Stuck {
+        fn on_start(&self, start: &blindhunk_runner::outcome::Start) -> io::Result<()> {
+            chmod(&start.temp_root, 0o500);
+            Err(io::Error::other("no journal"))
+        }
+    }
+
+    #[test]
+    fn an_early_return_names_the_scratch_it_leaves() {
+        let _watchdog = support::watchdog();
+        let (_tmp, root) = temp_root();
+        let mut ctx = context(&root, Vec::new());
+        ctx.observer = Some(Arc::new(Stuck));
+        let r = execute(&sh("true"), &ctx);
+        chmod(&root, 0o700);
+        let risks = &r.execution.residual_risks;
+        assert!(
+            risks.iter().any(|risk| risk.starts_with("left behind: ")),
+            "run this test as an ordinary user: {risks:?}"
+        );
+        assert!(
+            matches!(&r.termination, Termination::Error(e) if e.contains("no journal")),
             "{:?}",
             r.termination
         );
@@ -970,7 +1019,7 @@ mod linux {
         }
     }
 
-    /// DEC-044: output that something else still holds open is not read to its end, so it cannot
+    /// DEC-046: output that something else still holds open is not read to its end, so it cannot
     /// pass.
     #[test]
     fn output_held_open_past_the_run_is_not_a_pass() {

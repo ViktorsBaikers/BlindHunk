@@ -68,6 +68,7 @@ fn batch() -> MutexGuard<'static, Batch> {
 
 struct Active {
     proc_root: PathBuf,
+    ended: bool,
     /// What could not be read before this run's root started.
     before: Vec<procfs::Unreadable>,
 }
@@ -77,6 +78,7 @@ impl Active {
         batch().count += 1;
         Self {
             proc_root: proc_root.to_path_buf(),
+            ended: false,
             before: procfs::list_all(proc_root).map(|t| t.1).unwrap_or_default(),
         }
     }
@@ -96,16 +98,27 @@ impl Active {
     }
 }
 
-impl Drop for Active {
-    fn drop(&mut self) {
+impl Active {
+    /// Leaves the batch; the last one out sweeps it and hands back the strays still there.
+    fn end(&mut self) -> Vec<u32> {
+        if std::mem::replace(&mut self.ended, true) {
+            return Vec::new();
+        }
         let mut batch = batch();
         batch.count -= 1;
         if batch.count == 0 {
             let since = std::mem::replace(&mut batch.since, u64::MAX);
             if cfg!(target_os = "linux") && since != u64::MAX {
-                sweep_strays(&self.proc_root, since);
+                return sweep_strays(&self.proc_root, since);
             }
         }
+        Vec::new()
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -117,19 +130,35 @@ fn my_session() -> u32 {
 /// Kills what a finished batch left behind in a session no run tracked, such as an orphan of a
 /// `setsid` child that exited before it was ever seen. Only children of this process that
 /// started during the batch qualify.
-fn sweep_strays(proc_root: &Path, since: u64) {
+fn sweep_strays(proc_root: &Path, since: u64) -> Vec<u32> {
     let Ok(table) = procfs::list(proc_root) else {
-        return;
+        return Vec::new();
     };
     let strays = procfs::strays(&table, std::process::id(), my_session(), since);
     if strays.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut swarm = Swarm::new(proc_root, strays, 0, None);
     swarm.stop_sweep(None);
     swarm.signal(libc::SIGKILL);
     swarm.wait_dead();
     swarm.reap();
+    let left = swarm.tracked.iter().filter(|id| survives(proc_root, id));
+    left.map(|id| id.pid).collect()
+}
+
+/// Whether `id` is not known to be gone: still running, or of this user and unreadable.
+fn survives(proc_root: &Path, id: &Identity) -> bool {
+    match procfs::record(proc_root, id.pid) {
+        Ok(stat) => {
+            stat.is_some_and(|s| s.starttime == id.starttime && !matches!(s.state, 'Z' | 'X'))
+        }
+        Err(_) => procfs::own_since(proc_root, id.pid).is_some(),
+    }
+}
+
+fn still_running(pid: u32) -> String {
+    format!("process {pid} is still running or cannot be read")
 }
 
 struct Done {
@@ -206,7 +235,25 @@ fn cap_records(plan: &Plan) -> Vec<CapRecord> {
 /// process may spawn a `setsid` child while a run is active.
 pub(crate) fn run(plan: &Plan, ctx: &Context) -> RunResult {
     let started = Instant::now();
-    let done = go(plan, ctx);
+    let mut active = Active::begin(&ctx.proc_root);
+    let mut scratch = None;
+    let mut done = go(plan, ctx, &active, &mut scratch);
+    // Strays are swept first, so nothing still writes into what is about to go.
+    let strays = active.end();
+    let mut left: Vec<String> = done.leftover.take().into_iter().collect();
+    for stray in strays.into_iter().map(still_running) {
+        if !left.iter().any(|why| why.contains(&stray)) {
+            left.push(stray);
+        }
+    }
+    // Here, so that a return from anywhere in `go` names a scratch it leaves.
+    if let Some(Err(e)) = scratch.map(|s: Scratch| s.remove()) {
+        left.push(e.to_string());
+    }
+    if !left.is_empty() {
+        let why = io::Error::other(left.join("; "));
+        done.leftover = Some(leftover(&mut done.termination, why));
+    }
     // Scratch, processes and the active count are gone by now; only then is the run over.
     if let Some(observer) = &ctx.observer {
         observer.on_end();
@@ -242,9 +289,8 @@ pub(crate) fn run(plan: &Plan, ctx: &Context) -> RunResult {
     result
 }
 
-fn go(plan: &Plan, ctx: &Context) -> Done {
-    let active = Active::begin(&ctx.proc_root);
-    let scratch = match Scratch::create(&ctx.temp_root, Mode::Private) {
+fn go(plan: &Plan, ctx: &Context, active: &Active, kept: &mut Option<Scratch>) -> Done {
+    let scratch = &*kept.insert(match Scratch::create(&ctx.temp_root, Mode::Private) {
         Ok(scratch) => scratch,
         Err(e) => {
             let msg = format!(
@@ -253,7 +299,7 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
             );
             return Done::error(msg, PathBuf::new());
         }
-    };
+    });
     let work = scratch.work();
     let fail = |msg: String| Done::error(msg, work.clone());
     if !scratch::clean_rel(&plan.cwd) {
@@ -272,6 +318,7 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         scratch: scratch.path().to_path_buf(),
         container: None,
         label: None,
+        daemon: None,
     };
     if let Some(Err(e)) = ctx.observer.as_ref().map(|o| o.on_start(&start)) {
         return fail(format!("{JOURNAL_FAILED}: {e}"));
@@ -288,7 +335,7 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut done = supervise(plan, ctx, cmd, &argv, &scratch, &active);
+    let mut done = supervise(plan, ctx, cmd, &argv, scratch, active);
     if matches!(
         done.termination,
         Termination::Exited(_) | Termination::Signaled(_)
@@ -302,14 +349,6 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         }
     }
     done.skipped_inputs = skipped_inputs;
-    // Strays are swept first, so nothing still writes into what is about to go.
-    drop(active);
-    let removed = scratch.remove().err().map(|e| e.to_string());
-    let left: Vec<_> = done.leftover.take().into_iter().chain(removed).collect();
-    if !left.is_empty() {
-        let why = io::Error::other(left.join("; "));
-        done.leftover = Some(leftover(&mut done.termination, why));
-    }
     done
 }
 
@@ -676,15 +715,12 @@ impl<'a> Live<'a> {
     /// The tracked processes not known to be gone: still running, or of this user and unreadable.
     fn survivors(&self) -> Vec<u32> {
         let proc_root = self.swarm.proc_root;
-        let left = |id: &&Identity| match procfs::record(proc_root, id.pid) {
-            Ok(stat) => {
-                stat.is_some_and(|s| s.starttime == id.starttime && !matches!(s.state, 'Z' | 'X'))
-            }
-            Err(_) => procfs::own_since(proc_root, id.pid).is_some(),
-        };
         // A reaped root is gone, whatever now holds its pid.
         let tracked = self.swarm.tracked.iter().skip(usize::from(self.ended));
-        tracked.filter(left).map(|id| id.pid).collect()
+        tracked
+            .filter(|id| survives(proc_root, id))
+            .map(|id| id.pid)
+            .collect()
     }
 
     fn alive(&mut self) -> bool {
@@ -930,7 +966,9 @@ fn supervise(
             limit!(libc::RLIMIT_CPU, cpu, cpu.saturating_add(1));
             limit!(libc::RLIMIT_FSIZE, fsize, fsize);
             limit!(libc::RLIMIT_NOFILE, NOFILE, NOFILE);
-            limit!(libc::RLIMIT_CORE, 0, 0);
+            // 1, not 0: a piped `core_pattern` ignores the limit but for 1, at which the kernel
+            // writes nothing.
+            limit!(libc::RLIMIT_CORE, 1, 1);
             let pid = libc::getpid().to_ne_bytes();
             if libc::write(pw, pid.as_ptr().cast(), pid.len()) != pid.len() as isize {
                 return Err(io::Error::last_os_error());
@@ -1034,11 +1072,7 @@ fn supervise(
         std::thread::sleep(SLICE);
     };
     live.kill_tree(matches!(stop, Some(Stop::Wall | Stop::Cancel)));
-    let survivors: Vec<String> = live
-        .survivors()
-        .iter()
-        .map(|pid| format!("process {pid} is still running or cannot be read"))
-        .collect();
+    let survivors: Vec<String> = live.survivors().into_iter().map(still_running).collect();
     let termination = match stop {
         None => {
             // The tree is dead: open what the child shut so the walks below can read it.
@@ -1264,5 +1298,44 @@ mod tests {
         swarm.scan().unwrap();
         assert_eq!(swarm.unreadable, Some(4_000_000));
         assert_eq!(swarm.tracked.len(), 1);
+    }
+
+    /// DEC-046: a stray that the last sweep cannot end is named, not dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stray_that_survives_the_sweep_is_reported() {
+        const NAME: &str = "local::tests::a_stray_that_survives_the_sweep_is_reported";
+        if std::env::var_os(CASE).is_none() {
+            reexec(NAME, None);
+            return;
+        }
+        // A record that stays, of a pid no process can have: what a kill that does not take
+        // looks like.
+        struct Stray(PathBuf);
+        impl RunObserver for Stray {
+            fn on_root(&self, pid: u32, _: u64, _: u32) -> io::Result<()> {
+                let fake = self.0.join("fake");
+                std::fs::create_dir_all(fake.join("4200000"))?;
+                let me = std::process::id();
+                let record = format!(
+                    "4200000 (stray) S {me} 1 1 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 999999999999 0 0\n"
+                );
+                std::fs::write(fake.join("4200000/stat"), record)?;
+                std::os::unix::fs::symlink(format!("/proc/{pid}"), fake.join(pid.to_string()))?;
+                std::os::unix::fs::symlink(&fake, self.0.join("next"))?;
+                std::fs::rename(self.0.join("next"), self.0.join("proc"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/proc", dir.path().join("proc")).unwrap();
+        let ctx = Context {
+            proc_root: dir.path().join("proc"),
+            observer: Some(std::sync::Arc::new(Stray(dir.path().into()))),
+            ..Context::default()
+        };
+        let done = run(&plan(&["/bin/sh", "-c", "sleep 0.3"]), &ctx);
+        let risks = &done.execution.residual_risks;
+        let left = "left behind: process 4200000 ";
+        assert!(risks.iter().any(|r| r.starts_with(left)), "{risks:?}");
     }
 }
