@@ -374,7 +374,12 @@ pub fn read_worktree_from(
             // A non-UTF-8 name is never opened, so `read_disk` cannot tell that it is absent.
             let unread = skipped
                 && std::str::from_utf8(&path).is_err()
-                && git.dir().join(name).symlink_metadata().is_err();
+                && git.dir().join(name).symlink_metadata().is_err_and(|e| {
+                    matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    )
+                });
             match read_disk(git, &path, mode).filter(|_| !unread) {
                 Some((e, pointer)) => {
                     if pointer {
@@ -527,8 +532,23 @@ mod tests {
         let dir = tmp.path();
         git(dir, &["init", "-q", "-b", "main"]);
         fs::write(dir.join(std::ffi::OsStr::from_bytes(b"b\xffd")), "bytes\n").unwrap();
+        let sealed = dir.join("sealed");
+        fs::create_dir(&sealed).unwrap();
+        let absent = std::ffi::OsStr::from_bytes(b"a\xffbsent");
+        let unsearchable = Path::new("sealed").join(std::ffi::OsStr::from_bytes(b"c\xffd"));
+        fs::write(dir.join(absent), "sparse\n").unwrap();
+        fs::write(dir.join(&unsearchable), "indexed\n").unwrap();
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", "x"]);
+        for path in [absent, unsearchable.as_os_str()] {
+            let status = plain_git(dir)
+                .args(["update-index", "--skip-worktree"])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fs::remove_file(dir.join(absent)).unwrap();
         let git = Git::new(&dir.canonicalize().unwrap()).unwrap();
         let tree = read_tree(&git, "HEAD").unwrap();
         let e = tree.get("b\\xffd").unwrap();
@@ -540,5 +560,22 @@ mod tests {
             Err(IncompleteReason::NonUtf8Path),
             "disk bytes of a non-UTF-8 path are not read"
         );
+        assert_eq!(digest_of(&disk, "a\\xffbsent"), file_digest(b"sparse\n"));
+
+        // Not being able to look is not absence: the index entry must not stand in.
+        let mode = |bits| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o000);
+        let root = fs::read_dir(&sealed).is_ok();
+        let disk = read_worktree(&git, false);
+        mode(0o755);
+        if !root {
+            assert_eq!(
+                disk.unwrap().get("sealed/c\\xffd").unwrap().content,
+                Err(IncompleteReason::NonUtf8Path)
+            );
+        }
     }
 }

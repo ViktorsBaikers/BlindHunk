@@ -273,6 +273,84 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
 /// INV-005: a cached observation holds no URL userinfo. Only pytest can put a string into an
 /// assertion, and only the library runs pytest on a directory (`--fixture-dir` is native-only).
 #[cfg(unix)]
+/// The forms in which userinfo can reach a failure message without `redact_url` rewriting it.
+#[test]
+fn unrewritten_userinfo_forms_are_never_cached() {
+    support::temp_home();
+    use blindhunk_cli::demo::{self, Options, StageKind};
+    use blindhunk_cli::fixture::FixtureSource;
+    use blindhunk_core::report::RuntimeKind;
+    // No scheme, JSON-escaped slashes, and cut off before the `@`: one per suite.
+    let forms = [
+        (
+            "old",
+            "//u:synthetic-pw-noscheme@h",
+            "synthetic-pw-noscheme",
+        ),
+        (
+            "candidate",
+            "https:\\\\/\\\\/u:synthetic-pw-escaped@h",
+            "synthetic-pw-escaped",
+        ),
+        (
+            "restored",
+            "https://deploy:synthetic-pw-cut...",
+            "synthetic-pw-cut",
+        ),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path().join("copy");
+    let from = repo_root().join("fixtures/retry/python");
+    fs::create_dir(&copy).unwrap();
+    for entry in fs::read_dir(&from).unwrap() {
+        let entry = entry.unwrap();
+        let (name, path) = (entry.file_name(), entry.path());
+        if name == ".venv" {
+            continue;
+        } else if path.is_dir() {
+            copy_tree(&path, &copy.join(name));
+        } else {
+            fs::copy(path, copy.join(name)).unwrap();
+        }
+    }
+    for (suite, url, _) in forms {
+        let file = copy.join(format!("suites/{suite}/test_retries.py"));
+        let mut text = fs::read_to_string(&file).unwrap();
+        text.push_str(&format!(
+            "\n\ndef test_url():\n    assert str(retries(0)) == \"{url}\"\n"
+        ));
+        fs::write(&file, text).unwrap();
+    }
+    let opts = Options {
+        runtime: RuntimeKind::PythonPytest,
+        stages: StageKind::ALL.to_vec(),
+        variant: "standard".into(),
+    };
+    let run = || demo::run_in(&opts, &FixtureSource::directory(&copy).unwrap()).unwrap();
+    run();
+    let second = run();
+    for (suite, _, password) in forms {
+        for production in ["base", "candidate", "corrected"] {
+            let cell = format!("demo-cell:{suite}@{production}");
+            let reason = components(&second)[cell.as_str()].1.clone();
+            assert_eq!(reason.as_deref(), Some("url_userinfo"), "{cell}");
+        }
+        let home = PathBuf::from(std::env::var_os("BLINDHUNK_HOME").unwrap());
+        let mut files = Vec::new();
+        files_under(&home, &mut files);
+        for file in files {
+            let bytes = fs::read(&file).unwrap();
+            assert!(
+                !bytes
+                    .windows(password.len())
+                    .any(|w| w == password.as_bytes()),
+                "{} holds {password}",
+                file.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn cached_observation_stores_no_url_userinfo() {
     support::temp_home();

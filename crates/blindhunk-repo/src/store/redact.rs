@@ -95,6 +95,30 @@ pub fn redact_json(v: &mut serde_json::Value) {
     }
 }
 
+/// Whether any string or key may carry URL userinfo, also in the forms `redact_url` does not
+/// rewrite: without a scheme, with escaped slashes, or cut off before the `@`.
+pub fn may_hold_userinfo(v: &serde_json::Value) -> bool {
+    fn text(s: &str) -> bool {
+        // Escaping only adds backslashes.
+        s.replace('\\', "").split("//").skip(1).any(|tail| {
+            let authority = tail
+                .split(|c: char| c == '/' || c.is_whitespace())
+                .next()
+                .unwrap_or_default();
+            authority.rfind('@').is_some_and(|at| at > 0)
+                || authority
+                    .split_once(':')
+                    .is_some_and(|(_, rest)| rest.contains("...") || rest.contains('\u{2026}'))
+        })
+    }
+    match v {
+        serde_json::Value::String(s) => text(s),
+        serde_json::Value::Array(a) => a.iter().any(may_hold_userinfo),
+        serde_json::Value::Object(o) => o.iter().any(|(k, v)| text(k) || may_hold_userinfo(v)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

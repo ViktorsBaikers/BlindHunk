@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use blindhunk_repo::classify::Class;
-use blindhunk_repo::git::Git;
+use blindhunk_repo::git::{Git, GitError};
 use blindhunk_repo::record::{ComparisonReason, SelectionMode, SnapshotRecord};
 use blindhunk_repo::snapshot::{self, Query, Refusal, Selection, SnapshotError};
 use blindhunk_repo::store::{Location, Store, StoreError};
@@ -17,6 +17,16 @@ use crate::render::{cell, write_report};
 
 impl From<Refusal> for CliError {
     fn from(r: Refusal) -> Self {
+        let remedy = match &r {
+            Refusal::DamagedHead => Some(
+                "run `git fsck` in the repository and repair the HEAD file or the branch ref it names, then rerun `blindhunk snapshot`",
+            ),
+            // The list it names is empty: say what fills it.
+            Refusal::UnknownTaskStart { known, .. } if known.is_empty() => Some(
+                "no task start was captured here, so `details.task_start_ids` is empty: run `blindhunk snapshot --capture-task-start`, then use the ID it prints",
+            ),
+            _ => None,
+        };
         let (code, details) = match &r {
             Refusal::Conflicting(a, b) => (
                 ErrorCode::ConflictingArguments,
@@ -26,6 +36,10 @@ impl From<Refusal> for CliError {
             Refusal::InvalidRevision(rev) => {
                 (ErrorCode::InvalidRevision, Some(json!({"revision": rev})))
             }
+            Refusal::DamagedHead => (
+                ErrorCode::InvalidRevision,
+                Some(json!({"revision": "HEAD"})),
+            ),
             Refusal::MissingMergeBase { base, head } => (
                 ErrorCode::MissingMergeBase,
                 Some(json!({"base": base, "head": head})),
@@ -40,6 +54,7 @@ impl From<Refusal> for CliError {
         };
         Self {
             details,
+            remedy,
             ..Self::new(code, r.to_string())
         }
     }
@@ -59,10 +74,31 @@ impl From<SnapshotError> for CliError {
     fn from(e: SnapshotError) -> Self {
         match e {
             SnapshotError::Io { .. } => Self::new(ErrorCode::IoError, e.to_string()),
-            SnapshotError::Git(_) => Self::new(ErrorCode::GitFailed, e.to_string()),
+            SnapshotError::Git(ref git) => Self {
+                remedy: git_remedy(git),
+                ..Self::new(ErrorCode::GitFailed, e.to_string())
+            },
             SnapshotError::Refused(r) => r.into(),
             SnapshotError::Store(e) => e.into(),
         }
+    }
+}
+
+/// The remedy of a Git failure with a cause of its own; a missing or old git, and any other
+/// failure, takes the general one.
+fn git_remedy(e: &GitError) -> Option<&'static str> {
+    match e {
+        GitError::UnusableDotGit { .. } => Some(
+            "repair or remove the `.git` named in the message (use a newer git if it does not know the repository format), then rerun `blindhunk snapshot`",
+        ),
+        GitError::ForeignWorkTree(_) => Some(
+            "unset `core.worktree` (`git config --unset core.worktree`) in that repository, then rerun `blindhunk snapshot`",
+        ),
+        // Only Git's own message tells this cause.
+        GitError::Failed { stderr, .. } if stderr.contains("detected dubious ownership") => Some(
+            "run blindhunk as the owner of the checkout, or give the checkout to the user who runs it; blindhunk does not read `safe.directory`",
+        ),
+        _ => None,
     }
 }
 

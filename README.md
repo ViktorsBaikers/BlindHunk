@@ -95,15 +95,21 @@ Options that exclude each other exit 3 `conflicting_arguments`. Outside a Git wo
 without git 2.44 or newer they exit 3 `git_failed` with a message that names the selection.
 
 A skip-worktree file that is on disk is read from disk; its index entry counts only when the file is absent. Parents
-come from the commit objects only: grafts and the commit graph are ignored. HEAD counts as unborn only when the branch
-it names does not exist; a damaged HEAD or branch file, or one that names a missing or unreadable commit, exits 3
-`invalid_revision`. A branch that Git itself reports as missing after damage (an emptied `packed-refs`, a symbolic
-branch that points at a missing one) reads as unborn. The work tree root
-must be the directory that holds the `.git` entry found by
-walking up from PATH, so a `core.worktree` that points elsewhere exits 3 `git_failed`; submodules and linked
-worktrees work. A `.git` file, a `commondir` file or an alternates list may name a repository elsewhere, as linked
-worktrees and separate git directories do: the base side and the root ID then come from that repository, while the
-files still come from the requested tree.
+come from the commit objects only: grafts and the commit graph are ignored. In a shallow clone a selection whose
+parent or merge base cannot be proven from the history at hand exits 3 `shallow_history`. `core.ignoreCase` has no
+effect where the file system tells case apart.
+
+HEAD counts as unborn only when the branch it names does not exist; a branch ref that is damaged, or that names a
+missing or unreadable commit, exits 3 `invalid_revision`.
+
+The repository is the one of the `.git` entry found by walking up from PATH (an empty `.git` directory is skipped, as
+git skips it). One that git does not accept as a work tree (a missing or damaged `HEAD` file, no `objects` or `refs`,
+`core.bare`, a `.git` file whose target is gone) exits 3 `git_failed` and is never listed as a plain directory. A
+`core.worktree` that points elsewhere exits 3 `git_failed` too; submodules and linked worktrees work. A `.git` file or
+a `commondir` file may name a repository elsewhere, as linked worktrees and separate git directories do: the base side
+and the root ID then come from that repository, while the files still come from the requested tree. An alternates list
+supplies objects only. The other accepted limits are listed in
+[docs/snapshot-record.md](docs/snapshot-record.md#accepted-limits).
 
 blindhunk does not read the user's or the system's git configuration, so a `safe.directory` set there has no effect:
 a checkout owned by another user exits 3 `git_failed` with Git's `dubious ownership` message. Run blindhunk as the
@@ -172,7 +178,7 @@ bytes of that file and `.git/index` stay the same.)
 
 `demo --fixture-dir` stores each executed cell that passed or failed and reuses it while its inputs are unchanged; the
 text report says how many cells were reused and executed, and when the cache was unavailable. A cell whose result holds a URL with a
-user name or password is not stored: it runs again each time, with reason `url_userinfo`. From the command line only native runs
+user name or password (also without a scheme, with escaped slashes or cut off before the `@`) is not stored: it runs again each time, with reason `url_userinfo`. From the command line only native runs
 use the cache. For pytest and Vitest the cache identity lists installed packages by name and version (Vitest: the lock
 file), so a package edited without a version change is not noticed.
 

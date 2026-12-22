@@ -38,9 +38,17 @@ pub enum Refusal {
     Conflicting(&'static str, &'static str),
     InvalidArgument(String),
     InvalidRevision(String),
-    MissingMergeBase { base: String, head: String },
+    /// `HEAD` names no commit although its branch is not unborn.
+    DamagedHead,
+    MissingMergeBase {
+        base: String,
+        head: String,
+    },
     ShallowHistory(String),
-    UnknownTaskStart { id: String, known: Vec<String> },
+    UnknownTaskStart {
+        id: String,
+        known: Vec<String>,
+    },
 }
 
 impl fmt::Display for Refusal {
@@ -49,6 +57,9 @@ impl fmt::Display for Refusal {
             Self::Conflicting(a, b) => write!(f, "{a} cannot be combined with {b}"),
             Self::InvalidArgument(m) => f.write_str(m),
             Self::InvalidRevision(r) => write!(f, "`{r}` does not name a commit"),
+            Self::DamagedHead => f.write_str(
+                "`HEAD` does not name a commit: it, its branch or the commit it names is damaged",
+            ),
             Self::MissingMergeBase { base, head } => {
                 write!(f, "`{base}` and `{head}` have no merge base")
             }

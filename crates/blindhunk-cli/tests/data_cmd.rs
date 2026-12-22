@@ -723,6 +723,11 @@ fn purge_never_deletes_unmarked_directories() {
     let kept = e["details"]["kept"].to_string();
     assert!(kept.contains(root_dir.to_str().unwrap()), "kept: {kept}");
     assert!(kept.contains("data/roots"), "kept: {kept}");
+    let message = e["message"].as_str().unwrap();
+    assert!(
+        message.contains("rerun `blindhunk data purge --all --yes`"),
+        "{message}"
+    );
     assert_eq!(
         fs::read(outside.join("history.sqlite")).unwrap(),
         b"outside db"
@@ -1300,6 +1305,19 @@ fn export_rekeys_run_proof_digests_and_the_keys_derived_from_them() {
                 unkeyed.push(identity.to_owned());
             }
         }
+        for tuples in [
+            &proof["matched"],
+            &proof["key_material"]["matched"],
+            &proof["key_material"]["unknown"],
+        ] {
+            let tuples = tuples.as_array().unwrap();
+            assert!(!tuples.is_empty(), "{c}");
+            unkeyed.extend(
+                tuples
+                    .iter()
+                    .map(|t| t["digest"].as_str().unwrap().to_owned()),
+            );
+        }
     }
 
     let target = w.out("archive.json");
@@ -1334,5 +1352,48 @@ fn export_rekeys_run_proof_digests_and_the_keys_derived_from_them() {
         let env = unknown.iter().find(|t| t["path"] == ".env").unwrap();
         assert_eq!(env["digest"], keyed.as_str(), "{c}");
         assert_eq!(c["key"], c["proof"]["key"]);
+    }
+}
+
+/// The demo's cells declare no policy or requirements input, so those two identities are recorded
+/// here by hand.
+#[test]
+fn export_rekeys_policy_and_requirements_identities() {
+    let w = World::new();
+    let app = w.demo("app");
+    let root = w.root_of(&app);
+    let db = w.history_db(&root);
+    let identities = [
+        blake3::hash(b"policy").to_hex().to_string(),
+        blake3::hash(b"requirements").to_hex().to_string(),
+    ];
+    let [policy, requirements] = &identities;
+    w.store()
+        .history(&root, &meta(&db, "root_alias"), &app)
+        .unwrap()
+        .record_run(RunManifest {
+            run_id: "BH-RUN-identities".into(),
+            worktree_id: "BH-WT-x".into(),
+            session: "BH-SESSION-x".into(),
+            command: "demo".into(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            argv: Vec::new(),
+            env: Vec::new(),
+            components: vec![serde_json::json!({"proof": {"key_material":
+                {"policy": policy, "requirements": requirements}}})],
+        })
+        .unwrap();
+    let target = w.out("archive.json");
+    w.json(&[
+        "data",
+        "export",
+        "--output",
+        target.to_str().unwrap(),
+        "--json",
+    ]);
+    let raw = fs::read(&target).unwrap();
+    assert!(contains(&raw, b"BH-RUN-identities"));
+    for identity in &identities {
+        assert!(!contains(&raw, identity.as_bytes()), "{identity}");
     }
 }

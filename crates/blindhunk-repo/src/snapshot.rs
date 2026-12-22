@@ -1,7 +1,7 @@
 //! Snapshot resolution: plain directories, and a Git work tree or index against HEAD.
 
 use crate::classify::classify;
-use crate::git::{Git, GitError, junk_head};
+use crate::git::{Git, GitError};
 use crate::identity::{self, Content, FileEntry, root_id, worktree_id};
 use crate::record::{
     CLASSIFICATION_VERSION, Comparison, ComparisonReason, ComparisonStatus, Dirty, Entry,
@@ -286,19 +286,32 @@ fn rev_ref(git: &Git, spec: &str) -> Result<RevisionRef, SnapshotError> {
 /// Longest `shallow` list read; one line per cut-off commit.
 const MAX_SHALLOW_BYTES: u64 = 16 * 1024 * 1024;
 
-/// A shallow clone's tip lists its cut-off commits in `<common>/shallow`; such a commit has
-/// parents that are missing, not none. An unreadable file counts as a boundary: refuse, never
-/// pretend a root.
-fn is_shallow_boundary(git: &Git, common: &Path, commit: &str) -> Result<bool, SnapshotError> {
-    if !git.is_shallow()? {
-        return Ok(false);
-    }
+/// Whether a shallow clone's answer `base` for the merge base of `a` and `b` can be trusted: none
+/// of their commits above it is a shallow boundary, behind which a better base could hide.
+/// `shallow` is read as Git reads it, by the object ID that leads each line; unreadable or over
+/// the limit counts as not certain.
+fn merge_base_is_certain(
+    git: &Git,
+    common: &Path,
+    a: &str,
+    b: &str,
+    base: &str,
+) -> Result<bool, SnapshotError> {
     let mut list = Vec::new();
     let read = File::open(common.join("shallow"))
         .and_then(|f| f.take(MAX_SHALLOW_BYTES + 1).read_to_end(&mut list));
-    Ok(read.is_err()
-        || list.len() as u64 > MAX_SHALLOW_BYTES
-        || list.split(|b| *b == b'\n').any(|l| l == commit.as_bytes()))
+    if read.is_err() || list.len() as u64 > MAX_SHALLOW_BYTES {
+        return Ok(false);
+    }
+    // Git reads with `fgets` into 1024 bytes: a longer line holds further entries.
+    let cut: HashSet<Vec<u8>> = list
+        .split(|byte| *byte == b'\n')
+        .flat_map(|line| line.chunks(1023))
+        .filter_map(|line| line.get(..base.len()))
+        .map(<[u8]>::to_ascii_lowercase)
+        .collect();
+    let above = git.commits_outside(a, b, base)?;
+    Ok(!above.iter().any(|commit| cut.contains(commit.as_bytes())))
 }
 
 /// The two sides to compare and how the record names them.
@@ -389,7 +402,11 @@ fn plan(
     if let Some(spec) = &q.commit {
         let head = rev_ref(git, spec)?;
         let parent = git.first_parent(&head.commit)?;
-        if parent.is_none() && is_shallow_boundary(git, common, &head.commit)? {
+        // A shallow clone names the parents it was cut off from, without holding them.
+        if let Some(parent) = &parent
+            && git.is_shallow()?
+            && git.rev_parse_commit(parent)?.is_none()
+        {
             return Err(Refusal::ShallowHistory(spec.clone()).into());
         }
         return Ok(Plan {
@@ -469,6 +486,11 @@ fn plan(
             }
             .into());
         };
+        if git.is_shallow()?
+            && !merge_base_is_certain(git, common, &base_ref.commit, &other, &commit)?
+        {
+            return Err(Refusal::ShallowHistory(spec.clone()).into());
+        }
         base_ref = RevisionRef {
             spec: format!("merge-base({spec},{other_spec})"),
             commit,
@@ -505,11 +527,8 @@ fn git_snapshot(
         Err(GitError::Unavailable) => return Ok(Err(ComparisonReason::GitUnavailable)),
         git => git?,
     };
-    if junk_head(dir)? {
-        return Err(Refusal::InvalidRevision("HEAD".into()).into());
-    }
     let top = match git.toplevel() {
-        Ok(Some(top)) => canonical(&top)?,
+        Ok(Some(top)) => top,
         Ok(None) => return Ok(Err(ComparisonReason::NotAGitRepository)),
         Err(GitError::Unavailable) => return Ok(Err(ComparisonReason::GitUnavailable)),
         Err(e) => return Err(e.into()),
@@ -534,9 +553,11 @@ fn git_snapshot(
     };
     let head_commit = match git.rev_parse_commit("HEAD") {
         Ok(Some(commit)) => Some(commit),
+        // A time-out, no spawn or a broken protocol says nothing about the revision.
+        Err(e) if !matches!(e, GitError::Failed { .. }) => return Err(e.into()),
         // Unborn only when the branch does not exist: never an empty base for a damaged HEAD.
         _ if git.head_is_unborn()? => None,
-        _ => return Err(Refusal::InvalidRevision("HEAD".into()).into()),
+        _ => return Err(Refusal::DamagedHead.into()),
     };
     let head_tree = match &head_commit {
         Some(commit) => side::read_tree(&git, commit)?,

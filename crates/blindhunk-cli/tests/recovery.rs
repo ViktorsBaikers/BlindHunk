@@ -455,6 +455,8 @@ fn sigkill_mid_run_isolated_recovers_on_next_start() {
             break;
         }
         assert!(docker_stalled(&stderr), "nothing recovered: {stderr}");
+        // Shown with the test output, so a Docker that is often this slow is seen.
+        eprintln!("tolerated Docker stall: {stderr}");
     }
     assert_eq!(recovered, 1);
     assert_eq!(work_dirs(&sandbox.tmp), [bystander.as_path()]);

@@ -4,11 +4,11 @@ mod support;
 
 use std::fs;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 use support::{
-    GitRepo, armed_dirty_repo, ok_json_env, pairs, rows, run_blindhunk_env, tree_manifest,
+    GitRepo, armed_dirty_repo, ok_json_env, pairs, rows, run_blindhunk_env, stub_git, tree_manifest,
 };
 
 /// `BH-TASK-` followed by 16 lowercase hex digits.
@@ -775,8 +775,15 @@ fn a_head_naming_a_missing_or_unreadable_commit_is_not_unborn() {
         let home = tempfile::tempdir().unwrap();
         for args in [&[][..], &["--staged"][..]] {
             let e = refused(args, &r.dir, home.path());
-            assert_eq!(e["code"], "invalid_revision", "{name} {args:?}: {e}");
-            assert_eq!(e["details"]["revision"], "HEAD", "{name}: {e}");
+            // DEC-032.2: a damaged `HEAD` file makes the `.git` unusable, not the revision.
+            if damaged == Some(".git/HEAD") {
+                assert_eq!(e["code"], "git_failed", "{name} {args:?}: {e}");
+                assert!(remedy_of(&e).contains("repair or remove the `.git`"), "{e}");
+            } else {
+                assert_eq!(e["code"], "invalid_revision", "{name} {args:?}: {e}");
+                assert_eq!(e["details"]["revision"], "HEAD", "{name}: {e}");
+                assert!(remedy_of(&e).contains("git fsck"), "{name}: {e}");
+            }
         }
     }
 
@@ -788,5 +795,199 @@ fn a_head_naming_a_missing_or_unreadable_commit_is_not_unborn() {
     fs::write(r.path(".git/worktrees/linked/HEAD"), "junk\n").unwrap();
     let home = tempfile::tempdir().unwrap();
     let e = refused(&[], &r.tmp.path().join("linked"), home.path());
-    assert_eq!(e["code"], "invalid_revision", "{e}");
+    assert_eq!(e["code"], "git_failed", "{e}");
+}
+
+#[test]
+fn a_detached_head_is_compared_like_any_other() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    let head = r.commit_all("base");
+    r.git(&["checkout", "-q", "--detach"]);
+    r.write("a.txt", "b\n");
+    r.git(&["add", "a.txt"]);
+    let home = tempfile::tempdir().unwrap();
+    for args in [&[][..], &["--staged"][..]] {
+        let v = ok_json_env(args, &r.dir, home.path());
+        assert_eq!(v["selection"]["base"]["commit"], head.as_str(), "{v}");
+        assert_eq!(pairs(&v, "path", "status"), rows(&[("a.txt", "modified")]));
+    }
+}
+
+#[test]
+fn a_branch_below_an_existing_branch_is_unborn() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    // The loose ref `main` leaves no room for `main/x`: the lookup fails instead of finding nothing.
+    r.git(&["switch", "-q", "--orphan", "main/x"]);
+    let home = tempfile::tempdir().unwrap();
+    let v = ok_json_env(&[], &r.dir, home.path());
+    assert!(v["selection"]["base"].is_null(), "{v}");
+}
+
+#[test]
+fn a_git_that_cannot_answer_about_head_is_not_a_damaged_head() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    // A protocol error on the one `HEAD` lookup, everything else answered by Git.
+    let stub = stub_git(&format!(
+        "case \"$*\" in *'HEAD^{{commit}}'*) printf '\\377'; exit 0;; esac\nexec {} \"$@\"",
+        real.trim()
+    ));
+    let home = tempfile::tempdir().unwrap();
+    let out = run_blindhunk_env(
+        &["snapshot", "--json"],
+        &r.dir,
+        &[("BLINDHUNK_HOME", home.path()), ("PATH", stub.path())],
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(e["error"]["code"], "git_failed", "{e}");
+}
+
+/// `R0 - R - X - B` on `main`; `X - P1 - P2 - P3` and `R - S` merged into `feat`, which is checked
+/// out. The merge base is `X`; a clone of depth 3 holds `R` but not the way from `feat` to `X`.
+fn two_paths() -> (GitRepo, String) {
+    let r = GitRepo::new();
+    let n = |name: &str| {
+        r.write(name, "x\n");
+        r.commit_all(name)
+    };
+    // History below `r`, so the deeper clone is still shallow.
+    n("q0");
+    n("q1");
+    n("r0");
+    n("r");
+    r.git(&["branch", "old"]);
+    let x = n("x");
+    r.git(&["branch", "long"]);
+    n("b");
+    r.git(&["checkout", "-q", "long"]);
+    for name in ["p1", "p2", "p3"] {
+        n(name);
+    }
+    r.git(&["checkout", "-q", "old"]);
+    n("s");
+    r.git(&["checkout", "-q", "-b", "feat", "long"]);
+    r.git(&["merge", "-q", "--no-ff", "-m", "h", "old"]);
+    (r, x)
+}
+
+fn clone_of(r: &GitRepo, to: &Path, extra: &[&str]) {
+    let out = r
+        .command()
+        .args(["clone", "-q"])
+        .args(extra)
+        .arg(format!("file://{}", r.dir.display()))
+        .arg(to)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn a_shallow_clone_answers_a_merge_base_only_when_it_is_certain() {
+    let (r, x) = two_paths();
+    let home = tempfile::tempdir().unwrap();
+    let args = ["--base", "origin/main", "--merge-base"];
+    let clone = |name: &str, extra: &[&str]| {
+        let to = r.tmp.path().join(name);
+        clone_of(&r, &to, extra);
+        to
+    };
+    let cut = clone("cut", &["--depth", "3", "--no-single-branch"]);
+    let e = refused(&args, &cut, home.path());
+    assert_eq!(e["code"], "shallow_history", "{e}");
+    // Git reads the list in pieces of 1023 bytes, each one an entry, newline or not.
+    let shallow = cut.join(".git/shallow");
+    let list = fs::read_to_string(&shallow).unwrap();
+    let line: String = ["1".repeat(40).as_str()]
+        .into_iter()
+        .chain(list.lines())
+        .map(|id| format!("{id:<1023}"))
+        .collect();
+    fs::write(&shallow, line.trim_end().to_owned() + "\n").unwrap();
+    let e = refused(&args, &cut, home.path());
+    assert_eq!(e["code"], "shallow_history", "{e}");
+    for (name, extra) in [
+        ("deep", &["--depth", "5", "--no-single-branch"][..]),
+        ("full", &[][..]),
+    ] {
+        let v = ok_json_env(&args, &clone(name, extra), home.path());
+        assert_eq!(v["selection"]["base"]["commit"], x, "{name}: {v}");
+    }
+
+    // The deeper clone answered although it is shallow.
+    // A list too long to read leaves no answer certain. Git reads only the leading ID of a line.
+    let deep = r.tmp.path().join("deep");
+    let shallow = deep.join(".git/shallow");
+    let mut list = fs::read(&shallow).unwrap();
+    let boundary = list[..41].to_vec();
+    list.extend(
+        boundary
+            .iter()
+            .cycle()
+            .take(41 * (16 * 1024 * 1024 / 41 + 1)),
+    );
+    fs::write(&shallow, list).unwrap();
+    let e = refused(&args, &deep, home.path());
+    assert_eq!(e["code"], "shallow_history", "{e}");
+}
+
+#[test]
+fn branches_fetched_at_different_depths_get_no_false_merge_base() {
+    let r = GitRepo::new();
+    let n = |name: &str| {
+        r.write(name, "x\n");
+        r.commit_all(name)
+    };
+    n("r");
+    n("b");
+    r.git(&["checkout", "-q", "-b", "p"]);
+    n("p");
+    r.git(&["checkout", "-q", "main"]);
+    n("y");
+    let tree = r.git(&["rev-parse", "p^{tree}"]);
+    let x = r.git(&["commit-tree", "-p", "p", "-p", "main~2", "-m", "x", &tree]);
+    r.git(&["branch", "x", &x]);
+    let clone = r.tmp.path().join("clone");
+    clone_of(&r, &clone, &["--depth", "3", "-b", "main"]);
+    let fetch = r
+        .command()
+        .current_dir(&clone)
+        .args(["fetch", "-q", "--depth", "2", "origin", "x:x"])
+        .output()
+        .unwrap();
+    assert!(fetch.status.success(), "{fetch:?}");
+    let home = tempfile::tempdir().unwrap();
+    let e = refused(&["--base", "x", "--merge-base"], &clone, home.path());
+    assert_eq!(e["code"], "shallow_history", "{e}");
+}
+
+/// `shallow` is the repository's own file: it cannot turn a commit into a root.
+#[test]
+fn a_shallow_list_does_not_hide_a_parent_the_repository_holds() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    let parent = r.commit_all("base");
+    r.write("b.txt", "b\n");
+    let head = r.commit_all("next");
+    let home = tempfile::tempdir().unwrap();
+    for line in [
+        format!("{head} junk\n"),
+        format!("{head}\r\n"),
+        format!("{}\n", head.to_uppercase()),
+    ] {
+        fs::write(r.path(".git/shallow"), &line).unwrap();
+        let v = ok_json_env(&["--commit", "HEAD"], &r.dir, home.path());
+        assert_eq!(v["selection"]["base"]["commit"], parent, "{line:?}: {v}");
+        assert_eq!(pairs(&v, "path", "status"), rows(&[("b.txt", "added")]));
+    }
 }

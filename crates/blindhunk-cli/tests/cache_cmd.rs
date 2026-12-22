@@ -894,6 +894,10 @@ fn text_errors_print_the_candidate_ids() {
     let unknown = ["--task-start", "BH-TASK-nope"];
     let none = String::from_utf8(snapshot(&unknown).stderr).unwrap();
     assert!(none.contains("\ndetails.task_start_ids: none\n"), "{none}");
+    assert!(
+        none.contains("`blindhunk snapshot --capture-task-start`"),
+        "{none}"
+    );
     let captured = snapshot(&["--capture-task-start", "--json"]);
     let captured: Value = serde_json::from_slice(&captured.stdout).unwrap();
     let id = captured["selection"]["task_start_id"].as_str().unwrap();

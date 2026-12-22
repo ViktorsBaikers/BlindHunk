@@ -35,6 +35,11 @@ pub enum GitError {
     NeededBy(&'static str),
     /// The work tree Git reports is not the directory whose `.git` entry led to the repository.
     ForeignWorkTree(PathBuf),
+    /// Git does not accept this `.git` entry as a work tree's repository.
+    UnusableDotGit {
+        path: PathBuf,
+        why: String,
+    },
     TimedOut(String),
     /// Output that does not follow the documented plumbing format.
     Protocol(String),
@@ -59,6 +64,9 @@ impl fmt::Display for GitError {
                  entry of the requested path; check `core.worktree` in the repository config",
                 top.display()
             ),
+            Self::UnusableDotGit { path, why } => {
+                write!(f, "git does not accept `{}`: {why}", path.display())
+            }
             Self::TimedOut(args) => write!(f, "git timed out after 120 s: {args}"),
             Self::Protocol(why) => write!(f, "git protocol error: {why}"),
             Self::Failed { args, code, stderr } => {
@@ -296,7 +304,7 @@ fn merge_base_args(a: &str, b: &str) -> Vec<String> {
 }
 
 fn first_parent_args(commit: &str) -> Vec<String> {
-    args_with_revisions(&["rev-list", "--max-count=1", "--parents"], &[commit])
+    args_with_revisions(&["cat-file", "commit"], &[commit])
 }
 
 fn ls_tree_args(tree_ish: &str) -> Vec<String> {
@@ -312,6 +320,41 @@ pub struct Git {
     program: OsString,
     /// The `PATH` handed to git: the trusted entries only.
     path: OsString,
+    /// Set by `toplevel`: what every later command is told to read.
+    checked: OnceLock<Checked>,
+}
+
+struct Checked {
+    git_dir: PathBuf,
+    work_tree: PathBuf,
+    /// The work tree's file system tells names apart by case, whatever the config says.
+    case_sensitive: bool,
+}
+
+/// Whether `dir` has a `.git` entry that Git stops at: anything but an empty directory.
+fn holds_dot_git(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    match dot_git.symlink_metadata() {
+        Err(e) => !matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
+        Ok(_) => !fs::read_dir(&dot_git).is_ok_and(|mut entries| entries.next().is_none()),
+    }
+}
+
+/// Whether `.git` and `.GIT` in `work_tree` are different names to its file system.
+fn tells_case_apart(work_tree: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |name: &str| {
+        let meta = work_tree.join(name).symlink_metadata();
+        meta.map(|m| (m.dev(), m.ino()))
+    };
+    match (id(".git"), id(".GIT")) {
+        (Ok(a), Ok(b)) => a != b,
+        (Ok(_), Err(e)) => e.kind() == io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 /// Longest `.git`, `commondir` or `gitdir` file read: real ones hold one path line.
@@ -345,40 +388,6 @@ fn read_gitdir_file(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
         return Err(refuse("not a regular file of at most 4 KiB"));
     }
     Ok(Some(buf))
-}
-
-/// Whether the repository the first `.git` entry at or above `dir` names has a `HEAD` file that Git
-/// rejects. Git then calls it no repository at all, which must not pass for a plain directory.
-pub fn junk_head(dir: &Path) -> Result<bool, GitError> {
-    let Some(dot_git) = dir
-        .ancestors()
-        .map(|a| a.join(".git"))
-        .find(|g| g.symlink_metadata().is_ok())
-    else {
-        return Ok(false);
-    };
-    let git_dir = if dot_git.is_file() {
-        let text = read_gitdir_file(&dot_git)?.unwrap_or_default();
-        let Some(target) = text.strip_prefix(b"gitdir:") else {
-            return Ok(false);
-        };
-        dot_git.with_file_name(OsStr::from_bytes(target.trim_ascii()))
-    } else {
-        dot_git
-    };
-    let head = git_dir.join("HEAD");
-    // A missing or symlinked `HEAD` is Git's to judge.
-    if !head.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Ok(false);
-    }
-    let text = read_gitdir_file(&head)?.unwrap_or_default();
-    let names_ref = text
-        .strip_prefix(b"ref:")
-        .is_some_and(|r| r.trim_ascii_start().starts_with(b"refs/"));
-    let names_object = text
-        .get(..40)
-        .is_some_and(|oid| oid.iter().all(u8::is_ascii_hexdigit));
-    Ok(!names_ref && !names_object)
 }
 
 /// Where `.git` (a file) points: its `gitdir:` target, the common directory that holds, and that
@@ -549,6 +558,7 @@ impl Git {
             timeout: GIT_TIMEOUT,
             program: program.into(),
             path,
+            checked: OnceLock::new(),
         })
     }
 
@@ -585,6 +595,13 @@ impl Git {
             // Parents come from the commit objects only: no grafts, and no commit-graph below.
             ("GIT_GRAFT_FILE", "/dev/null"),
         ]);
+        if let Some(checked) = self.checked.get() {
+            cmd.env("GIT_DIR", &checked.git_dir)
+                .env("GIT_WORK_TREE", &checked.work_tree);
+            if checked.case_sensitive {
+                cmd.args(["-c", "core.ignoreCase=false"]);
+            }
+        }
         cmd.current_dir(&self.cwd)
             .args(["--no-pager", "-c", "core.fsmonitor=false"])
             // Defence in depth with the >= 2.44 gate: forbid every transport so a lazy fetch cannot
@@ -599,15 +616,19 @@ impl Git {
             .arg(format!("core.hooksPath={}", self.hooks_path().display()))
             .args(["-c", "core.untrackedCache=false"])
             .args(["-c", "core.commitGraph=false"])
+            .args(["-c", "advice.graftFileDeprecated=false"])
             .args(args);
         cmd
     }
 
     /// Buffered run; the caller inspects the exit status.
     fn run(&self, args: &[String], input: &[u8]) -> Result<Output, GitError> {
+        self.run_command(self.command(args), args, input)
+    }
+
+    fn run_command(&self, cmd: Command, args: &[String], input: &[u8]) -> Result<Output, GitError> {
         let what = args.join(" ");
-        let (stdout, status, stderr) =
-            supervise(self.command(args), input, self.timeout, read_capped, &what)?;
+        let (stdout, status, stderr) = supervise(cmd, input, self.timeout, read_capped, &what)?;
         Ok(Output {
             status,
             stdout,
@@ -642,32 +663,48 @@ impl Git {
         Ok(PathBuf::from(std::ffi::OsStr::from_bytes(line)))
     }
 
-    /// The work tree's top level, or `None` outside a Git work tree. Refused unless it is the
-    /// directory holding the `.git` entry found by walking up: the repository's own config
-    /// (`core.worktree`) can name any directory.
+    /// The work tree's top level, or `None` when no `.git` is at or above the directory. The
+    /// holder of that `.git` is found here, not by Git, and must be a work tree that Git accepts
+    /// under its ownership check, with that directory as the top level. Later commands are told
+    /// both paths, so nothing is discovered twice and `core.worktree` has no effect on them.
     pub fn toplevel(&self) -> Result<Option<PathBuf>, GitError> {
-        let args = ["rev-parse", "--show-toplevel"].map(String::from);
-        let out = self.run(&args, b"")?;
-        if out.status.success() {
-            let top = Self::path_line(&out.stdout)?;
-            let cwd = self.cwd.canonicalize().map_err(GitError::Io)?;
-            let holder = cwd
-                .ancestors()
-                .find(|a| a.join(".git").symlink_metadata().is_ok());
-            if !top
-                .canonicalize()
-                .is_ok_and(|real| holder == Some(real.as_path()))
-            {
-                return Err(GitError::ForeignWorkTree(top));
-            }
-            return Ok(Some(top));
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("not a git repository") || stderr.contains("must be run in a work tree")
-        {
+        let cwd = self.cwd.canonicalize().map_err(GitError::Io)?;
+        let Some(holder) = cwd.ancestors().find(|dir| holds_dot_git(dir)) else {
             return Ok(None);
+        };
+        let dot_git = holder.join(".git");
+        // Discovery from the holder, with nothing carried over from an earlier check.
+        let ask = |args: &[&str]| -> Result<PathBuf, GitError> {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let mut cmd = self.command(&args);
+            cmd.current_dir(holder)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE");
+            let out = self.run_command(cmd, &args, b"")?;
+            if out.status.success() {
+                return Self::path_line(&out.stdout);
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("detected dubious ownership") {
+                return Err(Self::failed(&args, &out));
+            }
+            Err(GitError::UnusableDotGit {
+                path: dot_git.clone(),
+                why: stderr.trim().to_owned(),
+            })
+        };
+        // What the holder's own `.git` names: Git would skip a broken one for an outer repository.
+        let git_dir = holder.join(ask(&["rev-parse", "--resolve-git-dir", ".git"])?);
+        let top = ask(&["rev-parse", "--show-toplevel"])?;
+        if !top.canonicalize().is_ok_and(|real| real == holder) {
+            return Err(GitError::ForeignWorkTree(top));
         }
-        Err(Self::failed(&args, &out))
+        let _ = self.checked.set(Checked {
+            git_dir,
+            work_tree: holder.to_owned(),
+            case_sensitive: tells_case_apart(holder),
+        });
+        Ok(Some(holder.to_owned()))
     }
 
     pub fn common_dir(&self) -> Result<PathBuf, GitError> {
@@ -702,9 +739,24 @@ impl Git {
             return Ok(false);
         }
         let branch = text(out.stdout.trim_ascii())?;
-        let args = args_with_revisions(&["show-ref", "--exists"], &[branch]);
-        // 2: no such ref; 0 and a failed lookup (1) both leave it unproven.
-        Ok(self.run(&args, b"")?.status.code() == Some(2))
+        let exists = |name: &str| -> Result<Option<i32>, GitError> {
+            let args = args_with_revisions(&["show-ref", "--exists"], &[name]);
+            Ok(self.run(&args, b"")?.status.code())
+        };
+        Ok(match exists(branch)? {
+            Some(2) => true,
+            Some(0) => false,
+            // The lookup failed. A ref in the place of a parent (`a` for `a/b`) explains it, and
+            // then this branch cannot exist.
+            _ => {
+                for (end, _) in branch.match_indices('/').skip(2) {
+                    if exists(&branch[..end])? == Some(0) {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+        })
     }
 
     pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>, GitError> {
@@ -717,10 +769,22 @@ impl Git {
         }
     }
 
-    /// The first parent of `commit`, `None` for a root commit.
+    /// The first parent the commit object of `commit` names, `None` for a root commit. Read from
+    /// the object, so nothing that rewrites history (grafts, commit-graph, `shallow`) applies.
     pub fn first_parent(&self, commit: &str) -> Result<Option<String>, GitError> {
         let out = self.ok(&first_parent_args(commit), b"")?;
-        Ok(text(&out)?.split_whitespace().nth(1).map(String::from))
+        out.split(|b| *b == b'\n')
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| line.strip_prefix(b"parent "))
+            .map(|parent| text(parent).map(String::from))
+            .transpose()
+    }
+
+    /// The commits reachable from `a` or `b` but not from `base`.
+    pub fn commits_outside(&self, a: &str, b: &str, base: &str) -> Result<Vec<String>, GitError> {
+        let base = format!("^{base}");
+        let out = self.ok(&args_with_revisions(&["rev-list"], &[a, b, &base]), b"")?;
+        Ok(text(&out)?.lines().map(String::from).collect())
     }
 
     /// Every blob and gitlink below `tree_ish`, in git's path order.

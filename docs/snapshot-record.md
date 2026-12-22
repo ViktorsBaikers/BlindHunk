@@ -56,9 +56,9 @@ or missing entries, never bytes from outside the root.
 
 `head` is `null` when the compared side is the index or the work tree. `task_start_id` is set for `task_start` mode and
 after `--capture-task-start`. `base` is also `null` on a branch with no commit yet: HEAD counts as unborn only when the
-branch it names does not exist. A damaged HEAD or branch file, or one that names a missing or unreadable commit, is
-refused with `invalid_revision`. A branch that Git itself reports as missing after damage (an emptied `packed-refs`, a
-symbolic branch that points at a missing one) reads as unborn.
+branch it names does not exist, or when a part of its name is already a ref (`main` for `main/x`). A branch ref that is
+damaged, or that names a missing or unreadable commit, is refused with `invalid_revision`. A time-out or a git that
+cannot be run or understood is `git_failed`.
 
 `entries` lists the changed paths only, with status `added`, `modified`, `deleted`, `renamed`, `copied` or
 `type_changed`. `old_path` is set for `renamed` and `copied`; `old_mode` and `old_digest` describe the base, `new_mode`
@@ -67,7 +67,10 @@ keeps their LFS and generated marks. A task start stores both marks, so a base r
 without them still loads.
 
 A file flagged skip-worktree is read from disk when it is there; its index entry counts only when it is absent. Parents
-come from the commit objects only: grafts and the commit graph are ignored.
+come from the commit objects only: grafts and the commit graph are ignored, and `--commit` reads the first parent from
+the commit itself. In a shallow clone, a first parent that the repository does not hold, a missing merge base, or a
+merge base with a shallow boundary above it (where a better one could be hidden) is refused with `shallow_history`.
+`core.ignoreCase=false` is used when the file system of the work tree tells case apart, whatever the config says.
 
 `identities.base` and `identities.head` cover every file of the base and of the compared side, changed or not, within
 `--paths`. `staged` (the index) and `unstaged` (the files on disk) are filled unless the selection uses `--base`,
@@ -99,11 +102,30 @@ from readable to unreadable changes the identity.
 `root_id` is `BH-ROOT-` and the first 16 hex of BLAKE3 over a canonical path (symlinks resolved); `worktree_id` is
 `BH-WT-` and the same for another. A plain directory uses its own path for both. A Git record uses the Git common
 directory for `root_id`, so linked worktrees share it, and the top level of the work tree for `worktree_id` and
-`root_alias`. The top level must be the directory that holds the `.git` entry found by walking up from the requested
-directory; a `core.worktree` that points elsewhere is refused with `git_failed`. Both IDs are stable across runs.
+`root_alias`. The top level is the nearest directory at or above the requested one that has a `.git` entry (an empty
+`.git` directory is skipped, as Git skips it); Git, with its ownership check, must report the same directory, and is
+then told both paths. An entry that Git does not accept as a work tree (a missing or damaged `HEAD` file, no `objects`
+or `refs`, `core.bare`, a `.git` file whose target is gone) and a `core.worktree` that points elsewhere are refused
+with `git_failed`. Both IDs are stable across runs.
 **Moving or renaming a directory or repository changes the paths and therefore the IDs**; data stored under the old ID
 stays on disk and remains exportable and purgeable under that ID. Moving only a linked worktree changes its
 `worktree_id`.
+
+## Accepted limits
+
+- A `.git` file or a `commondir` file may name a repository elsewhere, because linked worktrees and separate git
+  directories work that way: the base side and the root ID then come from that repository, while the files still come
+  from the requested tree. Alternates supply objects only.
+- An object stored under a false ID is believed, as by Git itself.
+- A branch that Git itself reports as missing after damage (an emptied `packed-refs`, a symbolic branch that points at
+  a missing one) reads as unborn.
+- `generated` follows every attribute source Git reads, `.git/info/attributes` included.
+- A path added with `git add -N` is an empty file in the index.
+- The store itself holds plain digests in owner-only files; only exports re-key them.
+- A capture that stores LFS or generated marks cannot be read by an older build.
+- With a split index, git refreshes the modification time of `.git/sharedindex.*` when it reads the index; the bytes
+  stay the same.
+- An installed package edited without a version change is not noticed by the cache.
 
 ## Example
 

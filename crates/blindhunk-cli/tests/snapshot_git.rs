@@ -212,6 +212,152 @@ fn a_redirected_work_tree_is_refused() {
         assert_git_refused(&r.dir, &["--commit", "HEAD"]);
     }
     assert_git_refused(&r.path("sub"), &[]);
+
+    // Two steps: `sub` is a Git directory of its own that names the outer tree, whose config
+    // names a third. Asked from `sub`, the outer tree is found, and its redirect still counts.
+    r.git(&["config", "core.worktree", other.dir.to_str().unwrap()]);
+    let sub = r.path("sub");
+    for args in [
+        &["init", "-q", "--bare", "."][..],
+        &["config", "core.bare", "false"],
+        &["config", "core.worktree", ".."],
+    ] {
+        let out = r.command().current_dir(&sub).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert_git_refused(&sub, &[]);
+    assert_git_refused(&sub, &["--include-untracked"]);
+
+    // A `.git` that Git skips, under an outer repository whose work tree is that directory.
+    let r = GitRepo::new();
+    r.write("sub/s.txt", "s\n");
+    r.commit_all("base");
+    r.write("sub/.git/junk", "junk\n");
+    r.git(&["config", "core.worktree", r.path("sub").to_str().unwrap()]);
+    assert_git_refused(&r.path("sub"), &[]);
+}
+
+#[test]
+fn an_empty_dot_git_directory_is_skipped_as_git_skips_it() {
+    let r = GitRepo::new();
+    r.write("sub/s.txt", "s\n");
+    r.commit_all("base");
+    fs::create_dir(r.path("sub/.git")).unwrap();
+    let v = snapshot_json(&r.path("sub"), &[]);
+    assert_eq!(v["root"]["kind"], "git", "{v}");
+    assert_eq!(v["comparison"]["status"], "available");
+}
+
+#[test]
+fn a_dot_git_that_is_no_work_tree_is_never_a_plain_directory() {
+    type Damage = fn(&GitRepo);
+    let damage: [(&str, Damage); 7] = [
+        ("no HEAD", |r| fs::remove_file(r.path(".git/HEAD")).unwrap()),
+        ("junk HEAD", |r| r.write(".git/HEAD", "junk\n")),
+        ("symlinked HEAD", |r| {
+            fs::remove_file(r.path(".git/HEAD")).unwrap();
+            std::os::unix::fs::symlink("config", r.path(".git/HEAD")).unwrap();
+        }),
+        ("no objects", |r| {
+            fs::rename(r.path(".git/objects"), r.path(".git/gone")).unwrap()
+        }),
+        ("no refs", |r| {
+            fs::rename(r.path(".git/refs"), r.path(".git/gone")).unwrap()
+        }),
+        ("bare", |r| {
+            r.git(&["config", "core.bare", "true"]);
+        }),
+        ("gone target", |r| {
+            fs::rename(r.path(".git"), r.path("moved")).unwrap();
+            r.write(".git", "gitdir: nowhere\n");
+        }),
+    ];
+    for (name, damage) in damage {
+        let r = GitRepo::new();
+        r.write("a.txt", "a\n");
+        r.commit_all("base");
+        damage(&r);
+        let out = run_blindhunk(&["snapshot", "--json"], &r.dir);
+        assert_eq!(out.status.code(), Some(3), "{name}: {out:?}");
+        let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        let e = &e["error"];
+        assert_eq!(e["code"], "git_failed", "{name}: {e}");
+        let dot_git = r.path(".git").display().to_string();
+        assert!(
+            e["message"].as_str().unwrap().contains(&dot_git),
+            "{name}: {e}"
+        );
+        assert!(
+            e["remedy"].as_str().unwrap().contains("repair or remove"),
+            "{name}: {e}"
+        );
+    }
+}
+
+#[test]
+fn each_git_refusal_has_its_own_remedy() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    let remedy = |env: &[(&str, &Path)]| {
+        let out = run_blindhunk_env(&["snapshot", "--json"], &r.dir, env);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(e["error"]["code"], "git_failed", "{e}");
+        e["error"]["remedy"].as_str().unwrap().to_owned()
+    };
+    let owner = stub_git(
+        "case \"$*\" in --version) echo 'git version 2.47.3';; *--resolve-git-dir*) echo .git;; \
+         *) echo \"fatal: detected dubious ownership in repository at '/x'\" >&2; exit 128;; esac",
+    );
+    let got = remedy(&[("PATH", owner.path())]);
+    assert!(got.contains("as the owner of the checkout"), "{got}");
+    r.git(&["config", "core.worktree", "/"]);
+    let got = remedy(&[]);
+    assert!(got.contains("git config --unset core.worktree"), "{got}");
+}
+
+/// A case-sensitive disk under a repository that was set up on one that ignores case.
+#[test]
+fn ignorecase_in_the_config_hides_no_file() {
+    let r = GitRepo::new();
+    r.write("foo.py", "one\n");
+    r.commit_all("base");
+    r.git(&["config", "core.ignorecase", "true"]);
+    r.write("Foo.py", "two\n");
+    let v = snapshot_json(&r.dir, &["--include-untracked"]);
+    assert_eq!(entry(&v, "Foo.py")["status"], "added", "{v}");
+    assert_eq!(v["dirty"]["untracked"], serde_json::json!(["Foo.py"]));
+
+    fs::remove_file(r.path("Foo.py")).unwrap();
+    fs::rename(r.path("foo.py"), r.path("Foo.py")).unwrap();
+    let v = snapshot_json(&r.dir, &["--include-untracked"]);
+    assert_eq!(entry(&v, "Foo.py")["status"], "renamed", "{v}");
+    assert_eq!(entry(&v, "Foo.py")["old_path"], "foo.py");
+}
+
+#[test]
+fn git_failures_carry_no_graft_advice() {
+    let r = GitRepo::new();
+    r.write("a.txt", "a\n");
+    r.commit_all("base");
+    r.write("a.txt", "b\n");
+    let middle = r.commit_all("middle");
+    r.write("a.txt", "c\n");
+    r.commit_all("tip");
+    r.git(&["branch", "old", "HEAD~2"]);
+    fs::remove_file(r.path(&format!(".git/objects/{}/{}", &middle[..2], &middle[2..]))).unwrap();
+    let out = run_blindhunk(
+        &["snapshot", "--json", "--base", "old", "--merge-base"],
+        &r.dir,
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(e["error"]["code"], "git_failed", "{e}");
+    assert!(
+        !e["error"]["message"].as_str().unwrap().contains("graft"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -256,7 +402,7 @@ fn work_trees_held_by_a_dot_git_entry_keep_working() {
     }
 }
 
-/// HEAD is `top` on `feature`, two commits after `base`; `main` holds one more commit after `base`.
+/// HEAD is `top` on `feature`, two commits after `base`; `main` holds two more commits after `base`.
 /// `evil.rs` arrives in the first `feature` commit.
 struct Branches {
     repo: GitRepo,
@@ -277,7 +423,10 @@ fn branches() -> Branches {
     let top = r.commit_all("top");
     r.git(&["checkout", "-q", "main"]);
     r.write("main.txt", "main\n");
-    let main = r.commit_all("main");
+    r.commit_all("main 1");
+    // Two commits: git reads a tip from its object, so only `main~1` can be forged in the graph.
+    r.write("main.txt", "main 2\n");
+    let main = r.commit_all("main 2");
     r.git(&["checkout", "-q", "feature"]);
     Branches {
         repo: r,
@@ -347,7 +496,12 @@ fn a_commit_graph_does_not_rewrite_parents() {
     assert_eq!(v["selection"]["base"]["commit"], b.evil, "{v}");
 
     let b = branches();
-    forge_graph_parent(&b.repo, &b.main, &b.evil);
+    forge_graph_parent(&b.repo, &b.repo.git(&["rev-parse", "main~1"]), &b.evil);
+    assert_eq!(
+        b.repo.git(&["merge-base", "main", "feature"]),
+        b.evil,
+        "control: plain git believes the forged graph"
+    );
     let v = snapshot_json(&b.repo.dir, &["--base", "main", "--merge-base"]);
     assert_eq!(v["selection"]["base"]["commit"], b.base, "{v}");
     assert_eq!(entry(&v, "evil.rs")["status"], "added");
@@ -888,8 +1042,8 @@ fn entry_status(v: &serde_json::Value, path: &str) -> String {
     entry(v, path)["status"].as_str().unwrap().to_owned()
 }
 
-/// A `.git` file naming `/` (directly, or through a crafted `commondir`) must neither make git
-/// unavailable by distrusting every PATH entry, nor change the reason: it is just not a repository.
+/// A `.git` file naming `/` (directly, or through a crafted `commondir`) must not make git
+/// unavailable by distrusting every PATH entry: Git runs and refuses the `.git` (DEC-032.2).
 #[test]
 fn hostile_gitdir_files_do_not_distrust_the_system() {
     let tmp = tempfile::tempdir().unwrap();
@@ -917,12 +1071,9 @@ fn hostile_gitdir_files_do_not_distrust_the_system() {
             dir,
             &[("PATH", real.as_path())],
         );
-        assert_eq!(out.status.code(), Some(0), "{dir:?}: {out:?}");
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(
-            v["comparison"]["reason"], "not a git repository",
-            "{dir:?}: {v}"
-        );
+        assert_eq!(out.status.code(), Some(3), "{dir:?}: {out:?}");
+        let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(e["error"]["code"], "git_failed", "{dir:?}: {e}");
         assert!(!marker.exists());
     }
 }

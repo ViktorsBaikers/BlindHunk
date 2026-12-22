@@ -206,6 +206,8 @@ pub struct CliError {
     pub details: Option<Value>,
     /// The subcommand that failed (`snapshot`), `None` for the demo and for errors before one is known.
     pub command: Option<&'static str>,
+    /// A remedy that fits this failure's cause; `None` takes the one of the command and code.
+    pub remedy: Option<&'static str>,
 }
 
 impl CliError {
@@ -215,6 +217,7 @@ impl CliError {
             message: message.into(),
             details: None,
             command: None,
+            remedy: None,
         }
     }
 
@@ -299,12 +302,16 @@ impl CliError {
             message,
             details: (!details.is_empty()).then_some(Value::Object(details)),
             command: None,
+            remedy: None,
         }
     }
 
     /// One JSON object, or one plain line plus the remedy.
     pub fn print(&self, json: bool, err: &mut dyn Write) {
-        let mut remedy = self.code.remedy(self.command).to_owned();
+        let mut remedy = self
+            .remedy
+            .unwrap_or_else(|| self.code.remedy(self.command))
+            .to_owned();
         if self.command == Some("prepare") {
             remedy = crate::prepare::as_called(&remedy);
         }
