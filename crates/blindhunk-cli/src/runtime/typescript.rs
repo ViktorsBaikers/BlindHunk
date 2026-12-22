@@ -645,7 +645,9 @@ mod imp {
         let vitest = vitest.display().to_string();
         let scratch = outcome.scratch.as_deref();
         let rewrite = runner::rewriter(work);
-        let clean = |s: &str| rewrite(&runner::hide(s, scratch)).replace(&vitest, "{vitest}");
+        let clean = |s: &str| {
+            runner::replace_path(&rewrite(&runner::hide(s, scratch)), &vitest, "{vitest}")
+        };
         let (mut collection, mut foreign, mut failed_file) = (false, false, false);
         for file in &doc.test_results {
             // A file that declares nothing is `no_tests`; one that cannot load is a collection error.

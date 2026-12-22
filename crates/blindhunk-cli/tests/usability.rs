@@ -4,14 +4,17 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const APPLY: &str = "blindhunk demo prepare --runtime python --apply";
+use blindhunk_cli::prepare;
+
+const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 const ISOLATED: [&str; 5] = ["demo", "--runtime", "python", "--tier", "isolated"];
 
 fn command(dir: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_blindhunk"));
+    let mut cmd = Command::new(BIN);
     cmd.args(args)
         .current_dir(dir)
         .env("BLINDHUNK_HOME", dir.join("home"))
@@ -33,17 +36,29 @@ fn text(out: Output, code: i32) -> (String, String) {
 fn a_refused_run_says_why_once_and_a_written_report_keeps_it() {
     let dir = tempfile::tempdir().unwrap();
     let (stdout, stderr) = run(dir.path(), &ISOLATED, 2);
-    for start in [
-        "  check cell:old@base: inconclusive refused: install or start Docker",
-        "  check probe:candidate: inconclusive refused: ",
-        "  diagnostics: ",
-    ] {
-        assert!(stdout.lines().any(|l| l.starts_with(start)), "{stdout}");
-    }
-    let checks = stdout
+    assert!(
+        stdout.lines().any(|l| l.starts_with("  diagnostics: ")),
+        "{stdout}"
+    );
+    // One cause, so one line: some ids, how many there are, the reason once.
+    let checks: Vec<&str> = stdout
         .lines()
-        .filter(|l| l.starts_with("  check cell:old@base:"));
-    assert_eq!(checks.count(), 1, "{stdout}");
+        .filter(|l| l.starts_with("  check"))
+        .collect();
+    assert_eq!(checks.len(), 1, "{stdout}");
+    let line = checks[0];
+    assert!(
+        line.starts_with("  checks ") && line.contains("cell:old@base"),
+        "{line}"
+    );
+    assert!(line.contains(" more ("), "{line}");
+    assert!(
+        line.contains(" in all): inconclusive refused: install or start Docker"),
+        "{line}"
+    );
+    // Five ids, the rest counted.
+    let named = line.split(" and ").next().unwrap_or_default();
+    assert_eq!(named.matches(", ").count(), 4, "{line}");
     assert!(!stderr.contains("runner unavailable"), "{stderr}");
     assert!(
         stderr.contains("refused: isolation_unavailable: "),
@@ -65,10 +80,8 @@ fn invocation_errors_and_help_name_the_next_step() {
     let dir = tempfile::tempdir().unwrap();
     let (_, stderr) = run(dir.path(), &["demo", "prepare"], 3);
     assert!(stderr.contains("--runtime <RUNTIME>"), "{stderr}");
-    assert!(
-        stderr.contains("`blindhunk demo prepare --help`"),
-        "{stderr}"
-    );
+    let help = format!("`{BIN} demo prepare --help`");
+    assert!(stderr.contains(&help), "{stderr}");
     let (_, stderr) = run(dir.path(), &["demo", "--tier", "isolated"], 3);
     assert!(
         stderr.contains("`--runtime python` or `--runtime typescript`, or drop `--tier`"),
@@ -86,15 +99,64 @@ fn preparation_names_the_next_command() {
     let dir = tempfile::tempdir().unwrap();
     let preview = ["demo", "prepare", "--runtime", "python"];
     let (stdout, _) = run(dir.path(), &preview, 0);
-    let last = format!("to prepare, run: {APPLY}");
+    let apply_command = format!("{BIN} demo prepare --runtime python --apply");
+    let last = format!("to prepare, run: {apply_command}");
     assert_eq!(stdout.lines().last(), Some(last.as_str()), "{stdout}");
     let apply = ["demo", "prepare", "--runtime", "python", "--apply"];
     let (_, stderr) = run(dir.path(), &apply, 2);
     let remedy = stderr.lines().find(|l| l.starts_with("remedy: "));
     assert!(
-        remedy.is_some_and(|l| l.contains("start Docker") && l.ends_with(APPLY)),
+        remedy.is_some_and(|l| l.contains("start Docker") && l.ends_with(&apply_command)),
         "{stderr}"
     );
+}
+
+#[test]
+fn preparation_names_the_program_as_it_was_called() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = command(dir.path(), &["demo", "prepare", "--runtime", "python"])
+        .arg0("./my tools/blindhunk")
+        .output()
+        .unwrap();
+    let (stdout, _) = text(out, 0);
+    let want = "to prepare, run: './my tools/blindhunk' demo prepare --runtime python --apply";
+    assert_eq!(stdout.lines().last(), Some(want), "{stdout}");
+    let apply = ["demo", "prepare", "--runtime", "python", "--apply"];
+    let (_, stderr) = run(dir.path(), &apply, 2);
+    assert!(
+        stderr.contains("prepare: step 1/4: check or pull the image\n"),
+        "{stderr}"
+    );
+}
+
+/// The isolated tier's own mount is `/scratch`; a host path that starts like it is not it.
+#[test]
+fn a_host_path_in_a_docker_message_is_not_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = blindhunk_runner::oci::images::PYTHON.reference;
+    let lock = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/retry/python/requirements-dev.txt");
+    let lock = fs::read(lock).unwrap();
+    // Looks prepared, so the run gets as far as making its container.
+    let deps = prepare::deps_dir(
+        &dir.path().join("home/cache"),
+        prepare::Runtime::Python,
+        &prepare::deps_key(image, &lock),
+    );
+    fs::create_dir_all(&deps).unwrap();
+    let stamp = format!("{image}\n{}\n", blake3::hash(&lock).to_hex());
+    fs::write(deps.join(".blindhunk-prepared"), stamp).unwrap();
+    let message = "mkdir /scratch/user/scratch-data: no space left on device";
+    let path = docker(dir.path(), "create", message);
+    let mut json = ISOLATED.to_vec();
+    json.push("--json");
+    let out = command(dir.path(), &json)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let (stdout, _) = text(out, 2);
+    assert!(stdout.contains("the create step failed"), "{stdout}");
+    assert!(!stdout.contains("{scratch}"), "{stdout}");
 }
 
 #[test]
@@ -132,14 +194,10 @@ fn a_relative_store_is_the_same_error_at_both_tiers() {
     assert!(!dir.path().join("relative").exists());
 }
 
-/// A `docker` that answers like the real one until `fails`, and then quotes a URL with a login.
-fn docker(dir: &Path, fails: &str, pad: usize) -> String {
+/// A `docker` that answers like the real one until `fails`, and then says `message`.
+fn docker(dir: &Path, fails: &str, message: &str) -> String {
     let bin = dir.join(fails);
     fs::create_dir(&bin).unwrap();
-    let message = format!(
-        "Error response from daemon: {} https://alice:hunter2-sentinel@registry.invalid/v2/ denied",
-        "x".repeat(pad)
-    );
     let script = format!(
         "#!/bin/sh\nfor a in \"$@\"; do\n  [ \"$a\" = {fails} ] && {{ echo '{message}' >&2; exit 1; }}\n  [ \"$a\" = version ] && {{ echo 29.0.0; exit 0; }}\ndone\nexit 0\n"
     );
@@ -162,7 +220,13 @@ fn a_login_in_docker_messages_is_never_shown() {
         assert!(!all.contains("hunter2"), "{all}");
         all
     };
-    let version = docker(dir.path(), "version", 0);
+    let login = |pad: usize| {
+        format!(
+            "Error response from daemon: {} https://alice:hunter2-sentinel@registry.invalid/v2/ denied",
+            "x".repeat(pad)
+        )
+    };
+    let version = docker(dir.path(), "version", &login(0));
     let mut json = ISOLATED.to_vec();
     json.push("--json");
     for args in [&ISOLATED[..], &json] {
@@ -174,7 +238,7 @@ fn a_login_in_docker_messages_is_never_shown() {
     for pad in [0, 181] {
         let home = dir.path().join(pad.to_string());
         fs::create_dir(&home).unwrap();
-        let create = docker(&home, "create", pad);
+        let create = docker(&home, "create", &login(pad));
         let all = shown(&apply, &create);
         assert!(all.contains("the create step failed"), "{all}");
     }

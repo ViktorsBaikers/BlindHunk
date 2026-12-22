@@ -115,8 +115,33 @@ pub fn hide(text: &str, scratch: Option<&Path>) -> String {
     let Some(root) = scratch else {
         return text.to_owned();
     };
-    text.replace(&root.join("work").display().to_string(), "{work}")
-        .replace(&root.display().to_string(), "{scratch}")
+    let work = root.join("work").display().to_string();
+    let text = replace_path(text, &work, "{work}");
+    replace_path(&text, &root.display().to_string(), "{scratch}")
+}
+
+/// `text` with `path` replaced by `name` where it stands as whole path components: a neighbour
+/// such as `<path>-data` or `/data<path>` is another path.
+pub fn replace_path(text: &str, path: &str, name: &str) -> String {
+    let part = |c: char| c.is_alphanumeric() || "_-~".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (at, found) in text.match_indices(path).filter(|_| !path.is_empty()) {
+        let before = text[..at].chars().next_back();
+        let mut after = text[at + found.len()..].chars();
+        let ends = match after.next() {
+            // A full stop ends a sentence unless a name goes on after it.
+            Some('.') => !after.next().is_some_and(part),
+            next => !next.is_some_and(part),
+        };
+        if ends && !before.is_some_and(|c| part(c) || c == '.') {
+            out.push_str(&text[done..at]);
+            out.push_str(name);
+            done = at + found.len();
+        }
+    }
+    out.push_str(&text[done..]);
+    out
 }
 
 fn hide_json(value: &mut Value, scratch: Option<&Path>) {
@@ -336,7 +361,7 @@ pub fn rewriter(root: &Path) -> impl Fn(&str) -> String + use<> {
     move |text| {
         spellings
             .iter()
-            .fold(text.to_owned(), |out, s| out.replace(s.as_str(), "{work}"))
+            .fold(text.to_owned(), |out, s| replace_path(&out, s, "{work}"))
     }
 }
 
@@ -371,7 +396,7 @@ pub fn cause(outcome: &RunOutcome, mut paths: Vec<(PathBuf, &str)>) -> String {
         || format!("exit {:?}, no stderr", outcome.exit.code),
         |l| {
             let text = paths.iter().fold(l.trim().to_owned(), |t, (path, name)| {
-                t.replace(&path.display().to_string(), name)
+                replace_path(&t, &path.display().to_string(), name)
             });
             // Before the cut, which could drop the `@` that marks the userinfo.
             let text: String = redact_url(&text).chars().take(200).collect();
@@ -640,7 +665,11 @@ pub fn invoke(isolated: Option<&RunnerMapping>, inv: &Invocation) -> io::Result<
     if let Some(work) = &work {
         outcome.stdout = rewrite(&outcome.stdout, work);
     }
-    outcome.remedy = outcome.remedy.map(|r| hide(&r, scratch));
+    // An isolated remedy quotes Docker, whose paths are the host's: the container's mount point
+    // is no random path there.
+    if isolated.is_none() {
+        outcome.remedy = outcome.remedy.map(|r| hide(&r, scratch));
+    }
     Ok(outcome)
 }
 
@@ -866,6 +895,19 @@ mod tests {
         );
         let full = "cannot prepare scratch: No space left on device";
         assert_eq!(blocked(full), full);
+    }
+
+    #[test]
+    fn hide_replaces_whole_path_components_only() {
+        let root = Path::new("/scratch");
+        let said = "/scratch/work/a '/scratch' /scratch: /scratch. file:///scratch/tmp";
+        assert_eq!(
+            hide(said, Some(root)),
+            "{work}/a '{scratch}' {scratch}: {scratch}. file://{scratch}/tmp"
+        );
+        let kept = "/scratch-data/x /data/scratch /scratched /scratch.bak /scratch_1 é/scratch";
+        assert_eq!(hide(kept, Some(root)), kept);
+        assert_eq!(hide("/scratch/workshop", Some(root)), "{scratch}/workshop");
     }
 
     fn probe_outcome(code: i32, stdout: &str) -> RunOutcome {

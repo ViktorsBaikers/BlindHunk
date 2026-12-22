@@ -1227,10 +1227,34 @@ fn a_check_that_did_not_run_is_listed_with_its_class() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    let start = "  check cell:old@candidate: inconclusive collection: ";
-    assert_eq!(
-        text.lines().filter(|l| l.starts_with(start)).count(),
-        1,
-        "{text}"
-    );
+    let listed = text.lines().filter(|l| {
+        l.starts_with("  check")
+            && l.contains("cell:old@candidate")
+            && l.contains(": inconclusive collection: ")
+    });
+    assert_eq!(listed.count(), 1, "{text}");
+}
+
+/// Base and candidate agree on 2, so no finding explains why the requirement on it fails.
+#[test]
+fn a_failed_check_without_a_finding_is_listed() {
+    let (_tmp, copy) = temp_copy();
+    let path = copy.join("requirements.toml");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("\n[[cases]]\ncase_id = \"retry-two\"\nargs = [2]\nexpect = 7\n");
+    fs::write(&path, text).unwrap();
+    let out = Command::new(BIN)
+        .env("BLINDHUNK_HOME", tempfile::tempdir().unwrap().path())
+        .args(["demo", "--fixture-dir"])
+        .arg(&copy)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let listed = |id: &str| {
+        text.lines()
+            .any(|l| l.starts_with("  check") && l.contains(id) && l.contains(": fail: "))
+    };
+    assert!(listed("requirement:retry-two"), "{text}");
+    // The finding about `retry-zero` already says why that contract fails.
+    assert!(!listed("contract:retry-zero"), "{text}");
 }

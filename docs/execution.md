@@ -2,7 +2,8 @@
 
 The demo's `python` and `typescript` runtimes run the bundled tests as external programs, at the `trusted-local` tier
 on this host or at the `isolated` tier in a container. The `native` runtime evaluates in process, starts nothing and
-has no tier. How the runner is built and tested is in [contributing-execution.md](contributing-execution.md).
+has no tier. `trusted-local` is not containment: the network is open and code has your user's file rights. How the
+runner is built and tested is in [contributing-execution.md](contributing-execution.md).
 
 ## First isolated run
 
@@ -24,7 +25,7 @@ target/release/blindhunk demo --runtime python --tier isolated
 
 `--runtime typescript` works the same way. blindhunk's own messages name the commands as `blindhunk ...`: after
 `cargo build` that is `target/release/blindhunk`, after `cargo install --path crates/blindhunk-cli --locked` it is
-`blindhunk`.
+`blindhunk`. `demo prepare` prints its next commands with the program as you called it.
 
 When the daemon, the pinned image or the dependencies are missing, the run is refused with `isolation_unavailable` and
 the command that fixes it. It never runs at another tier, pulls an image or installs anything.
@@ -118,9 +119,12 @@ There are two shapes:
    can reach `isolation_unavailable` and `unsupported_platform`; the other codes are for library callers. A cap is no
    refusal: the observations it ended carry `cap` and `remedy`, and the exit is 1 or 2 by what could still be compared.
 
-Text output lists every check that did not finish once, as `check <id>: <status> <error_class>: <remedy>`. For a
-`python` or `typescript` run it also shows the tier with its note, the recovered runs, the diagnostics of a refusal,
-what was left behind and each capped observation with its remedy. A finding of an `isolated` run prints a reproduce command with
+Text output lists every check that did not finish, and every failed one that no finding explains, once per reason:
+`check <id>: <status> <error_class>: <remedy>`, or for several `checks <ids> and <n> more (<total> in all): ...` with
+at most five ids. A remedy over 2000 characters is cut in the middle. For a `python` or `typescript` run it also shows
+the tier with its note, the recovered runs, the diagnostics of a refusal, what was left behind and each capped
+observation that no `check` line covers. `--json --output FILE` prints nothing on the terminal, also for a refusal:
+the file has the reason. A finding of an `isolated` run prints a reproduce command with
 `--tier isolated`.
 
 | Refusal `code` | Cause | Remedy |
@@ -256,8 +260,8 @@ Limits:
 - a run whose owner is alive is skipped, as is one journaled in another or an unreadable pid namespace;
 - after a reboot no process is signalled; only containers and directories are removed;
 - all Docker work of one start has 15 seconds and ends on Ctrl-C. When Docker is unavailable or does not answer,
-  isolated runs keep their containers, directories and entry until a later start. An isolated run that never got a
-  container is kept for 10 minutes, because a failed `docker create` can still land;
+  isolated runs keep their containers, directories and entry until a later start; a warning names each. An isolated
+  run that never got a container is kept for 10 minutes, because a failed `docker create` can still land;
 - a run is counted once; when that cannot be recorded, a later start counts it again;
 - after a cancel, a wall-time kill or a cap breach, also one found only after the program ended (memory, processes,
   scratch, artifacts), the calls that remove the containers and the reading of their output have 4 seconds together,

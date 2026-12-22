@@ -28,7 +28,8 @@ target/release/blindhunk demo --runtime python --tier isolated
 ```
 
 `prepare` downloads the pinned image and packages; without `--apply` it only prints what it would do. The last command
-exits 0. blindhunk's messages say `blindhunk ...`: run `target/release/blindhunk ...` after `cargo build`, or
+exits 0. `demo prepare` prints its next commands with the program as you called it; other messages say
+`blindhunk ...`: run `target/release/blindhunk ...` after `cargo build`, or
 `blindhunk ...` after `cargo install --path crates/blindhunk-cli --locked`. See
 [docs/execution.md](docs/execution.md#first-isolated-run).
 

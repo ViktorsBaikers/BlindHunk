@@ -387,7 +387,7 @@ fn prepare_apply_pulls_a_missing_image_for_stamped_deps() {
         format!("image inspect --format {{{{.Id}}}} {image}\npull --quiet {image}\n")
     );
     assert!(
-        text(&out.stderr).contains("prepare: step 1/1: pull the image\n"),
+        text(&out.stderr).contains("prepare: step 1/1: check or pull the image\n"),
         "{}",
         text(&out.stderr)
     );
@@ -403,7 +403,8 @@ fn prepare_apply_pulls_a_missing_image_for_stamped_deps() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
     assert!(
-        text(&out.stderr).contains("prepare failed at step 1/1 (pull the image): cannot pull"),
+        text(&out.stderr)
+            .contains("prepare failed at step 1/1 (check or pull the image): cannot pull"),
         "{}",
         text(&out.stderr)
     );

@@ -303,7 +303,10 @@ impl CliError {
 
     /// One JSON object, or one plain line plus the remedy.
     pub fn print(&self, json: bool, err: &mut dyn Write) {
-        let remedy = self.code.remedy(self.command);
+        let mut remedy = self.code.remedy(self.command).to_owned();
+        if self.command == Some("prepare") {
+            remedy = crate::prepare::as_called(&remedy);
+        }
         let _ = if json {
             let body = json!({"error": {
                 "code": self.code.as_str(),
@@ -372,7 +375,7 @@ pub enum RuntimeArg {
 const TIER_HELP: &str = "\
 Execution tier of the python and typescript runners (default: trusted-local)
   trusted-local: tests run on this host with your permissions; needs a provisioned pytest or vitest
-  isolated: tests run in a container without network that shares the host kernel; needs Docker 29 or newer and `demo prepare --apply`";
+  isolated: tests run in a container without network that shares the host kernel; needs Docker 29 or newer and `demo prepare --runtime <name> --apply`";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum TierArg {

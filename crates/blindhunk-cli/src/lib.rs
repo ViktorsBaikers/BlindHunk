@@ -279,22 +279,26 @@ pub fn execute(args: &DemoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Res
         None if args.tier == Some(TierArg::Isolated) => run_isolated(args),
         None => source(args).and_then(|source| Ok(demo::run_in(&args.options(), &source)?)),
     };
-    // What recovery did reaches the user even when no execution record holds the count.
-    if !report.as_ref().is_ok_and(|r| r.run.execution.is_some()) {
+    let recorded = report.as_ref().is_ok_and(|r| r.run.execution.is_some());
+    let delivered = report.and_then(|report| {
+        let color = color_for(
+            args,
+            io::stdout().is_terminal(),
+            std::env::var_os("NO_COLOR").as_deref(),
+        );
+        let delivery = Delivery {
+            format: args.format(),
+            color,
+            output: args.output.as_deref(),
+        };
+        deliver(&report, &delivery, out, err)
+    });
+    // The recovery count is in the report's execution record. Whenever that is not shown to the
+    // user (no record, an error, a cancel), stderr carries it.
+    if !recorded || !matches!(delivered, Ok(code) if code != 130) {
         runtime::note_recovered(err);
     }
-    let report = report?;
-    let color = color_for(
-        args,
-        io::stdout().is_terminal(),
-        std::env::var_os("NO_COLOR").as_deref(),
-    );
-    let delivery = Delivery {
-        format: args.format(),
-        color,
-        output: args.output.as_deref(),
-    };
-    deliver(&report, &delivery, out, err)
+    delivered
 }
 
 pub fn run() -> ExitCode {

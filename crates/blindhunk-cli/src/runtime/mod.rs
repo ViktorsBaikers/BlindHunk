@@ -7,8 +7,8 @@ pub mod runner;
 pub mod typescript;
 
 #[cfg(unix)]
-#[cfg(unix)]
 use blindhunk_repo::store::redact::redact_url;
+#[cfg(unix)]
 use blindhunk_runner::journal::{self, Journal};
 use std::io::Write;
 #[cfg(unix)]

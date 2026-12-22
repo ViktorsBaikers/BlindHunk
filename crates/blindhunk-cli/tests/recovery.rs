@@ -603,3 +603,31 @@ fn preparation_recovers_again_once_it_holds_its_lock() {
     );
     assert!(!planted.exists());
 }
+
+#[test]
+fn a_cancelled_run_still_tells_what_recovery_did() {
+    let sandbox = Sandbox::new();
+    let (_sleeper, _, planted) = plant(&sandbox);
+    let (python, pids) = sleeper(&sandbox.tmp);
+    let child = sandbox
+        .blindhunk(&DEMO)
+        .env("BLINDHUNK_PYTHON", &python)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&pids);
+    let kill = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{stderr}");
+    assert!(
+        stderr.contains("recovered 1 interrupted run(s)"),
+        "{stderr}"
+    );
+    assert!(!planted.exists());
+}

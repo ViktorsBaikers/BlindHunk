@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::io::{ErrorKind, Write};
 
-use blindhunk_core::report::{CheckStatus, ErrorClass, Finding, Report};
+use blindhunk_core::report::{CheckResult, CheckStatus, ErrorClass, Finding, Report, Stage};
 use serde::Serialize;
 
 use crate::cli::{CliError, ErrorCode};
@@ -85,7 +86,7 @@ impl fmt::Write for Out {
     }
 }
 
-fn shell_word(arg: &str) -> String {
+pub(crate) fn shell_word(arg: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
     if !arg.is_empty() && !arg.starts_with(['=', '%']) && arg.chars().all(plain) {
         arg.to_owned()
@@ -195,17 +196,102 @@ fn execution(out: &mut Out, report: &Report) {
     for left in risks.filter(|r| r.starts_with("left behind: ")) {
         let _ = writeln!(out, "  {}", cell(left));
     }
+    // A `check` line already says what ended an observation; these are the ones without one.
+    let listed: HashSet<&str> = report
+        .stages
+        .iter()
+        .flat_map(|s| &s.checks)
+        .filter(|c| unfinished(c))
+        .map(|c| c.check_id.as_str())
+        .collect();
     for o in &report.observations {
-        if let Some(cap) = &o.cap {
+        if let Some(cap) = &o.cap
+            && !listed.contains(o.check_id.as_str())
+        {
             let _ = writeln!(
                 out,
                 "  capped {}: {}: {}",
                 cell(&o.check_id),
                 name(cap),
-                cell(o.remedy.as_deref().unwrap_or_default())
+                cell(&bounded(o.remedy.as_deref().unwrap_or_default()))
             );
         }
     }
+}
+
+/// Most check ids one line names.
+const NAMED_CHECKS: usize = 5;
+/// Most characters of a remedy one line prints.
+const REMEDY_CHARS: usize = 2000;
+
+/// A long remedy cut in the middle: its end is where the next command stands.
+fn bounded(text: &str) -> Cow<'_, str> {
+    let chars = text.chars().count();
+    if chars <= REMEDY_CHARS {
+        return text.into();
+    }
+    let head: String = text.chars().take(REMEDY_CHARS - 400).collect();
+    let tail: String = text.chars().skip(chars - 400).collect();
+    format!("{head} [...] {tail}").into()
+}
+
+fn unfinished(check: &CheckResult) -> bool {
+    !matches!(check.status, CheckStatus::Pass | CheckStatus::Fail)
+}
+
+/// Whether a blocking finding of the stage is about the oracle case that `id` checks.
+fn explained(stage: &Stage, id: &str) -> bool {
+    let Some(("contract" | "requirement", case)) = id.split_once(':') else {
+        return false;
+    };
+    stage.findings.iter().any(|f| {
+        stage.verdict.blocking.contains(&f.id)
+            && f.witness.as_ref().is_some_and(|w| w.case_id == case)
+    })
+}
+
+/// One line per reason for the checks that did not finish, and for the failed ones that no finding
+/// explains, however many stages share them: the lines, each with the first stage that has one.
+fn check_lines(report: &Report) -> Vec<(usize, String)> {
+    let mut reasons: Vec<(String, usize, Vec<&str>)> = Vec::new();
+    for (stage, s) in report.stages.iter().enumerate() {
+        for c in &s.checks {
+            let why = match c.status {
+                CheckStatus::Pass => continue,
+                CheckStatus::Fail if explained(s, &c.check_id) => continue,
+                CheckStatus::Fail => {
+                    "it failed and no finding says why; see the matrix and mismatch lines"
+                }
+                _ => reason(c.error_class),
+            };
+            let class = c
+                .error_class
+                .map_or_else(String::new, |k| format!(" {}", name(&k)));
+            let why = cell(&bounded(c.remedy.as_deref().unwrap_or(why)));
+            let said = format!("{}{class}: {why}", c.status.as_str());
+            let id = c.check_id.as_str();
+            match reasons.iter_mut().find(|(r, ..)| *r == said) {
+                Some((.., ids)) if ids.contains(&id) => {}
+                Some((.., ids)) => ids.push(id),
+                None => reasons.push((said, stage, vec![id])),
+            }
+        }
+    }
+    let line = |(said, stage, ids): (String, usize, Vec<&str>)| {
+        let named: Vec<String> = ids.iter().take(NAMED_CHECKS).map(|id| cell(id)).collect();
+        let named = named.join(", ");
+        let total = ids.len();
+        let line = match total {
+            1 => format!("  check {named}: {said}"),
+            _ if total <= NAMED_CHECKS => format!("  checks {named}: {said}"),
+            _ => {
+                let more = total - NAMED_CHECKS;
+                format!("  checks {named} and {more} more ({total} in all): {said}")
+            }
+        };
+        (stage, line)
+    };
+    reasons.into_iter().map(line).collect()
 }
 
 /// The reason of an unfinished check whose run left none.
@@ -248,33 +334,16 @@ pub fn text_with(report: &Report, color: bool) -> String {
         }
         out.0.push('\n');
     }
-    // Every check that did not finish says why, once however many stages share it.
-    let mut said = HashSet::new();
-    for s in &report.stages {
+    let lines = check_lines(report);
+    for (stage, s) in report.stages.iter().enumerate() {
         let _ = write!(out, "stage {}: ", cell(&s.stage));
         out.0.push_str(&paint(color, &name(&s.verdict.state)));
         let _ = writeln!(out, " (exit {})", s.verdict.exit_code);
         for f in &s.findings {
             finding(&mut out, f);
         }
-        for c in &s.checks {
-            if matches!(c.status, CheckStatus::Pass | CheckStatus::Fail) {
-                continue;
-            }
-            let class = c
-                .error_class
-                .map_or_else(String::new, |k| format!(" {}", name(&k)));
-            let why = c.remedy.as_deref().unwrap_or_else(|| reason(c.error_class));
-            let line = format!(
-                "  check {}: {}{class}: {}",
-                cell(&c.check_id),
-                c.status.as_str(),
-                cell(why)
-            );
-            if !said.contains(&line) {
-                let _ = writeln!(out, "{line}");
-                said.insert(line);
-            }
+        for (_, line) in lines.iter().filter(|(first, _)| *first == stage) {
+            let _ = writeln!(out, "{line}");
         }
     }
     for c in &report.coverage {
@@ -325,7 +394,51 @@ pub fn text_with(report: &Report, color: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape, shell_word};
+    use blindhunk_core::report::{Backend, Cap, CheckStatus, ErrorClass, Execution, TrustTier};
+
+    use super::{escape, shell_word, text_with};
+    use crate::demo;
+    use crate::fixture::FixtureSource;
+
+    /// A capped run says its remedy once, and a long one keeps its end, where the command is.
+    #[test]
+    fn a_capped_remedy_is_bounded_and_said_once() {
+        let opts = demo::Options {
+            runtime: blindhunk_core::report::RuntimeKind::NativeBuiltin,
+            stages: demo::StageKind::ALL.to_vec(),
+            variant: "standard".into(),
+        };
+        let mut report = demo::run_in(&opts, &FixtureSource::Embedded).unwrap();
+        report.run.execution = Some(Execution {
+            tier: TrustTier::TrustedLocal,
+            backend: Backend::Local,
+            image: None,
+            caps: Vec::new(),
+            capability_check: None,
+            containment_note: String::new(),
+            refusals: Vec::new(),
+            residual_risks: Vec::new(),
+            recovered_runs: 0,
+        });
+        let long = format!("over the cap; {} then run blindhunk demo", "y".repeat(9000));
+        let observation = &mut report.observations[0];
+        observation.cap = Some(Cap::Memory);
+        observation.remedy = Some(long.clone());
+        let id = observation.check_id.clone();
+        let check = report
+            .stages
+            .iter_mut()
+            .flat_map(|s| &mut s.checks)
+            .find(|c| c.check_id == id)
+            .expect("the observation has a check");
+        check.status = CheckStatus::Inconclusive;
+        check.error_class = Some(ErrorClass::BudgetExhausted);
+        check.remedy = Some(long);
+        let text = text_with(&report, false);
+        assert_eq!(text.matches("over the cap; ").count(), 1, "{text}");
+        assert!(text.contains(" then run blindhunk demo\n"), "{text}");
+        assert!(text.lines().all(|l| l.len() < 2200), "{text}");
+    }
 
     #[test]
     fn escape_covers_controls_and_bidi_but_keeps_newlines() {

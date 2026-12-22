@@ -124,6 +124,13 @@ pub fn deps_dir(cache: &Path, runtime: Runtime, key: &str) -> PathBuf {
     cache.join("deps").join(runtime.name()).join(key)
 }
 
+/// `command` with the program named as the user called it, so that it can be typed back.
+pub fn as_called(command: &str) -> String {
+    let program = std::env::args_os().next().unwrap_or_default();
+    let program = crate::render::cell(&crate::render::shell_word(&program.to_string_lossy()));
+    command.replacen("blindhunk demo", &format!("{program} demo"), 1)
+}
+
 /// What `apply` would do. Spawns nothing and writes nothing.
 pub fn preview(runtime: Runtime, source: &Path, cache: &Path) -> io::Result<String> {
     let path = lockfile(runtime, source);
@@ -140,7 +147,8 @@ pub fn preview(runtime: Runtime, source: &Path, cache: &Path) -> io::Result<Stri
         out.push_str(&format!("install: {}\n", argv.join(" ")));
     }
     out.push_str("nothing changed\n");
-    out.push_str(&format!("to prepare, run: {}\n", runtime.remedy()));
+    let next = as_called(&runtime.remedy());
+    out.push_str(&format!("to prepare, run: {next}\n"));
     Ok(out)
 }
 
@@ -215,7 +223,9 @@ mod unix {
     use blindhunk_runner::outcome::{RunResult, Termination};
     use blindhunk_runner::plan::{Arg, Caps, ImageRef, Input, Plan, PlanKind, RunnerMapping, Tier};
 
-    use super::{Runtime, deps_dir, deps_key, images, lockfile, read, unhashed, unverified};
+    use super::{
+        Runtime, as_called, deps_dir, deps_key, images, lockfile, read, unhashed, unverified,
+    };
     use crate::render;
     use crate::runtime::{self, exec};
 
@@ -265,8 +275,12 @@ mod unix {
             "start Docker so that `docker version` succeeds"
         } else if has(&["cannot pull"]) && why.ends_with("No such file or directory (os error 2)") {
             "install Docker 29 or newer so that `docker version` succeeds"
-        } else if has(&["No space left on device", "ENOSPC", "Disk quota exceeded"]) {
+        } else if has(&["ENOSPC", "Disk quota exceeded"])
+            || why.to_ascii_lowercase().contains("no space left on device")
+        {
             "free disk space for Docker and the cache directory"
+        } else if has(&["nothing was installed"]) {
+            "restore the reviewed lockfile of the checkout"
         } else if has(&["checkout this binary was built from is gone"]) {
             "rebuild blindhunk from your current checkout"
         } else if has(&[
@@ -302,10 +316,8 @@ mod unix {
             Ok(target) => {
                 let _ = writeln!(out, "prepared: {}", target.display());
                 let name = runtime.name();
-                let _ = writeln!(
-                    out,
-                    "now run: blindhunk demo --runtime {name} --tier isolated"
-                );
+                let next = as_called(&format!("blindhunk demo --runtime {name} --tier isolated"));
+                let _ = writeln!(out, "now run: {next}");
                 0
             }
             Err(_) if runtime::cancel_requested() => {
@@ -316,7 +328,7 @@ mod unix {
                 // Docker's and the installers' own words may name a URL with a login.
                 let why = redact_url(&why);
                 let _ = writeln!(err, "error: {}", render::cell(&why));
-                let next = runtime.remedy();
+                let next = as_called(&runtime.remedy());
                 if !why.contains(&next) {
                     let _ = writeln!(err, "remedy: {}, then run {next}", advice(&why));
                 }
@@ -366,10 +378,11 @@ mod unix {
         if prepared(&target, image.reference, lock) {
             // The refusal of a run names this command for a missing image too.
             let announce = || {
-                let _ = writeln!(err, "prepare: step 1/1: pull the image");
+                let _ = writeln!(err, "prepare: step 1/1: check or pull the image");
             };
-            pull(image, announce)
-                .map_err(|why| format!("prepare failed at step 1/1 (pull the image): {why}"))?;
+            pull(image, announce).map_err(|why| {
+                format!("prepare failed at step 1/1 (check or pull the image): {why}")
+            })?;
             return Ok(target);
         }
         // Found now, not after a download that could not be moved there.
@@ -397,8 +410,9 @@ mod unix {
         let failed = |n: usize, title: &str, why: String| {
             format!("prepare failed at step {n}/{total} ({title}): {why}")
         };
-        begin(1, "pull the image");
-        pull(image, || ()).map_err(|why| failed(1, "pull the image", why))?;
+        let title = "check or pull the image";
+        begin(1, title);
+        pull(image, || ()).map_err(|why| failed(1, title, why))?;
         for (i, (title, argv)) in installs.iter().enumerate() {
             begin(i + 2, title);
             build(runtime, argv, work.path()).map_err(|why| failed(i + 2, title, why))?;
@@ -491,7 +505,8 @@ mod unix {
                 program: program.into(),
                 image: Some(ImageRef(runtime.image().reference.into())),
                 deps: Some(deps.to_path_buf()),
-                remedy: runtime.remedy(),
+                // Only `prepare` prints this plan's refusals.
+                remedy: as_called(&runtime.remedy()),
             },
             argv: argv.iter().map(|a| Arg::Lit((*a).into())).collect(),
             cwd: PathBuf::new(),
@@ -721,6 +736,14 @@ mod tests {
     fn a_failed_preparation_says_what_to_do_and_which_command() {
         use unix::advice;
         for (why, todo) in [
+            (
+                "cannot pull x: write /var/lib/docker/x: no space left on device",
+                "free disk space",
+            ),
+            (
+                "refusing x: `a==1` pins no --hash=; nothing was installed",
+                "restore the reviewed lockfile",
+            ),
             (
                 "cannot pull x: permission denied while trying to connect to the docker API",
                 "Docker socket",
