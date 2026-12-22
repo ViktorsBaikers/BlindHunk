@@ -73,10 +73,15 @@ takes git's `<commit>^1` with no shallow boundary. That first parent, the only o
 tag, a tree or a missing object is `git_failed`. A tree or an index that holds one path twice is `git_failed`.
 `core.ignoreCase=false` is used when the file system of the work tree tells case apart, whatever the config says.
 
-A revision that starts with `^` or holds a `:` outside braces (`<rev>:<path>`, `:path`, `:/text`) is `invalid_revision`
-in every clone, and git is not asked. Git resolves every other one with the repository's configuration,
-`core.disambiguate=committish` and the caller's `TZ` (`<ref>@{<date>}`), never with the user's global configuration
-(`@{push}`, short IDs).
+A revision that starts with `^` or holds a `:` outside the braces of `@{…}` and `^{…}` (`<rev>:<path>`, `:path`,
+`:/text`) is `invalid_revision` in every clone, and git is not asked; a `:` after any other `{` counts as outside, because
+git versions differ there. Git resolves every other one with the repository's configuration and
+`core.disambiguate=committish`, never with the user's global configuration (`@{push}`, short IDs). A revision that
+resolves is asked about once more, with `core.warnAmbiguousRefs=true`: whatever git then writes to stderr (a name that is
+both a tag and a branch, a date before the start of the reflog) makes it `invalid_revision`, with git's words. A full
+object ID is not asked about. Git gets the caller's character type (`LC_CTYPE`, from `LC_ALL`, `LC_CTYPE` or `LANG`), so
+`^{/text}` matches as in the shell, and `TZ` with `TZDIR` (`<ref>@{<date>}`). `LC_MESSAGES` is `C`, and `HOME` is not
+passed, so `~` in the repository's configuration does not expand.
 
 In a shallow clone, these are refused with `shallow_history`: a first parent that does not resolve to a commit, held or
 not; any revision that does not resolve (the forms above excepted); a revision that searches history (`^{/text}`); a

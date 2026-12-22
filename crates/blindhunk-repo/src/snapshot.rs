@@ -265,16 +265,18 @@ fn canonical(path: &Path) -> Result<PathBuf, SnapshotError> {
     })
 }
 
-/// Whether git reads part of `spec` as a path (`<rev>:<path>`, `:<path>`, `:/text`): it holds a
-/// `:` outside braces, counted as git counts them.
+/// Whether `spec` holds a `:` outside the braces of `@{…}` and `^{…}`, where git would read a path
+/// (`<rev>:<path>`, `:<path>`, `:/text`). Git versions differ on whether another `{` hides a `:`,
+/// so here it never does.
 pub fn names_a_path(spec: &str) -> bool {
-    let mut depth = 0usize;
+    let (mut depth, mut last) = (0usize, 0u8);
     spec.bytes().any(|b| {
         match b {
-            b'{' => depth += 1,
+            b'{' if matches!(last, b'@' | b'^') => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        last = b;
         b == b':' && depth == 0
     })
 }
@@ -291,10 +293,24 @@ fn commit_of(git: &Git, spec: &str) -> Result<String, SnapshotError> {
     if spec.contains("^{/") && git.is_shallow()? {
         return Err(Refusal::ShallowHistory(spec.to_owned()).into());
     }
-    match git.rev_parse_commit(spec)? {
-        Some(commit) => Ok(commit),
-        None if git.is_shallow()? => Err(Refusal::ShallowHistory(spec.to_owned()).into()),
-        None => Err(Refusal::InvalidRevision(spec.to_owned()).into()),
+    let commit = match git.rev_parse_commit(spec)? {
+        Some(commit) => commit,
+        None if git.is_shallow()? => {
+            return Err(Refusal::ShallowHistory(spec.to_owned()).into());
+        }
+        None => return Err(Refusal::InvalidRevision(spec.to_owned()).into()),
+    };
+    // A full object ID is itself the answer, whatever ref shares its name.
+    if spec.len() == commit.len() && spec.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(commit);
+    }
+    match git.rev_parse_warning(spec)? {
+        None => Ok(commit),
+        Some(said) => Err(Refusal::WarnedRevision {
+            rev: spec.to_owned(),
+            said,
+        }
+        .into()),
     }
 }
 
@@ -772,6 +788,24 @@ mod tests {
         assert_eq!(rfc3339(1_000_000_000), "2001-09-09T01:46:40Z");
         assert_eq!(rfc3339(1_709_164_800), "2024-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_709_251_200), "2024-03-01T00:00:00Z");
+    }
+
+    #[test]
+    fn a_colon_hides_only_in_the_braces_git_always_reads() {
+        for spec in [
+            ":a",
+            "a:b",
+            "HEAD^{tree}:a",
+            "HEAD@{0}:a",
+            "x{y:a",
+            "x{y}:a",
+            "HEAD^{/a{b}: c}",
+        ] {
+            assert!(names_a_path(spec), "{spec}");
+        }
+        for spec in ["HEAD", "HEAD^{/fix: x}", "main@{10:00}", "HEAD^{/a{b:c}"] {
+            assert!(!names_a_path(spec), "{spec}");
+        }
     }
 
     #[test]

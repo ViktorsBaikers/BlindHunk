@@ -2,9 +2,9 @@
 //!
 //! Only plumbing that never refreshes the index, applies a filter, textconv or external diff, or
 //! runs a hook: no `status`, `diff`, `diff-index`, `diff-files` and no `cat-file --filters`. The
-//! environment is cleared but for `PATH` and `TZ`, global and system config are disabled, fsmonitor
-//! is forced off and `core.hooksPath` points at a private empty directory. Revisions always follow
-//! `--end-of-options`.
+//! environment is cleared but for `PATH`, the character type and the time zone, global and system
+//! config are disabled, fsmonitor is forced off and `core.hooksPath` points at a private empty
+//! directory. Revisions always follow `--end-of-options`.
 
 use crate::record::Mode;
 use std::collections::HashSet;
@@ -681,7 +681,8 @@ impl Git {
         cmd.env_clear();
         cmd.env("PATH", &self.path);
         cmd.envs([
-            ("LC_ALL", "C"),
+            // Messages are read here.
+            ("LC_MESSAGES", "C"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("GIT_ATTR_NOSYSTEM", "1"),
@@ -692,8 +693,18 @@ impl Git {
             // Parents come from the commit objects only: no grafts, and no commit-graph below.
             ("GIT_GRAFT_FILE", "/dev/null"),
         ]);
-        // `<ref>@{<date>}` means what it means in the caller's shell.
-        cmd.envs(std::env::var_os("TZ").map(|tz| ("TZ", tz)));
+        // As in the caller's shell: `^{/…}` matches by the character type, and `<ref>@{<date>}` is
+        // read in the time zone.
+        let character_type = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .find_map(|n| std::env::var_os(n).filter(|v| !v.is_empty()));
+        cmd.envs(character_type.map(|v| ("LC_CTYPE", v)));
+        cmd.envs(
+            ["TZ", "TZDIR"]
+                .map(|n| std::env::var_os(n).map(|v| (n, v)))
+                .into_iter()
+                .flatten(),
+        );
         if let Some(checked) = self.checked.get() {
             cmd.env("GIT_DIR", &checked.git_dir)
                 .env("GIT_WORK_TREE", &checked.work_tree);
@@ -887,6 +898,30 @@ impl Git {
                 self.verify(self.command(&args), &args)
             }
             _ => Ok(None),
+        }
+    }
+
+    /// What git says on stderr while it resolves `rev`, `None` when nothing: an ambiguous name, a
+    /// date before the reflog. `--quiet` drops that, and the repository's config could too.
+    pub fn rev_parse_warning(&self, rev: &str) -> Result<Option<String>, GitError> {
+        let fixed = [
+            "-c",
+            "core.disambiguate=committish",
+            "-c",
+            "core.warnAmbiguousRefs=true",
+            "rev-parse",
+            "--verify",
+        ];
+        let args = args_with_revisions(&fixed, &[rev]);
+        let out = self.run(&args, b"")?;
+        if !out.stderr.is_empty() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            return Ok(Some(said.trim_end().to_owned()));
+        }
+        if out.status.success() {
+            Ok(None)
+        } else {
+            Err(Self::failed(&args, &out))
         }
     }
 

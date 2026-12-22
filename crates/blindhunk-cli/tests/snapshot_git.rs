@@ -674,8 +674,7 @@ fn a_pointer_file_that_cannot_be_read_is_named() {
         if name == "mode 000" {
             assert!(message.contains("Permission denied"), "{e}");
         }
-        let first =
-            "check that what the message names is readable and, if it is a file, a regular one";
+        let first = "check that what the message names is readable and, if it is a file, a regular one and not a link";
         assert!(e["remedy"].as_str().unwrap().starts_with(first), "{e}");
     }
 }

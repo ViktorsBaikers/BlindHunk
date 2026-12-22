@@ -1138,19 +1138,110 @@ fn an_annotated_tag_stands_for_the_commit_it_tags() {
     }
 }
 
-/// The silent exit 128 that means "no such revision" is the first step's alone.
+/// Git answers such a text all the same, and only warns that another commit may be meant.
+#[test]
+fn a_revision_git_warns_about_is_refused() {
+    let f = fixture();
+    f.repo.git(&["tag", "main", &f.a]);
+    f.repo.git(&["tag", "-a", "-m", "t", "v1", &f.a]);
+    let tag = f.repo.git(&["rev-parse", "v1"]);
+    for id in [&f.a, &tag] {
+        f.repo
+            .git(&["update-ref", &format!("refs/heads/{id}"), &f.b]);
+    }
+    for warns in ["true", "false"] {
+        f.repo.git(&["config", "core.warnAmbiguousRefs", warns]);
+        for args in [
+            &["--base", "main"][..],
+            &["--base", "HEAD", "--head", "main"][..],
+            &["--commit", "main"][..],
+        ] {
+            let e = refused(args, &f.repo.dir, f.home.path());
+            assert_refusal(&e, "invalid_revision", "`refs/tags/<name>`");
+            let message = e["message"].as_str().unwrap();
+            assert!(
+                message.contains("warning: refname 'main' is ambiguous"),
+                "{e}"
+            );
+        }
+    }
+    // A full object ID wins over a ref of that name.
+    for (spec, commit) in [
+        ("refs/heads/main", &f.b),
+        ("refs/tags/main", &f.a),
+        (&f.a, &f.a),
+        (&tag, &f.a),
+    ] {
+        let v = ok_json_env(&["--base", spec], &f.repo.dir, f.home.path());
+        assert_eq!(v["selection"]["base"]["commit"], *commit, "{spec}: {v}");
+    }
+}
+
+/// Git matches `^{/…}` by characters or by bytes, as the caller's locale says.
+#[test]
+fn a_history_search_reads_characters_as_the_callers_shell_does() {
+    let r = GitRepo::new();
+    r.write("a.txt", "1");
+    let plain = r.commit_all("fix hello");
+    r.write("a.txt", "2");
+    let accented = r.commit_all("fix h\u{e9}llo");
+    let probe = r
+        .command()
+        .env("LC_ALL", "C.UTF-8")
+        .args(["rev-parse", "HEAD^{/fix h.llo}"])
+        .output()
+        .unwrap();
+    if String::from_utf8_lossy(&probe.stdout).trim() != accented {
+        std::io::stderr()
+            .write_all(b"SKIPPED: git has no C.UTF-8 locale here\n")
+            .unwrap();
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let args = ["snapshot", "--json", "--base", "HEAD^{/fix h.llo}"];
+    for (locale, expected) in [
+        (&[("LC_ALL", "C.UTF-8")][..], &accented),
+        (
+            &[("LC_ALL", ""), ("LC_CTYPE", "C.UTF-8"), ("LANG", "C")],
+            &accented,
+        ),
+        (
+            &[("LC_ALL", ""), ("LC_CTYPE", ""), ("LANG", "C.UTF-8")],
+            &accented,
+        ),
+        (&[("LC_ALL", "C"), ("LANG", "C.UTF-8")], &plain),
+    ] {
+        let mut env = vec![("BLINDHUNK_HOME", home.path())];
+        env.extend(locale.iter().map(|&(k, v)| (k, Path::new(v))));
+        let out = run_blindhunk_env(&args, &r.dir, &env);
+        assert_eq!(out.status.code(), Some(0), "{locale:?}: {out:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            v["selection"]["base"]["commit"], *expected,
+            "{locale:?}: {v}"
+        );
+    }
+}
+
+/// The silent exit 128 that means "no such revision" is the first step's alone, and the question
+/// about warnings fails like any other git run.
 #[test]
 fn a_failed_peel_is_not_an_unknown_revision() {
     let f = fixture();
-    let stub = git_except(&format!("*'{}^{{commit}}'", f.a), "exit 128");
-    let out = run_blindhunk_env(
-        &["snapshot", "--json", "--base", &f.a],
-        &f.repo.dir,
-        &[("BLINDHUNK_HOME", f.home.path()), ("PATH", stub.path())],
-    );
-    assert_eq!(out.status.code(), Some(3), "{out:?}");
-    let e: Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(e["error"]["code"], "git_failed", "{e}");
+    for (pattern, then, spec) in [
+        (format!("*'{}^{{commit}}'", f.a), "exit 128", f.a.as_str()),
+        ("*warnAmbiguousRefs=true*".to_owned(), "kill -9 $$", "HEAD"),
+    ] {
+        let stub = git_except(&pattern, then);
+        let out = run_blindhunk_env(
+            &["snapshot", "--json", "--base", spec],
+            &f.repo.dir,
+            &[("BLINDHUNK_HOME", f.home.path()), ("PATH", stub.path())],
+        );
+        assert_eq!(out.status.code(), Some(3), "{pattern}: {out:?}");
+        let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(e["error"]["code"], "git_failed", "{pattern}: {e}");
+    }
 }
 
 #[test]
@@ -1172,14 +1263,37 @@ fn a_reflog_date_is_read_in_the_callers_time_zone() {
     let second = commit_at("2023-11-15T00:00:00Z", "two");
     let home = tempfile::tempdir().unwrap();
     let args = ["snapshot", "--json", "--base", "main@{2023-11-15 07:00:00}"];
+    let zones = r.tmp.path().join("zones");
+    fs::create_dir(&zones).unwrap();
     // 07:00 is after the second commit in UTC, and before it twelve hours to the east.
-    for (zone, expected) in [("UTC0", &second), ("XXX-12", &first)] {
-        let env = [("BLINDHUNK_HOME", home.path()), ("TZ", Path::new(zone))];
+    let mut cases = vec![("UTC0", &second), ("XXX-12", &first)];
+    // The same twelve hours from a zone file that is only under `TZDIR`.
+    match fs::copy("/usr/share/zoneinfo/Etc/GMT-12", zones.join("Here")) {
+        Ok(_) => cases.push(("Here", &first)),
+        Err(e) => std::io::stderr()
+            .write_all(format!("SKIPPED: TZDIR, no zone file: {e}\n").as_bytes())
+            .unwrap(),
+    }
+    for (zone, expected) in cases {
+        let env = [
+            ("BLINDHUNK_HOME", home.path()),
+            ("TZ", Path::new(zone)),
+            ("TZDIR", &zones),
+        ];
         let out = run_blindhunk_env(&args, &r.dir, &env);
         assert_eq!(out.status.code(), Some(0), "{zone}: {out:?}");
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["selection"]["base"]["commit"], *expected, "{zone}: {v}");
     }
+    // Before the reflog starts git answers with its oldest entry, and says so.
+    let e = refused(
+        &["--base", "main@{2023-11-01 00:00:00}"],
+        &r.dir,
+        home.path(),
+    );
+    assert_refusal(&e, "invalid_revision", "commit ID");
+    let message = e["message"].as_str().unwrap();
+    assert!(message.contains("only goes back to"), "{e}");
 }
 
 /// `<rev>:<path>` names something inside a revision, whatever the trees hold: never a revision.
@@ -1212,11 +1326,27 @@ fn a_revision_that_names_a_path_is_invalid() {
             vec!["--base", spec, "--merge-base"],
         ]
     };
-    for spec in ["HEAD:dir", ":dir", "HEAD:sub", ":sub"] {
+    for spec in [
+        "HEAD:dir",
+        ":dir",
+        "HEAD:sub",
+        ":sub",
+        "HEAD^{tree}:sub",
+        "HEAD@{0}:./sub",
+        "foo{bar:x",
+    ] {
         for args in selections(spec) {
             let e = refused(&args, &r.dir, home.path());
             assert_eq!(e["code"], "invalid_revision", "{args:?}: {e}");
-            assert!(remedy_of(&e).contains("the revision alone"), "{e}");
+            let remedy = remedy_of(&e);
+            for part in [
+                "the revision alone",
+                "relative to the repository root",
+                "`--staged`",
+                "write `.`",
+            ] {
+                assert!(remedy.contains(part), "{part}: {e}");
+            }
         }
     }
     // Git reads `./` from the directory it runs in, not from the one asked about.
@@ -1314,12 +1444,15 @@ fn a_tree_that_holds_a_path_twice_is_refused() {
             assert_eq!(e["code"], "git_failed", "{args:?}: {e}");
             let remedy = remedy_of(&e);
             assert!(
-                remedy.contains("`git branch <new> <commit>`")
-                    && remedy.contains("`git symbolic-ref HEAD refs/heads/<new>`"),
+                remedy.contains("`git branch <keep> HEAD`")
+                    && remedy.contains("`git branch <new> <commit>`")
+                    && remedy.contains("`git symbolic-ref HEAD refs/heads/<new>`")
+                    && remedy.contains("HEAD is then on `<new>`"),
                 "{e}"
             );
         }
         // The remedy, followed.
+        r.git(&["branch", "-f", "keep", "HEAD"]);
         r.git(&["branch", "-f", "safe", &clean]);
         r.git(&["symbolic-ref", "HEAD", "refs/heads/safe"]);
         ok_json_env(&[], &r.dir, home.path());
@@ -1330,15 +1463,16 @@ fn a_tree_that_holds_a_path_twice_is_refused() {
 #[test]
 fn an_index_that_holds_a_path_twice_is_refused() {
     let r = GitRepo::new();
-    r.write("a", "one\n");
+    r.write("*", "one\n");
     r.commit_all("base");
     r.write("b", "two\n");
-    r.git(&["add", "b"]);
-    // Renaming the second entry in place leaves two of `a`; git does not check the checksum.
+    r.write("c", "three\n");
+    r.git(&["add", "b", "c"]);
+    // Renaming the second entry in place leaves two of `*`; git does not check the checksum.
     let index = r.path(".git/index");
     let mut bytes = fs::read(&index).unwrap();
     let at = bytes.windows(4).position(|w| w == [0, 1, b'b', 0]).unwrap();
-    bytes[at + 2] = b'a';
+    bytes[at + 2] = b'*';
     let end = bytes.len() - 20;
     bytes[end..].fill(0);
     fs::write(&index, &bytes).unwrap();
@@ -1347,17 +1481,19 @@ fn an_index_that_holds_a_path_twice_is_refused() {
         let e = refused(args, &r.dir, home.path());
         assert_eq!(e["code"], "git_failed", "{args:?}: {e}");
         let message = e["message"].as_str().unwrap();
-        assert!(message.contains("the index holds `a` twice"), "{e}");
+        assert!(message.contains("the index holds `*` twice"), "{e}");
         let remedy = remedy_of(&e);
         assert!(
             remedy.contains("git rev-parse --git-path index")
-                && remedy.contains("`git reset -- <path>`"),
+                && remedy.contains("`git --literal-pathspecs reset -- '<path>'`")
+                && remedy.contains("`git --literal-pathspecs add '<path>'`"),
             "{e}"
         );
     }
-    // The remedy, followed.
+    // The remedy, followed: the other staged file stays, though the path reads as a pattern.
     fs::copy(&index, r.tmp.path().join("index.saved")).unwrap();
-    r.git(&["reset", "-q", "--", "a"]);
+    r.git(&["--literal-pathspecs", "reset", "-q", "--", "*"]);
+    assert_eq!(r.git(&["diff", "--cached", "--name-only"]), "c");
     ok_json_env(&["--staged"], &r.dir, home.path());
 }
 

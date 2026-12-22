@@ -25,7 +25,10 @@ impl From<Refusal> for CliError {
                 "search from a revision instead, as `<revision>^{/text}` (`HEAD^{/text}`), then rerun `blindhunk snapshot`",
             ),
             Refusal::InvalidRevision(rev) if names_a_path(rev) => Some(
-                "give the revision alone, without `:<path>` (`--paths <path>` limits the result to it), then rerun `blindhunk snapshot`",
+                "give the revision alone, without `:<path>` (`--paths <path>`, relative to the repository root, limits the result to it); for the index (`:<path>`) use `--staged`; in a `^{/text}` search write `.` for a `{` or `}` of the text; then rerun `blindhunk snapshot`",
+            ),
+            Refusal::WarnedRevision { .. } => Some(
+                "give the ref by its full name (`refs/heads/<name>`, `refs/tags/<name>`, `refs/remotes/<remote>/<name>`), or give the full commit ID you mean, which works whatever the warning is about (a reflog, `<ref>@{…}`, for example); then rerun `blindhunk snapshot`",
             ),
             // The list it names is empty: say what fills it.
             Refusal::UnknownTaskStart { known, .. } if known.is_empty() => Some(
@@ -39,7 +42,7 @@ impl From<Refusal> for CliError {
                 Some(json!({"arguments": [a, b]})),
             ),
             Refusal::InvalidArgument(_) => (ErrorCode::InvalidArgument, None),
-            Refusal::InvalidRevision(rev) => {
+            Refusal::InvalidRevision(rev) | Refusal::WarnedRevision { rev, .. } => {
                 (ErrorCode::InvalidRevision, Some(json!({"revision": rev})))
             }
             Refusal::DamagedHead(_) => (
@@ -106,10 +109,10 @@ fn git_remedy(e: &GitError) -> Option<&'static str> {
         }),
         // HEAD's tree is read whatever is compared, so a HEAD that holds the path has to move.
         GitError::Repeated { tree: Some(_), .. } => Some(
-            "`git fsck` reports such a tree; compare commits that do not hold it. If HEAD holds it, run `git branch <new> <commit>` for a commit that does not, then `git symbolic-ref HEAD refs/heads/<new>` (files and staged changes stay), then rerun `blindhunk snapshot`",
+            "`git fsck` reports such a tree; compare commits that do not hold it. If HEAD holds it: name a detached HEAD first (`git branch <keep> HEAD`), then run `git branch <new> <commit>` for a commit that does not and `git symbolic-ref HEAD refs/heads/<new>` (files and staged changes stay, and HEAD is then on `<new>`), then rerun `blindhunk snapshot`",
         ),
         GitError::Repeated { tree: None, .. } => Some(
-            "keep a copy of the index (`cp \"$(git rev-parse --git-path index)\" <copy>`), then run `git reset -- <path>` for that path from the top of the work tree: what is staged for it goes back to HEAD's version, other staged changes and all files stay; stage it again with `git add <path>`, then rerun `blindhunk snapshot`",
+            "keep a copy of the index (`cp \"$(git rev-parse --git-path index)\" <copy>`), then run `git --literal-pathspecs reset -- '<path>'` for that path from the top of the work tree: what is staged for it goes back to HEAD's version, other staged changes and all files stay; stage it again with `git --literal-pathspecs add '<path>'`, then rerun `blindhunk snapshot`",
         ),
         // A commit cannot be edited: only what it names can come back.
         GitError::ParentNotACommit { .. } => Some(

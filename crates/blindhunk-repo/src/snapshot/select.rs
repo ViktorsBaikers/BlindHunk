@@ -38,6 +38,11 @@ pub enum Refusal {
     Conflicting(&'static str, &'static str),
     InvalidArgument(String),
     InvalidRevision(String),
+    /// Git resolves `rev` and warns that another commit may be meant; with its words.
+    WarnedRevision {
+        rev: String,
+        said: String,
+    },
     /// `HEAD` names no commit although its branch is not unborn; with Git's message, if it gave
     /// one.
     DamagedHead(Option<String>),
@@ -58,6 +63,12 @@ impl fmt::Display for Refusal {
             Self::Conflicting(a, b) => write!(f, "{a} cannot be combined with {b}"),
             Self::InvalidArgument(m) => f.write_str(m),
             Self::InvalidRevision(r) => write!(f, "`{r}` does not name a commit"),
+            Self::WarnedRevision { rev, said } => {
+                write!(
+                    f,
+                    "git may not answer `{rev}` with the commit you mean; {said}"
+                )
+            }
             Self::DamagedHead(said) => {
                 f.write_str(
                     "`HEAD` does not name a commit: it, its branch or the commit it names is damaged",

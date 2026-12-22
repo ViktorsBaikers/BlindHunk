@@ -183,7 +183,7 @@ impl ErrorCode {
                 "compare two explicit revisions with `blindhunk snapshot --base <A> --head <B>`"
             }
             Self::ShallowHistory => {
-                "fetch the missing history with `git fetch --no-prune --unshallow`"
+                "check the spelling of the revision, then fetch the missing history with `git fetch --no-prune --unshallow`; a fetch brings no reflog entries (`<ref>@{<n>}`, `<ref>@{<date>}`)"
             }
             Self::UnknownTaskStart => "pick one of the IDs in `details.task_start_ids`",
             Self::AmbiguousRoot => "pass a full root ID from `details.root_ids`",

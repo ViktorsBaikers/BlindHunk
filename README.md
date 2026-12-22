@@ -99,10 +99,14 @@ as git reads them from the commits themselves: grafts, replace refs and the comm
 that `--commit` compares with must be a commit (not a tag, a tree or a missing object), else it exits 3 `git_failed`; no
 other parent is checked. `core.ignoreCase` has no effect where the file system tells case apart.
 
-A text that starts with `^` or holds a `:` outside braces (`HEAD:dir`, `:path`, `:/text`) is not a revision: it exits 3
-`invalid_revision` in every clone. To search history, use `<revision>^{/text}`. `@{push}` and short IDs follow the
-repository's configuration, with `core.disambiguate=committish`, never the user's global one; `<ref>@{<date>}` is read
-in the caller's `TZ`.
+A text that starts with `^` or holds a `:` outside the braces of `@{…}` and `^{…}` (`HEAD:dir`, `:path`, `:/text`) is
+not a revision: it exits 3 `invalid_revision` in every clone. So does a revision that git answers with a warning, such as
+a name that is both a tag and a branch or a date before the start of the reflog: give the full ref name or a commit ID (a
+full ID is never questioned). To search history, use `<revision>^{/text}`, with `.` for a `{` or `}` of the text.
+`@{push}` and short IDs follow the repository's configuration, with `core.disambiguate=committish`, never the user's
+global one. As in the caller's shell, `^{/text}` matches by the character type (`LC_ALL`, `LC_CTYPE`, `LANG`) and
+`<ref>@{<date>}` is read in `TZ` (with `TZDIR`). `HOME` is not passed to git, so `~` in the repository's configuration
+does not expand.
 
 In a shallow clone these exit 3 `shallow_history`: a first parent that does not resolve to a commit, held or not; any
 revision that does not resolve (the forms above excepted); a revision that searches history (`^{/text}`); a missing
@@ -166,7 +170,7 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `invalid_replay` | 3 | The `--replay` file is unreadable, over 16 MiB, not JSON, `schema_version` is not 1, or it is not a report v1 |
 | `output_exists` | 3 | The `--output` path already exists (even as a dangling symlink); its bytes stay unchanged |
 | `io_error` | 3 | Writing the report failed (missing directory, permissions, closed disk), or the `snapshot` PATH cannot be read |
-| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit (a text with a leading `^` or a `:` outside braces never does), or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said, when it said anything) |
+| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit or git warns about it, or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said, when it said anything) |
 | `missing_merge_base` | 3 | `snapshot --merge-base` found no common ancestor of the two revisions |
 | `shallow_history` | 3 | The clone is shallow and a revision, parent or merge base is missing or cannot be proven, or a revision searches history |
 | `unknown_task_start` | 3 | `snapshot --task-start` names an ID that was never captured for this worktree |
