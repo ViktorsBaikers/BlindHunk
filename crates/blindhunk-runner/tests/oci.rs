@@ -18,6 +18,7 @@ use serde_json::Value;
 use std::io;
 use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1143,9 +1144,11 @@ fn prepare_plan_runs_with_bridge_network_rw_deps_and_ro_lock() {
     assert!(labelled(&id).is_empty());
 }
 
+#[cfg(feature = "test-hooks")]
 /// Removes test-created containers by id, even on a failure.
 struct RemoveIds(Vec<String>);
 
+#[cfg(feature = "test-hooks")]
 impl Drop for RemoveIds {
     fn drop(&mut self) {
         for id in &self.0 {
@@ -1154,10 +1157,12 @@ impl Drop for RemoveIds {
     }
 }
 
+#[cfg(feature = "test-hooks")]
 fn exists(id: &str) -> bool {
     !docker(&["ps", "-aq", "--no-trunc", "--filter", &format!("id={id}")]).is_empty()
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn remove_by_label_leaves_other_runs_and_unlabelled_containers() {
     if !docker_gate() {
@@ -1732,4 +1737,128 @@ fn a_cancel_before_create_creates_nothing() {
         assert!(!created.exists(), "{tag}: docker create ran");
         assert!(empty_dir(tmp.path().join(tag).as_path()));
     }
+}
+
+/// DEC-042: the Docker client's proxy settings and the container's log stay outside the sandbox.
+#[test]
+fn proxies_and_the_container_log_are_cut_off() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let config = dir_in(tmp.path(), "config");
+    let url = "\"http://user:PROXYSENTINEL@proxy:1\"";
+    let proxies = format!(
+        r#"{{"proxies":{{"default":{{"httpProxy":{url},"httpsProxy":{url},"ftpProxy":{url},"noProxy":{url},"allProxy":{url}}}}}}}"#
+    );
+    std::fs::write(config.join("config.json"), proxies).unwrap();
+    let run = |tag: &str, plan: &Plan, wrapper: &str| {
+        let id = run_id(tag);
+        let log = tmp.path().join(format!("{tag}.log"));
+        let docker = logging_docker(&dir_in(tmp.path(), &format!("bin-{tag}")), &log, wrapper);
+        let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, docker);
+        let client = ("DOCKER_CONFIG".into(), config.display().to_string());
+        ctx.docker.env.push(client);
+        let r = execute(plan, &ctx);
+        assert!(labelled(&id).is_empty(), "{tag}");
+        (r, calls(&log))
+    };
+    let script = "cat /proc/1/environ | tr '\\0' '\\n'; echo LOG > /proc/1/fd/1; true";
+    let mut prepare = iso(script);
+    prepare.kind = PlanKind::Prepare;
+    prepare.mapping.deps = Some(dir_in(tmp.path(), "deps"));
+    for (tag, plan) in [("cut-run", iso(script)), ("cut-prepare", prepare)] {
+        let (r, seen) = run(tag, &plan, "exec docker \"$@\"\n");
+        assert_eq!(r.termination, Termination::Exited(0), "{tag}: {}", text(&r));
+        let out = text(&r);
+        assert!(!out.contains("PROXYSENTINEL"), "{tag}: {out}");
+        for name in ["HTTP", "HTTPS", "FTP", "NO", "ALL"] {
+            for name in [
+                format!("{name}_PROXY"),
+                format!("{}_proxy", name.to_lowercase()),
+            ] {
+                let empty = format!("{name}=");
+                assert!(out.lines().any(|l| l == empty), "{tag}: {name}: {out}");
+            }
+        }
+        let create = seen.iter().find(|c| c[0] == "create").unwrap();
+        let driver = create.windows(2).any(|w| w == ["--log-driver", "none"]);
+        assert!(driver, "{tag}: {create:?}");
+    }
+    // A container that did not get one of the two is refused before anything runs in it.
+    for (tag, flag, why) in [
+        (
+            "kept-proxy",
+            "--env",
+            "a proxy setting reached the container",
+        ),
+        ("kept-log", "--log-driver", "the container logs to the host"),
+    ] {
+        let drop_flag = format!(
+            "if [ \"$1\" = create ]; then skip=; for a do shift; \
+             if [ -n \"$skip\" ]; then skip=; continue; fi; \
+             case \"$a\" in {flag}) skip=1; continue;; esac; set -- \"$@\" \"$a\"; done; fi\n\
+             exec docker \"$@\"\n"
+        );
+        let (r, seen) = run(tag, &iso("true"), &drop_flag);
+        let said = &refusal(&r).diagnostics[0];
+        assert!(said.contains(why), "{tag}: {said}");
+        assert!(seen.iter().all(|c| c[0] != "start"), "{tag}");
+    }
+}
+
+/// DEC-044: output that something else still holds open is not read to its end, so it cannot pass.
+#[test]
+fn isolated_output_held_open_is_not_a_pass() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let id = run_id("held");
+    // Only the plan's own `docker exec` leaves a process holding its pipes.
+    let held = script(
+        &dir_in(tmp.path(), "bin").join("docker"),
+        "case \"$*\" in *'/env -i '*) sleep 4 & ;; esac\nexec docker \"$@\"\n",
+    );
+    let r = execute(
+        &iso("echo done"),
+        &ctx_with(&dir_in(tmp.path(), "temp"), &id, held),
+    );
+    assert!(
+        matches!(&r.termination, Termination::BudgetUnobservable(why) if why.contains("not read to its end")),
+        "{:?}",
+        r.termination
+    );
+    assert!(labelled(&id).is_empty());
+}
+
+/// DEC-044: a socket this user may not use is not a Docker to install or start.
+#[test]
+fn a_denied_docker_socket_is_named_in_the_remedy() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("docker.sock");
+    let _socket = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root connects whatever the mode: fail there, never pass without the denial.
+    let open = UnixStream::connect(&path).err().map(|e| e.kind());
+    let denied = Some(io::ErrorKind::PermissionDenied);
+    assert_eq!(open, denied, "run this test as an ordinary user, not root");
+    let mut ctx = ctx(&dir_in(tmp.path(), "temp"), &run_id("denied"));
+    // A context would override the host.
+    ctx.docker
+        .env
+        .retain(|(k, _)| !matches!(k.as_str(), "DOCKER_HOST" | "DOCKER_CONTEXT"));
+    let host = format!("unix://{}", path.display());
+    ctx.docker.env.push(("DOCKER_HOST".into(), host));
+    let r = execute(&iso("true"), &ctx);
+    let want = format!(
+        "your user may not use the Docker socket; join the `docker` group (root-equivalent) or run rootless Docker, then run {REMEDY}"
+    );
+    assert_eq!(refusal(&r).remedy, want, "{}", text(&r));
 }

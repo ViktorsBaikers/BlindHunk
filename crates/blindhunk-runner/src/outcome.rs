@@ -19,10 +19,8 @@ pub const TRUSTED_LOCAL_RISKS: [&str; 4] = [
     "polled caps may overshoot by one poll interval before the kill",
     "a scratch tree deeper than 128 levels cannot be measured and ends the run as budget_unobservable",
 ];
-pub const ISOLATED_RISKS: [&str; 2] = [
-    "the host kernel is shared, so this is not a hostile multi-tenant sandbox",
-    "staged inputs are readable by other local users who know the random path",
-];
+pub const ISOLATED_RISKS: [&str; 1] =
+    ["the host kernel is shared, so this is not a hostile multi-tenant sandbox"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cap {

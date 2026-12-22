@@ -69,6 +69,14 @@ fn refusal(plan: &Plan, ctx: &Context) -> Option<Refusal> {
     None
 }
 
+/// Runs `plan` to its end, or refuses it; the only way to run one. It cleans up on every path it
+/// survives. See [`Context`] for what the caller owes it.
+///
+/// While a trusted-local run is on, the caller must not start a process in a new session (`setsid`):
+/// the run's cleanup takes such a process for one that escaped, and kills it.
+///
+/// `Exited(0)` alone is not a clean run: with `skipped_inputs` the program did not see all it was
+/// given, and with `refused_artifacts` not all it wrote was collected.
 pub fn execute(plan: &Plan, ctx: &Context) -> RunResult {
     if let Some(refusal) = refusal(plan, ctx) {
         return RunResult::refused(ctx.run_id.clone(), plan, refusal);

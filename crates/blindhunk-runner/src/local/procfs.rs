@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// A process is told apart from a later reuse of its pid by its start time.
@@ -74,23 +75,53 @@ pub fn parse_stat(text: &str) -> Option<Stat> {
     })
 }
 
-pub fn read_stat(proc_root: &Path, pid: u32) -> Option<Stat> {
-    let text = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
-    parse_stat(&text)
+/// What `/proc` says of `pid`: `None` only when there is no such process, an error when its record
+/// is there and cannot be read or parsed.
+pub fn record(proc_root: &Path, pid: u32) -> io::Result<Option<Stat>> {
+    // Bytes: a process name is not always UTF-8, and it never reaches past the last `)`.
+    match std::fs::read(proc_root.join(pid.to_string()).join("stat")) {
+        Ok(bytes) => parse_stat(&String::from_utf8_lossy(&bytes))
+            .map(Some)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
+
+/// The record that names an identity; `None` also when it cannot be read.
+pub fn read_stat(proc_root: &Path, pid: u32) -> Option<Stat> {
+    record(proc_root, pid).ok().flatten()
+}
+
+/// Process ids with their records.
+type Table = Vec<(u32, Stat)>;
 
 /// Every process under `proc_root`; fails when the directory cannot be read.
 pub fn list(proc_root: &Path) -> io::Result<Vec<(u32, Stat)>> {
-    let mut table = Vec::new();
+    list_all(proc_root).map(|(table, _)| table)
+}
+
+/// `list`, with the processes of this user whose record cannot be read or parsed.
+pub(crate) fn list_all(proc_root: &Path) -> io::Result<(Table, Vec<u32>)> {
+    // SAFETY: no arguments and no failure mode.
+    let me = unsafe { libc::geteuid() };
+    let (mut table, mut unreadable) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(proc_root)? {
-        let name = entry?.file_name();
-        if let Some(pid) = name.to_str().and_then(|n| n.parse().ok())
-            && let Some(stat) = read_stat(proc_root, pid)
-        {
-            table.push((pid, stat));
+        let entry = entry?;
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        match record(proc_root, pid) {
+            Ok(Some(stat)) => table.push((pid, stat)),
+            Ok(None) => {}
+            // Another user's process is none of a run's, and `hidepid` hides it this way.
+            Err(_) if entry.path().metadata().is_ok_and(|m| m.uid() == me) => unreadable.push(pid),
+            Err(_) => {}
         }
     }
-    Ok(table)
+    Ok((table, unreadable))
 }
 
 /// Processes in `table` outside `tracked` whose parent chain reaches a tracked process. With
@@ -149,15 +180,22 @@ pub fn rss_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
     Some(pages.saturating_mul(page))
 }
 
-/// True while the identity is a live (not zombie) process with the same start time.
+/// True while the identity may be a live (not zombie) process: its record matches, or cannot be
+/// read.
 pub fn is_alive(proc_root: &Path, id: &Identity) -> bool {
-    read_stat(proc_root, id.pid).is_some_and(|s| s.starttime == id.starttime && s.state != 'Z')
+    record(proc_root, id.pid).map_or(true, |s| s.is_some_and(|s| same(&s, id)))
+}
+
+fn same(stat: &Stat, id: &Identity) -> bool {
+    stat.starttime == id.starttime && stat.state != 'Z'
 }
 
 /// Signals the process only when its start time still matches; true when a signal was sent.
 /// Through a pidfd where the kernel has one, so a pid reused after the check is not signalled.
 pub fn kill_identity(proc_root: &Path, id: &Identity, signal: i32) -> bool {
     let pid = id.pid as libc::pid_t;
+    // Only a record that was read proves whose pid it is.
+    let proven = || read_stat(proc_root, id.pid).is_some_and(|s| same(&s, id));
     #[cfg(target_os = "linux")]
     {
         // SAFETY: `pidfd_open` takes only integers.
@@ -171,7 +209,7 @@ pub fn kill_identity(proc_root: &Path, id: &Identity, signal: i32) -> bool {
             let send = || unsafe {
                 libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0)
             };
-            if !is_alive(proc_root, id) {
+            if !proven() {
                 return false;
             }
             if send() == 0 {
@@ -186,7 +224,7 @@ pub fn kill_identity(proc_root: &Path, id: &Identity, signal: i32) -> bool {
         }
     }
     // SAFETY: plain `kill` on a pid whose identity was just re-checked.
-    is_alive(proc_root, id) && unsafe { libc::kill(pid, signal) } == 0
+    proven() && unsafe { libc::kill(pid, signal) } == 0
 }
 
 /// Clock ticks per second, the unit of the `/proc` CPU times.

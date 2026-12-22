@@ -530,13 +530,11 @@ fn isolated_cap_statuses_recorded() {
         )
         .0;
     let r = run(&iso("true"), &ctx);
-    assert!(
-        r.execution.refusals[0]
-            .remedy
-            .starts_with("install or start Docker"),
-        "{:?}",
-        r.execution.refusals
-    );
+    // DEC-044: the version check passed, so Docker is running; the failing step is named.
+    let remedy = &r.execution.refusals[0].remedy;
+    let want =
+        "the create step failed (\"exit 1: daemon broke\"); fix what Docker reports, then run ";
+    assert!(remedy.starts_with(want), "{remedy}");
 }
 
 fn assert_remedy(remedy: &str, limit: &str) {

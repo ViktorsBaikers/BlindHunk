@@ -372,13 +372,10 @@ fn parse(bytes: &[u8]) -> Result<Vec<Record>, String> {
 
 /// True only on proof: no such process, another start time, or a zombie.
 fn owner_dead(proc_root: &Path, owner: Owner) -> bool {
-    match fs::read_to_string(proc_root.join(owner.pid.to_string()).join("stat")) {
-        Ok(text) => procfs::parse_stat(&text)
-            .is_some_and(|s| s.starttime != owner.starttime || s.state == 'Z'),
-        Err(e) => {
-            (e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH))
-                && proc_root.join("self/stat").exists()
-        }
+    match procfs::record(proc_root, owner.pid) {
+        Ok(Some(s)) => s.starttime != owner.starttime || s.state == 'Z',
+        Ok(None) => proc_root.join("self/stat").exists(),
+        Err(_) => false,
     }
 }
 
@@ -388,6 +385,8 @@ fn kill_matched(proc_root: &Path, records: &[Record]) -> (bool, Option<String>) 
     // A pid past `i32::MAX` would reach `kill` as a negative number, which names a group.
     let ours = |pid: u32| pid > 1 && i32::try_from(pid).is_ok() && pid != std::process::id();
     let mut targets: Vec<Identity> = Vec::new();
+    // Journaled, but its record cannot be read: never signalled, and never taken for gone.
+    let mut blind = None;
     for record in records {
         let (Record::Root {
             pid,
@@ -403,13 +402,15 @@ fn kill_matched(proc_root: &Path, records: &[Record]) -> (bool, Option<String>) 
             continue;
         };
         let matches = |s: procfs::Stat| s.starttime == starttime && s.pgid == pgid;
-        if ours(pid) && procfs::read_stat(proc_root, pid).is_some_and(matches) {
-            targets.push(Identity {
+        match procfs::record(proc_root, pid) {
+            Ok(Some(s)) if ours(pid) && matches(s) => targets.push(Identity {
                 pid,
                 starttime,
                 pgid,
                 session: 0,
-            });
+            }),
+            Err(_) if ours(pid) => blind = Some(pid),
+            _ => {}
         }
     }
     // Parent links are read while the parents live, and a stopped process forks no more.
@@ -444,7 +445,8 @@ fn kill_matched(proc_root: &Path, records: &[Record]) -> (bool, Option<String>) 
     let failed = targets
         .iter()
         .find(|id| alive(id))
-        .map(|id| format!("could not kill process {}", id.pid));
+        .map(|id| format!("could not kill process {}", id.pid))
+        .or_else(|| blind.map(|pid| format!("cannot read the record of process {pid}")));
     (!signalled.is_empty(), failed)
 }
 

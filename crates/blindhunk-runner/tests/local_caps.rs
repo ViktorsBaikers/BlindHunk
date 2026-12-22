@@ -751,4 +751,98 @@ mod linux {
         unobservable(&r, &link);
         assert!(empty_dir(&root));
     }
+
+    /// DEC-042: a process name that is not UTF-8 hides nothing from the caps or the kill.
+    #[test]
+    fn a_child_with_a_non_utf8_name_is_counted_and_killed() {
+        let _watchdog = support::watchdog();
+        let (tmp, root) = temp_root();
+        let under = tmp.path().canonicalize().unwrap();
+        // `\xff\xfe`, and a name whose two-byte last letter the kernel cuts at 15 bytes.
+        for name in ["\\377\\376", "aaaaaaaaaaaaaa\\303\\251"] {
+            // In a new session; `dd` keeps 100 MiB until `sleep` ends, so nothing outlives it.
+            let mut p = sh(&format!(
+                "n=$(printf '{name}'); cp \"$(command -v dd)\" \"./$n\"; \
+                 setsid sh -c '\"./$0\" if=/dev/zero bs=100M count=1 | sleep 8' \"$n\" & sleep 8"
+            ));
+            p.caps.memory = 64 << 20;
+            p.caps.wall_time = Duration::from_secs(12);
+            let r = run_clean(&p, &root);
+            assert_eq!(
+                r.termination,
+                Termination::CapExceeded(Cap::Memory),
+                "{name}"
+            );
+            let left = std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+                std::fs::read_link(e.path().join("exe")).is_ok_and(|exe| exe.starts_with(&under))
+            });
+            assert!(!left, "{name}: the process is still running");
+        }
+    }
+
+    /// Points the run's `/proc` at one that holds its root and a record nothing can parse.
+    struct Blind(PathBuf);
+
+    impl RunObserver for Blind {
+        fn on_root(&self, pid: u32, _: u64, _: u32) -> io::Result<()> {
+            let fake = self.0.join("fake");
+            std::os::unix::fs::symlink(format!("/proc/{pid}"), fake.join(pid.to_string()))?;
+            std::os::unix::fs::symlink(&fake, self.0.join("next"))?;
+            std::fs::rename(self.0.join("next"), self.0.join("proc"))
+        }
+    }
+
+    /// DEC-042: a record that exists but cannot be parsed leaves the caps unmeasured.
+    #[test]
+    fn a_process_record_that_cannot_be_parsed_ends_the_run_unobservable() {
+        let _watchdog = support::watchdog();
+        let (tmp, root) = temp_root();
+        let _sweep = Sweep::new(30);
+        std::fs::create_dir_all(tmp.path().join("fake/4000000")).unwrap();
+        std::fs::write(tmp.path().join("fake/4000000/stat"), "no record").unwrap();
+        std::os::unix::fs::symlink("/proc", tmp.path().join("proc")).unwrap();
+        let mut ctx = context(&root, Vec::new());
+        ctx.proc_root = tmp.path().join("proc");
+        ctx.observer = Some(Arc::new(Blind(tmp.path().into())));
+        let mut p = sh(&format!("exec sleep {}", mark(30)));
+        p.caps.wall_time = Duration::from_secs(4);
+        let r = execute(&p, &ctx);
+        assert!(
+            matches!(&r.termination, Termination::BudgetUnobservable(why) if why.contains("4000000")),
+            "{:?}",
+            r.termination
+        );
+        assert!(empty_dir(&root));
+    }
+
+    /// Takes the run's stdout for itself, out of the run's reach.
+    #[derive(Default)]
+    struct Holder(Mutex<Option<std::fs::File>>);
+
+    impl RunObserver for Holder {
+        fn on_root(&self, pid: u32, _: u64, _: u32) -> io::Result<()> {
+            let pipe = std::fs::File::options()
+                .write(true)
+                .open(format!("/proc/{pid}/fd/1"))?;
+            *self.0.lock().unwrap() = Some(pipe);
+            Ok(())
+        }
+    }
+
+    /// DEC-044: output that something else still holds open is not read to its end, so it cannot
+    /// pass.
+    #[test]
+    fn output_held_open_past_the_run_is_not_a_pass() {
+        let _watchdog = support::watchdog();
+        let (_tmp, root) = temp_root();
+        let mut ctx = context(&root, Vec::new());
+        ctx.observer = Some(Arc::new(Holder::default()));
+        let r = execute(&sh("sleep 0.5; echo done"), &ctx);
+        assert!(
+            matches!(&r.termination, Termination::BudgetUnobservable(why) if why.contains("not read to its end")),
+            "{:?}",
+            r.termination
+        );
+        assert_eq!(r.stdout, b"done\n");
+    }
 }

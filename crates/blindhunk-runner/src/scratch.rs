@@ -73,11 +73,8 @@ impl Scratch {
         let dir = tempfile::Builder::new()
             .prefix("bh-work-")
             .tempdir_in(root)?;
-        let parent = match mode {
-            Mode::Private => 0o700,
-            Mode::ContainerReadable => 0o711,
-        };
-        std::fs::set_permissions(dir.path(), Permissions::from_mode(parent))?;
+        // Closed to other users; the daemon mounts what is below it, whoever reads it there.
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700))?;
         let mut scratch = Self { dir, mode };
         // Its own removal would cross a mount that `remove_tree` refused to.
         scratch.dir.disable_cleanup(true);
@@ -277,7 +274,8 @@ impl Scratch {
     }
 
     /// Everything under the scratch directory.
-    pub fn usage(&self) -> io::Result<Usage> {
+    #[cfg(test)]
+    fn usage(&self) -> io::Result<Usage> {
         self.usage_exact(u64::MAX, u64::MAX)
     }
 
@@ -1055,7 +1053,7 @@ mod tests {
                 .import(&[input("tool"), input("a/b/data")])
                 .is_empty()
         );
-        assert_eq!(mode(scratch.path()), 0o711);
+        assert_eq!(mode(scratch.path()), 0o700);
         assert_eq!(mode(&scratch.work().join("a/b")), 0o755);
         assert_eq!(mode(&scratch.work().join("a/b/data")), 0o644);
         assert_eq!(mode(&scratch.work().join("tool")), 0o755);

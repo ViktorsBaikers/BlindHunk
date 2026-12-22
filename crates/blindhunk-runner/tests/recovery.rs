@@ -11,8 +11,10 @@ use blindhunk_runner::oci::images::BUSYBOX;
 use blindhunk_runner::outcome::{Cap, RunObserver, Start, Termination};
 use blindhunk_runner::plan::{Context, Input, Plan, Tier};
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1535,4 +1537,55 @@ fn runner_test_hooks_compiled_only_under_feature() {
         }
     }
     assert_eq!(found.len(), 2, "{found:?}");
+}
+
+/// DEC-042: recovery finds and kills a process whose name is not UTF-8.
+#[test]
+fn recovery_finds_a_process_whose_name_is_not_utf8() {
+    let _watchdog = watchdog();
+    let (_tmp, tmp) = temp();
+    let program = tmp.join(OsStr::from_bytes(b"\xff\xfe"));
+    // `cp`: a write descriptor held here would make the copy "Text file busy".
+    let copy = Command::new("cp").arg("/bin/sleep").arg(&program).status();
+    assert!(copy.unwrap().success());
+    let spawned = Command::new(&program).arg("60").process_group(0).spawn();
+    let mut child = Sleeper(spawned.unwrap());
+    let pid = child.0.id();
+    let stat = fs::read(format!("/proc/{pid}/stat")).unwrap();
+    let stat = String::from_utf8_lossy(&stat);
+    let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 1..]
+        .split_whitespace()
+        .collect();
+    let id = (pid, fields[19].parse().unwrap(), fields[2].parse().unwrap());
+    let journal = dir_in(&tmp, "journal");
+    Entry::new("run-name", &tmp).write(&journal, &[root(id)]);
+    assert_eq!(count(&recover(&journal, &ctx(&tmp))), 1);
+    let ended = child.0.try_wait().unwrap();
+    assert!(ended.is_some(), "the process survived recovery");
+}
+
+/// DEC-042: a record that exists but cannot be parsed counts as alive.
+#[test]
+fn recovery_keeps_an_entry_whose_process_record_cannot_be_parsed() {
+    let _watchdog = watchdog();
+    let (_tmp, tmp) = temp();
+    let proc_root = dir_in(&tmp, "proc");
+    for shared in ["sys", "self"] {
+        symlink(Path::new("/proc").join(shared), proc_root.join(shared)).unwrap();
+    }
+    dir_in(&proc_root, "4000000");
+    fs::write(proc_root.join("4000000/stat"), "no record").unwrap();
+    let journal = dir_in(&tmp, "journal");
+    let entry = Entry::new("run-blind", &tmp);
+    fs::create_dir(&entry.scratch).unwrap();
+    let path = entry.write(&journal, &[root((4_000_000, 1, 4_000_000))]);
+    let mut context = ctx(&tmp);
+    context.proc_root = proc_root;
+    let report = recover(&journal, &context);
+    assert!(path.exists() && entry.scratch.exists(), "{report:?}");
+    assert!(
+        report.warnings[0].contains("cannot read the record of process 4000000"),
+        "{:?}",
+        report.warnings
+    );
 }

@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Why a run whose output was not read to its end cannot be judged.
+pub(crate) const CUT: &str =
+    "the output was not read to its end: something else still holds it open";
+
 const SLICE: Duration = Duration::from_millis(5);
 
 /// Bounded reader: keeps at most `cap` bytes and flags the first byte beyond it.

@@ -13,7 +13,7 @@ pub mod images;
 pub mod tar;
 
 use crate::audit;
-use crate::drain::Drain;
+use crate::drain::{CUT, Drain};
 use crate::env::child_env;
 use crate::local::procfs;
 use crate::outcome::{
@@ -30,7 +30,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -89,10 +89,31 @@ fn drain_end(by: Option<Instant>) -> Instant {
     by.map_or(end, |by| end.min(by).max(now + Duration::from_millis(100)))
 }
 
-/// The one place a docker process starts: argv only, the control env and nothing else, no
-/// `setsid`, and one `tool:docker` spawn-log line per process that started.
+/// The one place a docker process starts: argv only, the control env and nothing else, its own
+/// process group (no `setsid`), and one `tool:docker` spawn-log line per process that started.
+/// A terminal's Ctrl-C therefore reaches only BlindHunk, and the client dies when its parent does.
 fn spawn(ctx: &Context, args: &[String]) -> io::Result<Child> {
-    let child = Command::new(&ctx.docker.program)
+    let mut command = Command::new(&ctx.docker.program);
+    command.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `getpid` has no arguments and no failure mode.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the closure makes only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // It may have ended before the call.
+                if libc::getppid() != parent {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            });
+        }
+    }
+    let child = command
         .args(args)
         .env_clear()
         .envs(ctx.docker.env.iter().cloned())
@@ -379,11 +400,22 @@ fn refusal(plan: &Plan, check: &CapabilityCheck) -> Refusal {
         plan.mapping.remedy.clone()
     } else if let Some(fix) = fix {
         format!("{fix}, then run {}", plan.mapping.remedy)
-    } else {
+    } else if let Some(failed) = failed.filter(|c| c.name != "docker") {
+        // `docker version` answered, so Docker runs: the failed step and what it said.
+        let said: String = failed.detail.chars().take(240).collect();
         format!(
-            "install or start Docker so that docker version succeeds, then run {}",
+            "the {name} step failed ({said:?}); fix what Docker reports, then run {}",
             plan.mapping.remedy
         )
+    } else {
+        // A socket this user may not use is not a missing or stopped Docker.
+        let denied = "permission denied while trying to connect";
+        let fix = if failed.is_some_and(|c| c.detail.contains(denied)) {
+            "your user may not use the Docker socket; join the `docker` group (root-equivalent) or run rootless Docker"
+        } else {
+            "install or start Docker so that docker version succeeds"
+        };
+        format!("{fix}, then run {}", plan.mapping.remedy)
     };
     Refusal {
         code: RefusalCode::IsolationUnavailable,
@@ -410,6 +442,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 
 /// Removes every container labelled with `run_id` and verifies none is left. Label equality only:
 /// a container that does not carry the run's label is never touched.
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn remove_by_label(ctx: &Context, run_id: &str) -> io::Result<()> {
     sweep(ctx, run_id, Watch::Cleanup(&Cell::new(None)))
         .map(drop)
@@ -667,7 +700,16 @@ fn create_args(
         &memory,
         "--cpus",
         &caps.cpu_rate_in_force().to_string(),
+        // What the program writes to the main process's streams must not fill the host's disk.
+        "--log-driver",
+        "none",
     ]));
+    // The client adds the user's configured proxies, logins included, unless a name is given.
+    for name in PROXIES {
+        for name in [name.to_string(), name.to_ascii_lowercase()] {
+            out.extend(["--env".into(), format!("{name}=")]);
+        }
+    }
     for (at, _, options) in tmpfs(plan) {
         out.extend(["--tmpfs".into(), format!("{at}:{options}")]);
     }
@@ -687,6 +729,25 @@ fn create_args(
         "infinity",
     ]));
     Ok(out)
+}
+
+/// The names, in both cases, under which the Docker client injects its `proxies` configuration.
+const PROXIES: [&str; 5] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+];
+
+/// True for a `NAME=value` entry that gives a proxy variable a value.
+fn proxied(entry: &Value) -> bool {
+    entry
+        .as_str()
+        .and_then(|e| e.split_once('='))
+        .is_some_and(|(name, value)| {
+            !value.is_empty() && PROXIES.iter().any(|p| name.eq_ignore_ascii_case(p))
+        })
 }
 
 /// Compares what docker recorded with what the run asked for: any difference means the container
@@ -758,6 +819,16 @@ fn verify(plan: &Plan, inspect: &Value, run_id: &str, user: &str) -> Result<(), 
         (
             nano_cpus > 0 && host["NanoCpus"] == nano_cpus,
             "the cpu rate differs",
+        ),
+        (
+            host["LogConfig"]["Type"] == "none",
+            "the container logs to the host",
+        ),
+        (
+            !inspect["Config"]["Env"]
+                .as_array()
+                .is_some_and(|env| env.iter().any(proxied)),
+            "a proxy setting reached the container",
         ),
     ];
     if let Some((_, what)) = checks.iter().find(|(ok, _)| !ok) {
@@ -859,7 +930,7 @@ impl Done {
 
 /// Runs `plan` to the end and cleans up on every path. See the module docs: the docker CLI is
 /// spawned without `setsid`.
-pub fn run(plan: &Plan, ctx: &Context) -> RunResult {
+pub(crate) fn run(plan: &Plan, ctx: &Context) -> RunResult {
     let started = Instant::now();
     // `go` writes the default CPU rate it resolved into its copy, which the records then name.
     let mut plan = plan.clone();
@@ -1192,8 +1263,9 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
     drop(exec);
     let (out_over, err_over);
     let end = drain_end(container.cut.get());
-    (done.stdout, out_over, _) = out.finish(end);
-    (done.stderr, err_over, _) = err.finish(end);
+    let (out_whole, err_whole);
+    (done.stdout, out_over, out_whole) = out.finish(end);
+    (done.stderr, err_over, err_whole) = err.finish(end);
     let exited = matches!(stop, Stop::Exit(_));
     done.termination = match stop {
         Stop::Exit(_) if (ctx.cancel)() => Termination::Cancelled,
@@ -1251,6 +1323,15 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
             }
         }
     }
+    // Output that was not read whole cannot support a pass.
+    if !(out_whole && err_whole)
+        && matches!(
+            done.termination,
+            Termination::Exited(_) | Termination::Signaled(_)
+        )
+    {
+        done.termination = Termination::BudgetUnobservable(CUT.into());
+    }
     if matches!(done.termination, Termination::Exited(_)) {
         let end = Instant::now() + CONTROL_LIMIT;
         (done.artifacts, done.refused_artifacts) = collect(plan, ctx, &name, &user, work, end);
@@ -1285,9 +1366,10 @@ fn go(plan: &mut Plan, ctx: &Context) -> Done {
 fn stopped(proc_root: &Path, pid: &str) -> bool {
     let stat = |pid| procfs::read_stat(proc_root, pid);
     stat(std::process::id()).is_some()
-        && pid
-            .parse()
-            .is_ok_and(|pid| stat(pid).is_none_or(|s| matches!(s.state, 'Z' | 'X')))
+        && pid.parse().is_ok_and(|pid| {
+            procfs::record(proc_root, pid)
+                .is_ok_and(|s| s.is_none_or(|s| matches!(s.state, 'Z' | 'X')))
+        })
 }
 
 /// Ends a run that stopped during setup: a requested cancellation wins over whatever the
@@ -1626,6 +1708,58 @@ mod tests {
         );
     }
 
+    /// DEC-044: a terminal's Ctrl-C reaches only BlindHunk, and a client never outlives it.
+    #[test]
+    fn docker_clients_leave_the_terminal_group_and_die_with_their_parent() {
+        const ORPHAN: &str = "BH_ORPHAN_CASE";
+        let name = "oci::tests::docker_clients_leave_the_terminal_group_and_die_with_their_parent";
+        if let Some(fake) = std::env::var_os(ORPHAN) {
+            let mut ctx = Context::default();
+            ctx.docker.program = fake.into();
+            let _ = docker(&ctx, &["hang"]);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let fake = fake_docker(
+            dir.path(),
+            &format!(
+                "[ \"$1\" = hang ] && {{ echo $$ > '{}'; exec sleep 20; }}\ncut -d' ' -f5 /proc/$$/stat\n",
+                pid.display()
+            ),
+        );
+        let mut ctx = Context::default();
+        ctx.docker.program = fake.clone();
+        let group = first_line(&docker(&ctx, &["group"]).unwrap().stdout);
+        // SAFETY: no arguments and no failure mode.
+        let own = unsafe { libc::getpgrp() }.to_string();
+        assert!(!group.is_empty() && group != own, "{group} {own}");
+
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact"])
+            .env(ORPHAN, &fake)
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let client: u32 = loop {
+            let text = std::fs::read_to_string(&pid).unwrap_or_default();
+            if let Ok(pid) = text.trim().parse() {
+                break pid;
+            }
+            assert!(Instant::now() < end, "the client never started");
+            std::thread::sleep(SLICE);
+        };
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        let alive =
+            || procfs::read_stat(Path::new("/proc"), client).is_some_and(|s| s.state != 'Z');
+        let end = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < end {
+            std::thread::sleep(SLICE);
+        }
+        assert!(!alive(), "the client outlived its parent");
+    }
+
     /// A call past its limit is killed and reaped, and the control env is exactly the injected one.
     #[test]
     fn docker_calls_are_limited_and_run_with_only_the_injected_env() {
@@ -1755,14 +1889,15 @@ mod tests {
 
     fn good_inspect() -> Value {
         serde_json::json!({
-            "Config": {"User": NOBODY, "Labels": {"blindhunk.run": "r1"}},
+            "Config": {"User": NOBODY, "Labels": {"blindhunk.run": "r1"},
+                "Env": ["PATH=/usr/bin", "HTTP_PROXY=", "no_proxy="]},
             "HostConfig": {
                 "Privileged": false, "CapAdd": null, "CapDrop": ["ALL"], "ReadonlyRootfs": true,
                 "NetworkMode": "none", "SecurityOpt": ["no-new-privileges"], "Binds": null,
                 "Devices": null, "PidMode": "", "IpcMode": "private", "UsernsMode": "",
                 "CgroupnsMode": "private", "Memory": 2147483648u64,
                 "MemorySwap": 2147483648u64, "PidsLimit": 256, "NanoCpus": 2000000000u64,
-                "OomKillDisable": null,
+                "OomKillDisable": null, "LogConfig": {"Type": "none", "Config": {}},
                 "Tmpfs": {
                     "/scratch": "rw,nosuid,nodev,size=268435456,nr_inodes=10000,uid=65534,gid=65534,mode=0700",
                     "/dev/shm": "rw,noexec,nosuid,nodev,size=268435456,nr_inodes=10000,mode=1777"
@@ -1797,6 +1932,11 @@ mod tests {
             ("/HostConfig/OomKillDisable", serde_json::json!(true)),
             ("/HostConfig/PidsLimit", serde_json::json!(null)),
             ("/HostConfig/NanoCpus", serde_json::json!(0)),
+            ("/HostConfig/LogConfig/Type", serde_json::json!("json-file")),
+            (
+                "/Config/Env",
+                serde_json::json!(["http_proxy=http://proxy"]),
+            ),
             ("/HostConfig/Tmpfs/~1dev~1shm", serde_json::json!("rw")),
             (
                 "/HostConfig/Tmpfs",

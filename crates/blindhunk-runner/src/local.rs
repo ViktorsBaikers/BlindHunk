@@ -9,7 +9,7 @@
 pub mod procfs;
 
 use crate::audit;
-use crate::drain::Drain;
+use crate::drain::{CUT, Drain};
 use crate::env::child_env;
 use crate::outcome::{
     Artifact, Backend, Cap, CapRecord, CapStatus, Execution, JOURNAL_FAILED, RunObserver,
@@ -75,6 +75,15 @@ impl Active {
         batch().count += 1;
         Self {
             proc_root: proc_root.to_path_buf(),
+        }
+    }
+
+    /// The sweep of `drop`, before the output is read, so that a stray holding it is gone. With
+    /// another run on, the stray stays and the output counts as cut.
+    fn sweep_if_last(&self) {
+        let batch = batch();
+        if cfg!(target_os = "linux") && batch.count == 1 && batch.since != u64::MAX {
+            sweep_strays(&self.proc_root, batch.since);
         }
     }
 
@@ -192,7 +201,7 @@ fn cap_records(plan: &Plan) -> Vec<CapRecord> {
 
 /// Runs `plan` to the end and cleans up on every path. See the module docs: no other code in this
 /// process may spawn a `setsid` child while a run is active.
-pub fn run(plan: &Plan, ctx: &Context) -> RunResult {
+pub(crate) fn run(plan: &Plan, ctx: &Context) -> RunResult {
     let started = Instant::now();
     let done = go(plan, ctx);
     // Scratch, processes and the active count are gone by now; only then is the run over.
@@ -396,6 +405,8 @@ struct Swarm<'a> {
     /// seen lived and died inside one gap.
     last_scan: Instant,
     max_gap: Duration,
+    /// A process whose record the last scan could not read: the caps cannot be measured.
+    unreadable: Option<u32>,
 }
 
 fn ticks_to_duration(ticks: u64) -> Duration {
@@ -418,6 +429,7 @@ impl<'a> Swarm<'a> {
             gone_peak: Duration::ZERO,
             last_scan: Instant::now(),
             max_gap: Duration::ZERO,
+            unreadable: None,
         }
     }
 }
@@ -430,7 +442,8 @@ impl Swarm<'_> {
         if !cfg!(target_os = "linux") {
             return Ok(0);
         }
-        let table = procfs::list(self.proc_root)?;
+        let (table, unreadable) = procfs::list_all(self.proc_root)?;
+        self.unreadable = unreadable.first().copied();
         let now = Instant::now();
         self.max_gap = self.max_gap.max(now - self.last_scan);
         self.last_scan = now;
@@ -460,7 +473,9 @@ impl Swarm<'_> {
         let mut index = 0;
         self.tracked.retain(|id| {
             index += 1;
-            index <= self.keep || present.contains_key(&(id.pid, id.starttime))
+            index <= self.keep
+                || present.contains_key(&(id.pid, id.starttime))
+                || unreadable.contains(&id.pid)
         });
         let new = found.len();
         for id in found {
@@ -972,6 +987,9 @@ fn supervise(
                 let path = ctx.proc_root.display();
                 break Some(Stop::Unobservable(format!("cannot read {path}: {e}")));
             }
+            if let Some(pid) = live.swarm.unreadable {
+                break Some(Stop::Unobservable(unreadable(ctx, pid)));
+            }
             if let Some(observer) = live.swarm.observer {
                 observer.on_poll(tick);
             }
@@ -1022,9 +1040,11 @@ fn supervise(
     };
     let mut done = Done::new(termination, work.clone());
     let (out_over, err_over);
+    active.sweep_if_last();
     let end = Instant::now() + Duration::from_secs(2);
-    (done.stdout, out_over, _) = drains.0.finish(end);
-    (done.stderr, err_over, _) = drains.1.finish(end);
+    let (out_whole, err_whole);
+    (done.stdout, out_over, out_whole) = drains.0.finish(end);
+    (done.stderr, err_over, err_whole) = drains.1.finish(end);
     // The root can leave before the loop sees an overflow: the drains have the last word.
     if (out_over || err_over)
         && matches!(
@@ -1035,7 +1055,22 @@ fn supervise(
         let cap = if out_over { Cap::Stdout } else { Cap::Stderr };
         done.termination = Termination::CapExceeded(cap);
     }
+    // A run that ended by itself passes only when it was measured and its output read whole.
+    if matches!(
+        done.termination,
+        Termination::Exited(_) | Termination::Signaled(_)
+    ) {
+        if let Some(pid) = live.swarm.unreadable {
+            done.termination = Termination::BudgetUnobservable(unreadable(ctx, pid));
+        } else if !(out_whole && err_whole) {
+            done.termination = Termination::BudgetUnobservable(CUT.into());
+        }
+    }
     done
+}
+
+fn unreadable(ctx: &Context, pid: u32) -> String {
+    format!("cannot read {}/{pid}/stat", ctx.proc_root.display())
 }
 
 #[cfg(test)]

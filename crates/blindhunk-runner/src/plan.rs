@@ -11,8 +11,11 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
+    /// Runs nothing.
     Inspect,
+    /// A process of this user with a sanitized environment; not containment.
     TrustedLocal,
+    /// A locked-down container without a network.
     Isolated,
 }
 
@@ -86,7 +89,8 @@ pub struct RunnerMapping {
     pub remedy: String,
 }
 
-/// DEC-003 limits plus the artifact and CPU-rate caps.
+/// DEC-003 limits plus the artifact and CPU-rate caps. Which of them a tier enforces is in the
+/// result's `execution.caps`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caps {
     pub wall_time: Duration,
@@ -129,6 +133,7 @@ impl Default for Caps {
     }
 }
 
+/// One program run. `argv[0]` must be the literal `mapping.program`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub kind: PlanKind,
@@ -154,6 +159,14 @@ pub struct DockerCli {
 }
 
 /// Everything the runner reads from its surroundings; tests inject each field.
+///
+/// A caller of [`crate::execute`] that starts from `Context::default()` still has to:
+/// - call [`crate::cancel::install`] once, or Ctrl-C ends the process with no cleanup;
+/// - set `observer` (a [`crate::journal::Journal`]), or a crashed run is never recovered;
+/// - keep `temp_root` an existing absolute directory, which at `isolated` the Docker daemon sees
+///   under the same path;
+/// - give each run that may overlap another its own `run_id` (letters, digits, `_.-`, at most 64,
+///   starting with a letter or digit): containers and journal entries are found by it.
 pub struct Context {
     pub parent_env: Vec<(String, String)>,
     pub temp_root: PathBuf,
@@ -198,12 +211,14 @@ fn decode_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(String, 
     .collect()
 }
 
-const DOCKER_ENV: [&str; 6] = [
+const DOCKER_ENV: [&str; 8] = [
     "PATH",
     "HOME",
     "DOCKER_CONFIG",
     "DOCKER_CONTEXT",
     "DOCKER_HOST",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
     "XDG_RUNTIME_DIR",
 ];
 
@@ -259,5 +274,8 @@ mod tests {
         let mut with_other = all.clone();
         with_other.push(("GITHUB_TOKEN".into(), "t".into()));
         assert_eq!(docker_env(&with_other), all);
+        let tls = [("DOCKER_TLS_VERIFY", "1"), ("DOCKER_CERT_PATH", "/certs")];
+        let tls = tls.map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(docker_env(&tls), tls);
     }
 }
