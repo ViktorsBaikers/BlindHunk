@@ -1,6 +1,7 @@
 //! Cap attribution from evidence: the container's cgroup v2 event files on the host and `df` of
 //! its tmpfs mounts. A source that cannot be read is never read as "under the cap".
 
+use crate::local::procfs;
 use crate::outcome::Cap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -83,7 +84,16 @@ pub fn cgroup_dir(
         )));
     }
     let file = proc_root.join(pid.trim()).join("cgroup");
-    let text = read(&file)?;
+    // A hidden `/proc` keeps the file from this user while the cgroup hierarchy is fine.
+    let text = read(&file).map_err(|why| {
+        if !procfs::hides(proc_root) {
+            return why;
+        }
+        format!(
+            "isolated cap attribution cannot read {}: /proc hides processes on this host (hidepid); mount /proc with a gid= option for a group that you are in, or without hidepid",
+            file.display()
+        )
+    })?;
     text.lines()
         .find_map(|line| line.strip_prefix("0::/"))
         .filter(|rel| rel.contains(id) && rel.split('/').all(|part| part != ".."))
@@ -310,5 +320,28 @@ mod tests {
         assert_eq!(breach, Attribution::Exceeded(Cap::Memory));
         let lost = attribute(Err("gone"), no_df, &mounts, 100, [b"", b""]);
         assert_eq!(lost, Attribution::Unobservable("gone".into()));
+    }
+
+    /// Where `/proc` hides the container's process, the cgroup advice would mislead.
+    #[test]
+    fn a_hidden_proc_is_named_when_the_cgroup_file_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("self")).unwrap();
+        let why = |options: &str| {
+            let line = format!("25 30 0:23 / /proc rw shared:12 - proc proc {options}\n");
+            std::fs::write(tmp.path().join("self/mountinfo"), line).unwrap();
+            cgroup_dir(tmp.path(), Path::new("/cg"), "7", "abc").unwrap_err()
+        };
+        let hidden = why("rw,hidepid=invisible");
+        let fix = "(hidepid); mount /proc with a gid= option";
+        assert!(
+            hidden.contains(fix) && !hidden.contains("cgroup2fs"),
+            "{hidden}"
+        );
+        let plain = why("rw");
+        assert!(
+            plain.contains("cgroup2fs") && !plain.contains("hidepid"),
+            "{plain}"
+        );
     }
 }

@@ -1974,6 +1974,19 @@ mod tests {
         }
     }
 
+    /// A record that cannot be read shows nothing: the container may well be running.
+    #[test]
+    fn an_unreadable_record_does_not_show_a_container_as_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = std::process::id().to_string();
+        std::os::unix::fs::symlink(format!("/proc/{own}"), dir.path().join(own)).unwrap();
+        std::fs::create_dir(dir.path().join("4000000")).unwrap();
+        std::fs::write(dir.path().join("4000000/stat"), "no record").unwrap();
+        assert!(!stopped(dir.path(), "4000000"));
+        // No such process is what a stopped one looks like.
+        assert!(stopped(dir.path(), "4000001"));
+    }
+
     fn good_inspect() -> Value {
         serde_json::json!({
             "Config": {"User": NOBODY, "Labels": {"blindhunk.run": "r1"},

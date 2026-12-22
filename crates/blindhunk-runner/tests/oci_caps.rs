@@ -705,6 +705,10 @@ fn a_proc_root_that_never_had_the_container_is_not_a_stopped_container() {
     let me = proc_root.join(std::process::id().to_string());
     std::fs::create_dir_all(&me).unwrap();
     std::fs::write(me.join("stat"), std::fs::read("/proc/self/stat").unwrap()).unwrap();
+    // A mount table that hides nothing, so that the cgroup advice applies.
+    std::fs::create_dir(proc_root.join("self")).unwrap();
+    let table = "25 30 0:23 / /proc rw shared:12 - proc proc rw\n";
+    std::fs::write(proc_root.join("self/mountinfo"), table).unwrap();
     let mut ctx = env.ctx();
     ctx.proc_root = proc_root.clone();
     let r = run(&iso("true"), &ctx);
@@ -846,4 +850,36 @@ fn a_cancel_during_collection_cancels_the_run() {
     // The other two are never started.
     let calls = std::fs::read_to_string(log).unwrap();
     assert_eq!(calls.matches("/bin/tar ").count(), 1, "{calls}");
+}
+
+/// The other cap tests accept a cleanup that overran and said so: here a healthy Docker must
+/// show that cleanup works, for a cap found during the run and for one found after it.
+#[test]
+fn isolated_cleanup_after_a_cap_leaves_nothing() {
+    if !docker_gate() {
+        return;
+    }
+    let _watchdog = watchdog();
+    let mut env = Env::new("clean");
+    for (script, cap) in [
+        ("while :; do echo xxxxxxxx; done", Cap::Stdout),
+        ("dd if=/dev/zero of=big bs=1k count=4096", Cap::ScratchBytes),
+    ] {
+        let mut plan = iso(script);
+        plan.caps.stdout = 1000;
+        // Load can overrun a deadline once; three times in a row is a cleanup that does not work.
+        let clean = (0..3).any(|_| {
+            let ctx = env.ctx();
+            let r = execute(&plan, &ctx);
+            assert_eq!(r.termination, Termination::CapExceeded(cap), "{}", text(&r));
+            let filter = format!("label=blindhunk.run={}", ctx.run_id);
+            let left = docker(&["ps", "-aq", "--filter", &filter]);
+            for id in left.lines() {
+                docker(&["rm", "-f", id]);
+            }
+            let risks = &r.execution.residual_risks;
+            left.is_empty() && !risks.iter().any(|r| r.starts_with("left behind: "))
+        });
+        assert!(clean, "{cap:?}: three cleanups in a row left something");
+    }
 }

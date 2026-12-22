@@ -843,19 +843,39 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
             r["owner"] = json!({"pid": pid, "starttime": start})
         });
 
-        let report = recover(&journal, &ctx(&tmp));
+        // Recovery's own `rm` calls are seen: a run is counted when this start removed it.
+        let removing = tmp.join(format!("removing-{number}"));
+        let mut recovering = ctx(&tmp);
+        recovering.docker.program = script(
+            &tmp.join(format!("recovering-{number}")),
+            &format!(
+                "[ \"$1\" = rm ] && : > '{}'\nexec docker \"$@\"",
+                removing.display()
+            ),
+        );
+        let report = recover(&journal, &recovering);
         assert!(victim.join("keep").exists(), "recovery crossed the mount");
         assert!(scratch.join("work/own").exists(), "something was removed");
-        assert!(path.exists());
-        // The run counts at the first start that removes something of it, and never again.
-        let first = u32::from(told("container"));
-        if plan.tier == Tier::Isolated {
-            assert_eq!(labelled.ids(), Vec::<String>::new(), "run {number}");
+        assert!(path.exists(), "run {number}: {report:?}");
+        // Under load the daemon may still be at the run's own `rm`: recovery then has to name the
+        // container it left, and the next start removes it.
+        let named = report
+            .warnings
+            .iter()
+            .any(|w| w.contains("cannot remove its containers"));
+        if plan.tier == Tier::Isolated && !named {
+            assert_eq!(
+                labelled.ids(),
+                Vec::<String>::new(),
+                "run {number}: {report:?}"
+            );
         }
+        // The run counts at the first start that removes something of it, and never again.
+        let first = u32::from(!named && removing.exists());
         let counts = (report.recovered, report.warnings.len());
-        assert_eq!(counts, (first, 1), "run {number}");
+        assert_eq!(counts, (first, 1), "run {number}: {report:?}");
         assert!(
-            report.warnings[0].contains("mount"),
+            named || report.warnings[0].contains("mount"),
             "{:?}",
             report.warnings
         );
@@ -864,6 +884,9 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
         let report = recover(&journal, &ctx(&tmp));
         assert_eq!(count(&report), 1 - first, "run {number}");
         assert!(!scratch.exists() && victim.join("keep").exists());
+        if plan.tier == Tier::Isolated {
+            assert_eq!(labelled.ids(), Vec::<String>::new(), "run {number}");
+        }
     }
 }
 
@@ -1154,6 +1177,47 @@ fn an_unfinished_listing_keeps_the_entry() {
     let report = recover(&journal, &context);
     assert_eq!((report.recovered, report.warnings.len()), (0, 1));
     assert!(path.exists() && running(&id));
+}
+
+/// A removal the daemon has not finished leaves the container listed: the entry stays and says so,
+/// and the run is counted once, by the start that sees the container gone.
+#[test]
+fn a_removal_still_in_progress_keeps_the_entry() {
+    let _watchdog = watchdog();
+    let (_tmp, tmp) = temp();
+    let journal = dir_in(&tmp, "journal");
+    let path = isolated_entry("run-removing", &tmp, &journal);
+    let scratch = tmp.join("bh-work-run-removing");
+    fs::create_dir(&scratch).unwrap();
+    let mut context = ctx(&tmp);
+    // Listed before the `rm` and once after it, then gone.
+    let (once, twice) = (tmp.join("once"), tmp.join("twice"));
+    context.docker.program = script(
+        &tmp.join("docker"),
+        &format!(
+            "case \"$1\" in\n\
+             rm) echo 'Error response from daemon: removal of container abc123 is already in progress' >&2; exit 1;;\n\
+             ps) [ -e {twice} ] && exit; [ -e {once} ] && : > {twice}; : > {once}; echo abc123;;\n\
+             esac",
+            once = once.display(),
+            twice = twice.display(),
+        ),
+    );
+    let report = recover(&journal, &context);
+    assert_eq!(report.recovered, 0, "{report:?}");
+    let said = report.warnings.join("\n");
+    assert!(
+        said.contains("still present") && said.contains("already in progress"),
+        "{report:?}"
+    );
+    assert!(path.exists() && scratch.exists());
+    let report = recover(&journal, &context);
+    assert_eq!(
+        (report.recovered, report.warnings.len()),
+        (1, 0),
+        "{report:?}"
+    );
+    assert!(!path.exists() && !scratch.exists());
 }
 
 #[test]
