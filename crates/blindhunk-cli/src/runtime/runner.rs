@@ -120,14 +120,14 @@ pub fn hide(text: &str, scratch: Option<&Path>) -> String {
     replace_path(&text, &root.display().to_string(), "{scratch}")
 }
 
-/// `text` with `path` replaced by `name`. The isolated mount point is short enough to be part of
-/// another path (`/scratch-data`), so only whole components of it match. Every other path is long
-/// and unique, and matches anywhere: escaped output glues letters to it (`\n/tmp/...`).
+/// `text` with `path` replaced by `name`. The isolated root and work directory are short enough
+/// to be part of another path (`/scratch-data`), so only whole components match. Every other path
+/// is long and unique, and matches anywhere: escaped output glues letters to it (`\n/tmp/...`).
 pub fn replace_path(text: &str, path: &str, name: &str) -> String {
     if path.is_empty() {
         return text.to_owned();
     }
-    if !Path::new(path).starts_with(SCRATCH) {
+    if path != SCRATCH && path != WORK {
         return text.replace(path, name);
     }
     let part = |c: char| c.is_alphanumeric() || "_-~".contains(c);
@@ -919,6 +919,10 @@ mod tests {
         let root = Path::new("/tmp/bh-work-a1");
         let said = r"\n/tmp/bh-work-a1/work/x /tmp/bh-work-a1s";
         assert_eq!(hide(said, Some(root)), r"\n{work}/x {scratch}s");
+        // So is one below the isolated root's own path.
+        let root = Path::new("/scratch/u/tmp/bh-work-a1");
+        let said = r"\n/scratch/u/tmp/bh-work-a1/work/x";
+        assert_eq!(hide(said, Some(root)), r"\n{work}/x");
     }
 
     fn probe_outcome(code: i32, stdout: &str) -> RunOutcome {

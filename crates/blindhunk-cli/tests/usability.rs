@@ -2,7 +2,9 @@
 //! `DOCKER_HOST` names a socket that is not there.
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -121,6 +123,16 @@ fn preparation_names_the_program_as_it_was_called() {
     let (stdout, _) = text(out, 0);
     let want = "to prepare, run: './my tools/blindhunk' demo prepare --runtime python --apply";
     assert_eq!(stdout.lines().last(), Some(want), "{stdout}");
+    // A name that cannot be typed back gives the usual one.
+    for program in [&b""[..], b"\xff"] {
+        let out = command(dir.path(), &["demo", "prepare", "--runtime", "python"])
+            .arg0(OsStr::from_bytes(program))
+            .output()
+            .unwrap();
+        let (stdout, _) = text(out, 0);
+        let want = "to prepare, run: blindhunk demo prepare --runtime python --apply";
+        assert_eq!(stdout.lines().last(), Some(want), "{stdout}");
+    }
     let apply = ["demo", "prepare", "--runtime", "python", "--apply"];
     let (_, stderr) = run(dir.path(), &apply, 2);
     assert!(
@@ -163,8 +175,7 @@ fn a_host_path_in_a_docker_message_is_not_rewritten() {
 fn a_version_probe_that_is_not_utf8_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("runner");
-    fs::write(&program, "#!/bin/sh\nprintf 'v24.0\\377\\n'\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    script(&program, "#!/bin/sh\nprintf 'v24.0\\377\\n'\n");
     for (runtime, var) in [
         ("python", "BLINDHUNK_PYTHON"),
         ("typescript", "BLINDHUNK_NODE"),
@@ -194,16 +205,28 @@ fn a_relative_store_is_the_same_error_at_both_tiers() {
     assert!(!dir.path().join("relative").exists());
 }
 
+/// An executable script that is ready to run.
+fn script(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    // Another test's fork can hold the script open for writing until it execs.
+    while Command::new(path)
+        .arg("probe")
+        .output()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// A `docker` that answers like the real one until `fails`, and then says `message`.
 fn docker(dir: &Path, fails: &str, message: &str) -> String {
     let bin = dir.join(fails);
     fs::create_dir(&bin).unwrap();
-    let script = format!(
+    let text = format!(
         "#!/bin/sh\nfor a in \"$@\"; do\n  [ \"$a\" = {fails} ] && {{ echo '{message}' >&2; exit 1; }}\n  [ \"$a\" = version ] && {{ echo 29.0.0; exit 0; }}\ndone\nexit 0\n"
     );
-    let path = bin.join("docker");
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    script(&bin.join("docker"), &text);
     format!("{}:/usr/bin:/bin", bin.display())
 }
 

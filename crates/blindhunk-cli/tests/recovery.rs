@@ -264,6 +264,22 @@ fn killed(mut command: Command) -> u32 {
     pid
 }
 
+#[test]
+fn the_recovery_count_is_on_stderr_only_when_no_report_shows_it() {
+    let sandbox = Sandbox::new();
+    let count = "recovered 1 interrupted run(s)";
+    // Passes the check for an existing file, then cannot be written after the run.
+    let unwritable = sandbox.tmp.join("missing/report");
+    let out_args = ["--output", unwritable.to_str().unwrap()];
+    for (extra, code, on_stderr) in [(&out_args[..], 3, 1), (&[], 0, 0)] {
+        let _planted = plant(&sandbox);
+        let out = sandbox.blindhunk(&DEMO).args(extra).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{stderr}");
+        assert_eq!(stderr.matches(count).count(), on_stderr, "{stderr}");
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 #[test]
 fn sigkill_mid_run_trusted_local_recovers_on_next_start() {

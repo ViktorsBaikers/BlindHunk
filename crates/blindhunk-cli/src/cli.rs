@@ -718,6 +718,11 @@ mod tests {
             ("cache", StoreBusy, "retry the `blindhunk cache` command"),
             ("data", AmbiguousRoot, "to `blindhunk data`"),
             ("data", StoreError, "rerun the `blindhunk data` command"),
+            (
+                "prepare",
+                IoError,
+                "restore the file named in the message or rebuild blindhunk from your checkout, then run `blindhunk demo prepare --runtime python|typescript --apply`",
+            ),
         ] {
             let remedy = code.remedy(Some(command));
             assert!(remedy.contains(text), "{command} {code:?}: {remedy}");

@@ -283,7 +283,10 @@ Recorded in `run.execution.residual_risks` for `trusted-local`:
 - a scratch tree deeper than 128 levels cannot be measured and ends the run as `budget_unobservable`;
 - only on a host whose `/proc` is mounted with `hidepid`: "/proc hides processes on this host (hidepid), so a
   process that makes itself non-dumpable can escape the limits and outlive the run". The run states this. A process
-  known to survive is named as `left behind: process <pid> …` and makes the run an error. `isolated` is not affected.
+  known to survive is named as `left behind: process <pid> …` and makes the run an error. `isolated` cannot be
+  escaped this way, but on a `hidepid` host with rootful Docker an ordinary user cannot read the container's cgroup
+  file, so every isolated run ends `budget_unobservable`. To fix that, mount `/proc` with a `gid=` option for a group
+  that you are in, or without `hidepid`.
 
 For `isolated`: the host kernel is shared, so this is not a hostile multi-tenant sandbox.
 

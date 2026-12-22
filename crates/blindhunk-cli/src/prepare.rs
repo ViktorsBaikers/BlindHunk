@@ -126,8 +126,12 @@ pub fn deps_dir(cache: &Path, runtime: Runtime, key: &str) -> PathBuf {
 
 /// `command` with the program named as the user called it, so that it can be typed back.
 pub fn as_called(command: &str) -> String {
-    let program = std::env::args_os().next().unwrap_or_default();
-    let program = crate::render::cell(&crate::render::shell_word(&program.to_string_lossy()));
+    let program = std::env::args_os()
+        .next()
+        .and_then(|p| p.into_string().ok());
+    let program = program.filter(|p| !p.is_empty());
+    let program = program.as_deref().unwrap_or("blindhunk");
+    let program = crate::render::cell(&crate::render::shell_word(program));
     command.replacen("blindhunk demo", &format!("{program} demo"), 1)
 }
 
@@ -804,6 +808,12 @@ mod tests {
             why.contains("network or the registry") && !why.contains("test"),
             "{why}"
         );
+        // The 600-character cut ends inside the password: the text is redacted before it.
+        let said = "https://alice:hunter2-sentinel@registry.invalid/simple/ refused";
+        result.termination = Termination::Exited(1);
+        result.stderr = format!("{} {said}", "x".repeat(578)).into_bytes();
+        let why = unix::judge("pip", &result).unwrap_err();
+        assert!(why.len() > 500 && !why.contains("hunter2"), "{why}");
     }
 
     #[test]

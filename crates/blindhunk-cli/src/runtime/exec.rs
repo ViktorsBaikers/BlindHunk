@@ -422,6 +422,30 @@ mod tests {
     }
 
     #[test]
+    fn a_login_in_a_runner_record_never_reaches_the_report() {
+        let said =
+            |what: &str| format!("{what} https://alice:hunter2-sentinel@registry.invalid/v2/");
+        let mut execution = run_plan(plan(&["/bin/true"]), &runtime::context()).execution;
+        execution.residual_risks = vec![said("risk")];
+        execution.capability_check = Some(outcome::CapabilityCheck {
+            passed: false,
+            checks: vec![outcome::CapabilityRow {
+                name: "image".into(),
+                ok: false,
+                detail: said("detail"),
+            }],
+        });
+        execution.refusals = vec![Refusal {
+            code: RefusalCode::IsolationUnavailable,
+            remedy: said("remedy"),
+            diagnostics: vec![said("diagnostic")],
+        }];
+        let told = serde_json::to_string(&to_execution(&execution)).unwrap();
+        assert!(!told.contains("hunter2"), "{told}");
+        assert_eq!(told.matches("@registry.invalid").count(), 4, "{told}");
+    }
+
+    #[test]
     fn a_failed_capability_check_replaces_a_passed_one() {
         let run = |passed| {
             let mut execution =

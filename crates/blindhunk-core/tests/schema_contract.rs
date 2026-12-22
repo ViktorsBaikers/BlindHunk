@@ -482,7 +482,7 @@ fn additive_fields_stay_optional() {
 }
 
 #[test]
-fn m01_report_shape_still_validates() {
+fn an_m01_run_round_trips_and_a_cache_record_needs_a_reason() {
     use blindhunk_core::report::{CacheStatus, Freshness, IdentityKind, Run, RunCache};
     let digest = |p: &str| json!({"path": p, "blake3": "0".repeat(64)});
     let m01 = json!({

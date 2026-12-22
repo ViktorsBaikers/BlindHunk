@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::io::{ErrorKind, Write};
@@ -240,21 +240,25 @@ fn unfinished(check: &CheckResult) -> bool {
     !matches!(check.status, CheckStatus::Pass | CheckStatus::Fail)
 }
 
-/// Whether a blocking finding of the stage is about the oracle case that `id` checks.
+/// Whether the stage's findings say why `id` failed: a blocking one about its oracle case, or
+/// any blocking one for the stage's own suite.
 fn explained(stage: &Stage, id: &str) -> bool {
-    let Some(("contract" | "requirement", case)) = id.split_once(':') else {
-        return false;
-    };
-    stage.findings.iter().any(|f| {
-        stage.verdict.blocking.contains(&f.id)
-            && f.witness.as_ref().is_some_and(|w| w.case_id == case)
-    })
+    match id.split_once(':') {
+        Some(("suite", _)) => !stage.verdict.blocking.is_empty(),
+        Some(("contract" | "requirement", case)) => stage.findings.iter().any(|f| {
+            stage.verdict.blocking.contains(&f.id)
+                && f.witness.as_ref().is_some_and(|w| w.case_id == case)
+        }),
+        _ => false,
+    }
 }
 
 /// One line per reason for the checks that did not finish, and for the failed ones that no finding
 /// explains, however many stages share them: the lines, each with the first stage that has one.
 fn check_lines(report: &Report) -> Vec<(usize, String)> {
     let mut reasons: Vec<(String, usize, Vec<&str>)> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut seen = HashSet::new();
     for (stage, s) in report.stages.iter().enumerate() {
         for c in &s.checks {
             let why = match c.status {
@@ -271,10 +275,12 @@ fn check_lines(report: &Report) -> Vec<(usize, String)> {
             let why = cell(&bounded(c.remedy.as_deref().unwrap_or(why)));
             let said = format!("{}{class}: {why}", c.status.as_str());
             let id = c.check_id.as_str();
-            match reasons.iter_mut().find(|(r, ..)| *r == said) {
-                Some((.., ids)) if ids.contains(&id) => {}
-                Some((.., ids)) => ids.push(id),
-                None => reasons.push((said, stage, vec![id])),
+            let group = *at.entry(said).or_insert_with_key(|said| {
+                reasons.push((said.clone(), stage, Vec::new()));
+                reasons.len() - 1
+            });
+            if seen.insert((group, id)) {
+                reasons[group].2.push(id);
             }
         }
     }
@@ -397,7 +403,7 @@ pub fn text_with(report: &Report, color: bool) -> String {
 mod tests {
     use blindhunk_core::report::{Backend, Cap, CheckStatus, ErrorClass, Execution, TrustTier};
 
-    use super::{HIDEPID_RISK, escape, shell_word, text_with};
+    use super::{HIDEPID_RISK, check_lines, escape, shell_word, text_with};
     use crate::demo;
     use crate::fixture::FixtureSource;
 
@@ -441,6 +447,43 @@ mod tests {
         assert_eq!(text.matches("over the cap; ").count(), 1, "{text}");
         assert!(text.contains(" then run blindhunk demo\n"), "{text}");
         assert!(text.lines().all(|l| l.len() < 2200), "{text}");
+    }
+
+    #[test]
+    fn check_lines_keep_first_order_and_leave_out_a_suite_a_finding_explains() {
+        let opts = demo::Options {
+            runtime: blindhunk_core::report::RuntimeKind::NativeBuiltin,
+            stages: demo::StageKind::ALL.to_vec(),
+            variant: "standard".into(),
+        };
+        let mut report = demo::run_in(&opts, &FixtureSource::Embedded).unwrap();
+        let base = report.stages[0].checks[0].clone();
+        let check = |id: &str, status, class| {
+            let mut check = base.clone();
+            (check.check_id, check.status, check.error_class) = (id.into(), status, class);
+            check.remedy = None;
+            check
+        };
+        let collection = |id| check(id, CheckStatus::Inconclusive, Some(ErrorClass::Collection));
+        let none = check("b", CheckStatus::Inconclusive, Some(ErrorClass::NoTests));
+        let suite = check("suite:x@y", CheckStatus::Fail, None);
+        // The first stage has blocking findings, the last none.
+        report.stages[0].checks = vec![collection("a"), none, suite.clone(), collection("c")];
+        report.stages[1].checks = Vec::new();
+        report.stages[2].checks = vec![collection("a"), suite];
+        let lines = check_lines(&report);
+        let starts = [
+            (0, "  checks a, c: inconclusive collection: "),
+            (0, "  check b: inconclusive no_tests: "),
+            (
+                2,
+                "  check suite:x@y: fail: it failed and no finding says why; see the matrix",
+            ),
+        ];
+        assert_eq!(lines.len(), starts.len(), "{lines:?}");
+        for ((stage, line), (want, start)) in lines.iter().zip(starts) {
+            assert!(*stage == want && line.starts_with(start), "{lines:?}");
+        }
     }
 
     #[test]
