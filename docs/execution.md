@@ -294,7 +294,10 @@ What a warning on stderr or an entry in `run.execution.residual_risks` asks of y
   daemon back, delete the journal file and the directories that the warning names;
 - `cannot tell which Docker daemon this is (…); start Docker daemon "…" or point DOCKER_HOST at it and run again`:
   start that daemon, or point `DOCKER_HOST` at it, and run again. If you will never get it back, delete the journal
-  file and the directories that the warning names.
+  file and the directories that the warning names;
+- `written in another or an unreadable pid namespace`, `cannot tell which boot wrote it`, `names another run`,
+  `too large` or `its start record cannot be read`, each `left alone`: clean up what the warning names only when no run
+  is using it, and delete the journal file.
 
 Limits:
 
@@ -304,16 +307,19 @@ Limits:
   isolated runs keep their containers, directories and entry until a later start; a warning names each. An isolated
   run that never got a container is kept for 10 minutes, because a failed `docker create` can still land;
 - a run is counted once; when that cannot be recorded, a later start counts it again;
-- after a cancel, a wall-time kill, a cap breach or a cap that could not be measured (`budget_unobservable`), also
-  one found only after the program ended (memory, processes, scratch, artifacts), the calls that remove the containers
-  and the reading of their output have 4 seconds together, so the run ends within 5 seconds; a process in
-  uninterruptible kernel sleep is the exception, and on a `hidepid` host an unreadable process can take up to 5 s more.
+- after a cancel, a wall-time kill or a cap breach, also one found only after the program ended (memory, processes,
+  artifacts), the calls that remove the containers and the reading of their output have 4 seconds together, so the run
+  ends within 5 seconds; a process in uninterruptible kernel sleep is the exception, and on a `hidepid` host an unreadable process can take up to 5 s more.
   Copying the inputs before a container exists and removing the scratch directory are local file work outside those
   4 seconds; they take as long as the files are large.
-  After an unmeasured cap the 4 seconds start when the measurement ends, which itself has up to 5 seconds.
+  After a cap that could not be measured (`budget_unobservable`), or a scratch cap found after the program ended, the
+  4 seconds start when the measurement ends, which itself has up to 5 seconds.
   When `docker create` was started, gave no container id and no container was seen, the run says that one may still land
   and keeps its entry if its client was killed (a cancel, the 30 s limit of a call) or ended with a status above 128,
-  if the run is cancelled by the time the watch for a late container ends, or if that watch was cut short;
+  or if the run is cancelled by the time the watch for a late container ends. A client
+  that loses its connection and exits by itself in a run that is not cancelled is not told of; the entry is kept and a
+  later start removes the container. A second SIGINT or SIGTERM ends BlindHunk during cleanup, and recovery at a later
+  start does the rest;
 - the mount guard and recovery are Linux only. On macOS the entries of crashed runs stay in the journal, with their
   processes, containers, scratch and staging directories;
 - on Linux no removal of a scratch directory, at the end of a run or in recovery, and no removal of a staging

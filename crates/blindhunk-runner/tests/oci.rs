@@ -134,7 +134,7 @@ fn gone_or_told(r: &RunResult, id: &str) {
     }
     let named = format!("left behind: cannot remove the container bh-{id}:");
     let late = [
-        "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
+        "the cleanup deadline of a stopped run passed",
         "the output of docker ps was not read to its end in time",
     ];
     let told = |r: &String| r.starts_with(&named) && late.iter().any(|why| r.contains(why));
@@ -1725,9 +1725,8 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         // The reason shows that the deadline, not the hung call's own end, stopped the cleanup,
         // and one deadline starts no second call.
         let cut = |r: &String| {
-            r.contains(
-                "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
-            ) || r.contains("the output of docker ps was not read to its end in time")
+            r.contains("the cleanup deadline of a stopped run passed")
+                || r.contains("the output of docker ps was not read to its end in time")
         };
         assert!(risks.iter().any(cut), "{tag}: {risks:?}");
         let made = std::fs::read_to_string(&calls).map_or(0, |c| c.lines().count());
@@ -1881,7 +1880,8 @@ fn a_create_whose_client_was_killed_is_told() {
         ("refused", refuses, "", "", "", false),
         ("refused-cancel", refuses, "", "", "listed", true),
         ("refused-cancelled", refuses, "", "", "made", true),
-        ("refused-cut", refuses, "", "", "listed", true),
+        ("exit-128", "exit 128", "", "", "", false),
+        ("exit-129", "exit 129", "", "", "", true),
         ("sigterm", "exit 143", "", "", "", true),
         ("sigkill", "kill -9 $$", "", "", "", true),
         ("unstarted", refuses, "", "", "start", false),
@@ -1903,9 +1903,6 @@ fn a_create_whose_client_was_killed_is_told() {
         );
         let mut ctx = ctx_with(&dir_in(tmp.path(), tag), &id, fake);
         ctx.docker.limit = Duration::from_secs(5);
-        if tag == "refused-cut" {
-            ctx.cancel_cleanup = Duration::ZERO;
-        }
         let ending = Arc::new(Ending {
             raise_on_start: cancel == "start",
             ..Ending::default()
@@ -1926,6 +1923,12 @@ fn a_create_whose_client_was_killed_is_told() {
         let cancelled = r.termination == Termination::Cancelled;
         assert_eq!(cancelled, !cancel.is_empty(), "{tag}");
         assert_eq!(made.exists(), cancel != "start", "{tag}");
+        // Also shows that `unstarted` got as far as `create`, whose client it never starts.
+        let checked = r.execution.capability_check.as_ref();
+        assert!(
+            checked.is_some_and(|c| c.checks.iter().any(|c| c.name == "create" && !c.ok)),
+            "{tag}"
+        );
         let risks = &r.execution.residual_risks;
         let may = format!(
             "left behind: a failed `docker create` may still land as container bh-{id}, \

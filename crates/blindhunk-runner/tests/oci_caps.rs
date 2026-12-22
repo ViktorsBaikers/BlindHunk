@@ -86,7 +86,7 @@ impl Env {
 
 /// What a run names when its cleanup calls, under load, overran their shared deadline.
 const LATE: [&str; 2] = [
-    "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
+    "the cleanup deadline of a stopped run passed",
     "the output of docker ps was not read to its end in time",
 ];
 

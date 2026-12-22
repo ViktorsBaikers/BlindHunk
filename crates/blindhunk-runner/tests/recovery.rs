@@ -557,6 +557,7 @@ fn recovery_treats_journal_files_as_untrusted() {
     kept.push(path);
     let path = Entry::new("run-other", &tmp).write(&journal, &kill);
     fs::rename(&path, journal.join("run-renamed.jsonl")).unwrap();
+    let renamed = format!("its scratch is {:?}", tmp.join("bh-work-run-other"));
     kept.push(journal.join("run-renamed.jsonl"));
     let path = Entry::new("run-shared", &tmp).write(&journal, &kill);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).unwrap();
@@ -589,6 +590,11 @@ fn recovery_treats_journal_files_as_untrusted() {
     let report = recover(&journal, &ctx(&tmp));
     assert_eq!(report.recovered, 0);
     assert_eq!(report.warnings.len(), kept.len(), "{:?}", report.warnings);
+    let said = report
+        .warnings
+        .iter()
+        .find(|w| w.contains("names another run"));
+    assert!(said.is_some_and(|w| w.contains(&renamed)), "{report:?}");
     assert!(victim.alive());
     assert!(kept.iter().all(|p| p.symlink_metadata().is_ok()));
     assert!(precious.join("keep").exists() && nested.exists());
@@ -630,10 +636,19 @@ fn recovery_treats_journal_files_as_untrusted() {
     let report = recover(&journal, &ctx(&tmp));
     assert!(path.exists());
     assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    let advice = "clean up what it names only when no run is using it, and delete the file";
+    let held = "it may still hold a container bh-run-garbled";
+    let said = &report.warnings[0];
+    assert!(said.contains(advice) && said.contains(held), "{report:?}");
+
+    // So does one too large to read.
+    file.set_len((16 << 20) + 1).unwrap();
+    let report = recover(&journal, &ctx(&tmp));
+    assert!(path.exists());
+    let said = &report.warnings[0];
     assert!(
-        report.warnings[0].contains("delete"),
-        "{:?}",
-        report.warnings
+        said.contains("too large") && said.contains(held),
+        "{report:?}"
     );
     fs::remove_file(&path).unwrap();
 
@@ -841,7 +856,7 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
         assert!(told("a mount at"), "run {number}: {risks:?}");
         // Under load the listings and the removal can overrun their shared deadline.
         let late = [
-            "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
+            "the cleanup deadline of a stopped run passed",
             "the output of docker ps was not read to its end in time",
         ];
         let overran = risks.iter().any(|r| {
@@ -1768,7 +1783,36 @@ fn recovery_judges_an_unreadable_owner_by_its_uid() {
         let why = "kept: cannot tell whether its owner, process 4000000, is alive";
         let warned = report.warnings.iter().any(|w| w.contains(why));
         assert_eq!(warned, !gone, "{report:?}");
+        let held = format!("its scratch is {:?}", entry.scratch);
+        assert!(gone || report.warnings[0].contains(&held), "{report:?}");
     }
+}
+
+/// An entry that cannot be deleted is named with what it held, even when all of that is gone.
+#[test]
+fn recovery_names_what_an_undeletable_entry_held() {
+    let _watchdog = watchdog();
+    // SAFETY: no arguments and no failure mode.
+    assert_ne!(
+        unsafe { libc::geteuid() },
+        0,
+        "run this test as an ordinary user"
+    );
+    let (_tmp, tmp) = temp();
+    let journal = dir_in(&tmp, "journal");
+    let entry = Entry::new("run-stuck", &tmp);
+    fs::create_dir(&entry.scratch).unwrap();
+    let path = entry.write(&journal, &[]);
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o500)).unwrap();
+    let report = recover(&journal, &ctx(&tmp));
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(path.exists() && !entry.scratch.exists(), "{report:?}");
+    let held = format!("its scratch is {:?}", entry.scratch);
+    let said = &report.warnings[0];
+    assert!(
+        said.contains("Permission denied") && said.contains(&held),
+        "{report:?}"
+    );
 }
 
 /// DEC-046: a container is looked for only on the daemon that holds it.

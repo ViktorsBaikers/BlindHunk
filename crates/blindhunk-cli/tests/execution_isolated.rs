@@ -1190,7 +1190,7 @@ fn sigint_isolated_exits_130_and_removes_containers() {
         // Only a run that says its deadline cut the cleanup may leave its container, and the
         // next start must remove it.
         let late = [
-            "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
+            "the cleanup deadline of a stopped run passed",
             "the output of docker ps was not read to its end in time",
         ];
         let err = text(&out.stderr);

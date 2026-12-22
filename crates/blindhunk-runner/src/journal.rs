@@ -366,7 +366,7 @@ pub fn recover(dir: &Path, ctx: &Context) -> RecoverReport {
         let recovered = &mut report.recovered;
         if let Err(why) = recover_one(&path, &id, ctx, &mut docker_until, recovered) {
             report.warnings.push(format!(
-                "journal {path:?}: {why}; if this repeats, clean up what it names and delete the file"
+                "journal {path:?}: {why}; if this repeats, clean up what it names only when no run is using it, and delete the file"
             ));
         }
     }
@@ -538,13 +538,15 @@ fn recover_one(
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
+    // No start record to name what is held, but the file name gives the container's name.
+    let unread = |why: &str| format!("{why}; left alone; it may still hold a container bh-{id}");
     if bytes.len() as u64 > MAX_BYTES {
-        return Err("too large; left alone".into());
+        return Err(unread("too large"));
     }
     let records = parse(&bytes)?;
     let Some(Record::Start(start)) = records.first() else {
         if bytes.contains(&b'\n') {
-            return Err("its start record cannot be read; left alone".into());
+            return Err(unread("its start record cannot be read"));
         }
         // Cut off before anything could run, or being written right now.
         let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
@@ -666,7 +668,7 @@ fn recover_one(
     match failed {
         Some(why) => Err(held(&why)),
         None if waiting => Ok(()),
-        None => fs::remove_file(path).or_else(gone),
+        None => fs::remove_file(path).or_else(gone).map_err(|e| held(&e)),
     }
 }
 

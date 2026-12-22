@@ -165,7 +165,7 @@ impl Watch<'_> {
                 match cut.get() {
                     Some(at) if Instant::now() >= at => Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "the cleanup deadline after a cancel, a timeout, a cap or an unmeasured cap passed",
+                        "the cleanup deadline of a stopped run passed",
                     )),
                     _ => Ok(()),
                 }
@@ -180,8 +180,8 @@ type Taken = (Vec<u8>, bool, bool);
 
 /// Takes the output of a client that is done. Waits at most 2 s for both pipes, and not past the
 /// cleanup deadline beyond what reading an already written pipe takes. A cancel, or the run's own
-/// output past its cap (`of_run`), that shows only meanwhile starts that deadline here; a call
-/// that a cancel ends, or whose output passed its cap, stops waiting.
+/// output past its cap (`of_run`), that shows only meanwhile starts that deadline here; only a
+/// setup call (`Watch::Cancel`) stops waiting at a cancel or its cap.
 fn gather(ctx: &Context, out: Drain, err: Drain, watch: Watch, of_run: bool) -> (Taken, Taken) {
     let began = Instant::now();
     let long = began + Duration::from_secs(2);
@@ -625,6 +625,7 @@ fn quiesce(container: &Container) -> io::Result<bool> {
 }
 
 /// `remove_by_label`, reporting whether anything was removed.
+#[cfg(any(test, feature = "test-hooks"))]
 fn sweep(ctx: &Context, run_id: &str, watch: Watch) -> Result<bool, Unswept> {
     sweep_with(run_id, |args| {
         call(ctx, args, ctx.docker.limit, CONTROL_CAP, watch)
@@ -1279,7 +1280,7 @@ fn go(plan: &mut Plan, ctx: &Context, kept: &mut Option<Scratch>) -> Done {
                 done.started = false;
             }
             // Asked after the watch: a SIGTERM sent to the client too makes it end by itself.
-            let may_land = client.is_some_and(|broken| broken || cut_short || (ctx.cancel)());
+            let may_land = client.is_some_and(|broken| broken || (ctx.cancel)());
             let mut done = settle(ctx, done, &mut container, refused);
             // Nothing seen to remove. The journal keeps the entry of a run that named no container.
             if may_land && !container.found.get() {
