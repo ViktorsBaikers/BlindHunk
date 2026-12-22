@@ -1256,6 +1256,7 @@ fn a_hung_docker_holds_recovery_briefly_and_leaves_no_client() {
     };
     let path = isolated_entry("run-hung-a", &tmp, &journal);
     let mut context = ctx(&tmp);
+    context.cancel_cleanup = Context::default().cancel_cleanup;
     context.docker.program = hung.clone();
     let seen = pid_file.clone();
     context.cancel = Arc::new(move || fs::metadata(&seen).is_ok_and(|m| m.len() > 0));
@@ -1271,6 +1272,7 @@ fn a_hung_docker_holds_recovery_briefly_and_leaves_no_client() {
     fs::remove_file(&pid_file).unwrap();
     let second = isolated_entry("run-hung-b", &tmp, &journal);
     let mut context = ctx(&tmp);
+    context.cancel_cleanup = Context::default().cancel_cleanup;
     context.docker.program = hung;
     let begun = Instant::now();
     let report = recover(&journal, &context);

@@ -40,8 +40,7 @@ pub fn context(temp_root: &Path, parent_env: Vec<(String, String)>) -> Context {
         cgroup_root: "/nonexistent/cgroup".into(),
         proc_root: "/proc".into(),
         cancel: Arc::new(|| false),
-        // Real removals can be slow on a busy host; the 4 s default has its own tests.
-        cancel_cleanup: std::time::Duration::from_secs(60),
+        cancel_cleanup: Context::default().cancel_cleanup,
         observer: None,
         run_id: "run-test".into(),
     }

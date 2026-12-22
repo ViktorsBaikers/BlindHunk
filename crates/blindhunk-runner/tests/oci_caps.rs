@@ -92,8 +92,8 @@ const LATE: [&str; 2] = [
     "the output of docker ps was not read to its end in time",
 ];
 
-/// Runs the plan and checks what every run must leave: no container, no scratch, and an end
-/// within the wall cap plus 5 s.
+/// Runs the plan and checks what every run must leave: no scratch, no container unless the run
+/// says its cleanup deadline cut the removal, and an end within the wall cap plus 5 s.
 fn run(plan: &Plan, ctx: &Context) -> RunResult {
     let (r, took) = timed(plan, ctx);
     assert!(
@@ -769,6 +769,8 @@ fn on_end_is_called_once_and_only_when_the_container_is_gone() {
     ] {
         let mut ctx = env.ctx();
         ctx.docker.program = env.wrapper(name, before).0;
+        // A removal cut short would hide the `on_end` call asserted here; nothing is timed.
+        ctx.cancel_cleanup = Duration::from_secs(60);
         let seen = Arc::new(Ends::default());
         ctx.observer = Some(seen.clone());
         let _cleanup = Leftover(ctx.run_id.clone());
@@ -866,7 +868,9 @@ fn isolated_cleanup_after_a_cap_leaves_nothing() {
     ] {
         let mut plan = iso(script);
         plan.caps.stdout = 1000;
-        let ctx = env.ctx();
+        let mut ctx = env.ctx();
+        // Strict removal, not timed: a busy Docker gets longer than the 4 s default.
+        ctx.cancel_cleanup = Duration::from_secs(60);
         let _cleanup = Leftover(ctx.run_id.clone());
         let r = execute(&plan, &ctx);
         assert_eq!(r.termination, Termination::CapExceeded(cap), "{}", text(&r));
