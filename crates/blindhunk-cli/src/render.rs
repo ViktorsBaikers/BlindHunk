@@ -20,6 +20,25 @@ pub fn json(report: &Report) -> String {
     text
 }
 
+/// Bytes `value` takes written as `json` writes it, or `None` above `limit`. No text is built, and
+/// writing stops at the limit: nesting makes a small value hundreds of times larger once indented.
+pub fn indented_len(value: &impl Serialize, limit: u64) -> Option<u64> {
+    struct Room(u64);
+    impl Write for Room {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let left = self.0.checked_sub(bytes.len() as u64);
+            self.0 = left.ok_or(ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut room = Room(limit);
+    serde_json::to_writer_pretty(&mut room, value).ok()?;
+    Some(limit - room.0)
+}
+
 pub fn use_color(is_terminal: bool, no_color_flag: bool, no_color_env: Option<&OsStr>) -> bool {
     is_terminal && !no_color_flag && no_color_env.is_none_or(OsStr::is_empty)
 }
@@ -91,19 +110,23 @@ fn finding(out: &mut Out, f: &Finding) {
     let _ = writeln!(
         out,
         "  finding {} {} {} {}",
-        f.id,
-        f.rule,
+        cell(&f.id),
+        cell(&f.rule),
         name(&f.certainty),
         name(&f.category)
     );
-    let _ = writeln!(out, "    {}", f.message);
-    let _ = writeln!(out, "    span {}:{}", f.location.path, f.location.line);
+    let _ = writeln!(out, "    {}", cell(&f.message));
+    let path = cell(&f.location.path);
+    let _ = writeln!(out, "    span {path}:{}", f.location.line);
     if let Some(w) = &f.witness {
         let args = serde_json::to_string(&w.args).unwrap_or_default();
         let _ = writeln!(
             out,
             "    input {} args {args}: base {}, candidate {}, reverted {}",
-            w.case_id, w.base, w.candidate, w.reverted
+            cell(&w.case_id),
+            w.base,
+            w.candidate,
+            w.reverted
         );
     }
     if let Some(r) = &f.rollback {
@@ -111,8 +134,8 @@ fn finding(out: &mut Out, f: &Finding) {
             let _ = writeln!(
                 out,
                 "    rollback {}: {} args {}: {} -> reverted {}",
-                r.unit,
-                o.case_id,
+                cell(&r.unit),
+                cell(&o.case_id),
                 serde_json::to_string(&o.args).unwrap_or_default(),
                 o.candidate,
                 o.reverted
@@ -122,7 +145,7 @@ fn finding(out: &mut Out, f: &Finding) {
             let _ = writeln!(
                 out,
                 "    rollback violates {}",
-                r.violated_requirement_ids.join(",")
+                cell(&r.violated_requirement_ids.join(","))
             );
         }
     }
@@ -130,17 +153,22 @@ fn finding(out: &mut Out, f: &Finding) {
         let _ = writeln!(
             out,
             "    failing assertion {} ({}@{}): {} at {}: {}",
-            a.test_id, a.suite, a.production, a.assertion, a.location, a.message
+            cell(&a.test_id),
+            cell(&a.suite),
+            cell(&a.production),
+            cell(&a.assertion),
+            cell(&a.location),
+            cell(&a.message)
         );
     }
     if let Some(d) = &f.test_diff {
         out.0.push_str("    test diff:\n");
         for line in d.lines() {
-            let _ = writeln!(out, "      {line}");
+            let _ = writeln!(out, "      | {line}");
         }
     }
     let argv: Vec<String> = f.reproduce.argv.iter().map(|a| shell_word(a)).collect();
-    let _ = writeln!(out, "    reproduce: {}", argv.join(" "));
+    let _ = writeln!(out, "    reproduce: {}", cell(&argv.join(" ")));
 }
 
 pub fn text_with(report: &Report, color: bool) -> String {
@@ -150,13 +178,13 @@ pub fn text_with(report: &Report, color: bool) -> String {
         out,
         "blindhunk demo: runtime {} variant {}",
         name(&run.runtime),
-        run.variant
+        cell(&run.variant)
     );
     let _ = writeln!(out, "matrix (suite@production passed/total):");
     for c in &report.matrix.cells {
-        let _ = write!(out, "  {} {}/{}", c.cell_id, c.passed, c.total);
+        let _ = write!(out, "  {} {}/{}", cell(&c.cell_id), c.passed, c.total);
         if !c.failing_test_ids.is_empty() {
-            let _ = write!(out, " failing {}", c.failing_test_ids.join(","));
+            let _ = write!(out, " failing {}", cell(&c.failing_test_ids.join(",")));
         }
         if c.status != CheckStatus::Pass && c.failing_test_ids.is_empty() {
             let _ = write!(out, " [{}]", c.status.as_str());
@@ -164,11 +192,19 @@ pub fn text_with(report: &Report, color: bool) -> String {
         out.0.push('\n');
     }
     for s in &report.stages {
-        let _ = write!(out, "stage {}: ", s.stage);
+        let _ = write!(out, "stage {}: ", cell(&s.stage));
         out.0.push_str(&paint(color, &name(&s.verdict.state)));
         let _ = writeln!(out, " (exit {})", s.verdict.exit_code);
         for f in &s.findings {
             finding(&mut out, f);
+        }
+        // A test named `omitted` asks its question under this id too, never as `not_run`.
+        let cut = s
+            .checks
+            .iter()
+            .find(|c| c.check_id == "protection:omitted" && c.status == CheckStatus::NotRun);
+        if let Some(remedy) = cut.and_then(|c| c.remedy.as_deref()) {
+            let _ = writeln!(out, "  note: {}", cell(remedy));
         }
     }
     for c in &report.coverage {
@@ -177,15 +213,15 @@ pub fn text_with(report: &Report, color: bool) -> String {
                 let _ = writeln!(
                     out,
                     "coverage {}: {n}/{d} executable body lines reached",
-                    c.production
+                    cell(&c.production)
                 );
             }
             _ => {
                 let _ = writeln!(
                     out,
                     "coverage {}: unavailable ({})",
-                    c.production,
-                    c.reason.as_deref().unwrap_or("no reason")
+                    cell(&c.production),
+                    cell(c.reason.as_deref().unwrap_or("no reason"))
                 );
             }
         }
@@ -194,7 +230,9 @@ pub fn text_with(report: &Report, color: bool) -> String {
         let _ = writeln!(
             out,
             "mismatch {}: expected {}, observed {}",
-            m.id, m.expected, m.observed
+            cell(&m.id),
+            cell(&m.expected),
+            cell(&m.observed)
         );
     }
     let _ = writeln!(

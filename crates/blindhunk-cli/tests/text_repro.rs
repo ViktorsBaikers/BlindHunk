@@ -104,7 +104,7 @@ fn text_broken_shows_every_evidence_item() {
             ));
         }
         for line in f.test_diff.as_ref().expect("test diff").lines() {
-            wanted.push(format!("      {line}"));
+            wanted.push(format!("      | {line}"));
         }
         let lines: Vec<&str> = block.lines().collect();
         for item in wanted {
@@ -171,7 +171,7 @@ fn control_characters_never_reach_text_output() {
     assert!(!out.as_bytes().contains(&0x1b));
     assert!(!out.contains('\u{9b}'));
     assert!(out.contains("m\\u{1b}[31m\\u{9b}x"));
-    assert!(out.contains("      -a\\u{1b}[0m\n      +b\\u{7}"));
+    assert!(out.contains("      | -a\\u{1b}[0m\n      | +b\\u{7}"));
 }
 
 #[test]

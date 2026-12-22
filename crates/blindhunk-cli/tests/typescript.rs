@@ -447,31 +447,31 @@ fn fake_run(body: &str) -> (Output, Report) {
 }
 
 #[test]
-fn malformed_vitest_json_is_protocol() {
+fn malformed_vitest_json_is_malformed_output() {
     let (out, report) = fake_run("writeFileSync(out, '{\"numTotalTests\":');\nprocess.exit(1);");
     assert_eq!(out.status.code(), Some(2));
-    assert_all_cells(&report, ErrorClass::Protocol);
+    assert_all_cells(&report, ErrorClass::MalformedOutput);
 }
 
 #[test]
-fn oversized_vitest_json_is_protocol() {
+fn oversized_vitest_json_is_malformed_output() {
     // A valid report followed by whitespace past the cap: only the size check can reject it.
     let (out, report) = fake_run(&format!(
         "writeFileSync(out, '{PASSING}' + ' '.repeat(17000000));"
     ));
     assert_eq!(out.status.code(), Some(2));
-    assert_all_cells(&report, ErrorClass::Protocol);
+    assert_all_cells(&report, ErrorClass::MalformedOutput);
 }
 
 #[test]
-fn invalid_utf8_vitest_json_is_protocol() {
+fn invalid_utf8_vitest_json_is_malformed_output() {
     // The bad byte sits inside a string of an otherwise valid report; lossy decoding would accept it.
     let (head, tail) = PASSING.split_once("\"title\":\"t\"").unwrap();
     let (out, report) = fake_run(&format!(
         "writeFileSync(out, Buffer.concat([Buffer.from('{head}\"title\":\"'), Buffer.from([0xff]), Buffer.from('\"{tail}')]));"
     ));
     assert_eq!(out.status.code(), Some(2));
-    assert_all_cells(&report, ErrorClass::Protocol);
+    assert_all_cells(&report, ErrorClass::MalformedOutput);
 }
 
 #[test]
@@ -492,7 +492,7 @@ fn vitest_file_level_failure_is_non_assertion() {
 }
 
 #[test]
-fn protocol_failure_names_its_cause() {
+fn malformed_report_names_its_cause() {
     let scratch = tempfile::tempdir().unwrap();
     let root = root().display().to_string();
     // The last line mentions the work dir, the node_modules dir, the checkout root and the node dir.
@@ -502,7 +502,7 @@ fn protocol_failure_names_its_cause() {
             "const modules = process.argv[1].split('/').slice(0, -2).join('/');\nconst nodeDir = process.execPath.split('/').slice(0, -1).join('/');\nprocess.stderr.write('noise\\nfatal: exploded in ' + process.cwd() + '/x ' + modules + '/@vitest/runner/a.js {root}/b.js ' + nodeDir + '/node\\n');\nwriteFileSync(out, '{{');\nprocess.exit(1);"
         ),
     );
-    assert_all_cells(&report, ErrorClass::Protocol);
+    assert_all_cells(&report, ErrorClass::MalformedOutput);
     for o in suite_observations(&report) {
         let remedy = o.remedy.as_deref().unwrap();
         assert!(

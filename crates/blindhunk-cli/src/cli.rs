@@ -300,7 +300,11 @@ impl CliError {
             }});
             writeln!(err, "{body}")
         } else {
-            writeln!(err, "error: {}\nremedy: {remedy}", escape(&self.message))
+            writeln!(
+                err,
+                "error: {}\nremedy: {remedy}",
+                crate::render::cell(&self.message)
+            )
         };
     }
 }

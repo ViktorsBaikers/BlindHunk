@@ -1,7 +1,9 @@
+use std::collections::{HashMap, HashSet};
+
 use blindhunk_core::report::{
-    Category, Certainty, CheckResult, CheckStatus, ErrorClass, FailingAssertion, Finding, Location,
-    MatrixCell, Observation, Origin, Repair, Reproduce, RevertedOutput, Rollback, RuntimeKind,
-    Severity, Stage, Witness, finding_id,
+    Category, Certainty, CheckResult, CheckStatus, ErrorClass, FailingAssertion, Failure, Finding,
+    Location, MatrixCell, Observation, Origin, Repair, Reproduce, RevertedOutput, Rollback,
+    RuntimeKind, Severity, Stage, Witness, finding_id,
 };
 use blindhunk_core::verdict::{self, EvaluationInput, FindingInput};
 use serde_json::Value;
@@ -9,11 +11,18 @@ use serde_json::Value;
 use super::StageKind;
 use super::diff::{self, Unit};
 use crate::fixture::Fixture;
+use crate::render;
 
 const RULE_VERSION: u32 = 1;
 const PRESERVE: &str = "BH.BEHAVIOR.PRESERVE";
 const INTENDED: &str = "BH.BEHAVIOR.INTENDED";
 const PROTECTION_LOSS: &str = "BH.TESTS.PROTECTION_LOSS";
+/// Protection findings a stage lists: each copies evidence, and a runner can name any number of
+/// tests.
+const MAX_PROTECTION_FINDINGS: usize = 100;
+/// Evidence text a stage's protection findings carry together: a probe value of any size is copied
+/// into each of them.
+const MAX_PROTECTION_EVIDENCE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct Probed {
     pub name: String,
@@ -69,9 +78,13 @@ impl Evidence<'_> {
             .map(|c| &c.failing_test_ids[..])
     }
 
-    fn passes(&self, cell: &str, test: &str) -> bool {
-        self.failing(cell)
-            .is_some_and(|f| !f.iter().any(|t| t == test))
+    /// Whether a test passed in `cell`: the cell ran to a verdict and does not list it. A set,
+    /// built once, since a runner can fail any number of tests.
+    fn passes(&self, cell: &str) -> impl Fn(&str) -> bool + '_ {
+        let failing: Option<HashSet<&str>> = self
+            .failing(cell)
+            .map(|f| f.iter().map(String::as_str).collect());
+        move |test| failing.as_ref().is_some_and(|f| !f.contains(test))
     }
 
     /// The failure of the test that fails in `suite@production` and passes in `pass_cell` for
@@ -83,21 +96,32 @@ impl Evidence<'_> {
         pass_cell: &str,
         args: &[Value],
     ) -> Option<FailingAssertion> {
+        let passes = self.passes(pass_cell);
         let tests: Vec<&str> = self
             .failing(&format!("{suite}@{production}"))?
             .iter()
             .map(String::as_str)
-            .filter(|t| self.passes(pass_cell, t))
+            .filter(|t| passes(t))
             .collect();
-        let mut found: Vec<FailingAssertion> = tests
-            .iter()
-            .filter_map(|t| self.assertion(suite, production, t))
-            .collect();
-        if tests.len() > 1 {
-            let call = self.call(args);
-            found.retain(|a| a.assertion.contains(&call));
+        // Each record is searched once: repeats of a name share one, however long it is.
+        let call = self.call(args);
+        let mut records = HashMap::new();
+        for f in &self.obs(&format!("cell:{suite}@{production}"))?.failures {
+            records
+                .entry(f.test_id.as_str())
+                .or_insert_with(|| (f, f.assertion.contains(&call)));
         }
-        (found.len() == 1).then(|| found.remove(0))
+        let (mut only, mut matches) = (None, 0);
+        for test in &tests {
+            // A candidate without a record (the cap cut it) may be the match, so none is the only
+            // one.
+            let &(record, names_call) = records.get(test)?;
+            if tests.len() == 1 || names_call {
+                (only, matches) = (Some(record), matches + 1);
+            }
+        }
+        only.filter(|_| matches == 1)
+            .map(|f| copied(f, suite, production))
     }
 
     fn assertion(&self, suite: &str, production: &str, test: &str) -> Option<FailingAssertion> {
@@ -106,14 +130,7 @@ impl Evidence<'_> {
             .failures
             .iter()
             .find(|f| f.test_id == test)?;
-        Some(FailingAssertion {
-            test_id: f.test_id.clone(),
-            suite: suite.into(),
-            production: production.into(),
-            assertion: f.assertion.clone(),
-            location: f.location.clone(),
-            message: f.message.clone(),
-        })
+        Some(copied(f, suite, production))
     }
 
     fn case_id(&self, args: &[Value]) -> String {
@@ -132,6 +149,17 @@ impl Evidence<'_> {
     fn call(&self, args: &[Value]) -> String {
         let args: Vec<String> = args.iter().map(Value::to_string).collect();
         format!("{}({})", self.fixture.function, args.join(", "))
+    }
+}
+
+fn copied(f: &Failure, suite: &str, production: &str) -> FailingAssertion {
+    FailingAssertion {
+        test_id: f.test_id.clone(),
+        suite: suite.into(),
+        production: production.into(),
+        assertion: f.assertion.clone(),
+        location: f.location.clone(),
+        message: f.message.clone(),
     }
 }
 
@@ -466,17 +494,16 @@ fn test_diff(ev: &Evidence, kind: StageKind) -> String {
 }
 
 /// Tests that detected the recorded fault in the old suite, are still green on base and corrected
-/// code, and pass on the candidate production in the stage suite.
+/// code, and pass on the candidate production in the stage suite. Each id once, as first listed,
+/// however often a report repeats it.
 fn weakened(ev: &Evidence, kind: StageKind) -> Vec<String> {
     let stage_cell = format!("{}@candidate", kind.suite());
+    let cells = ["old@base", "old@corrected", stage_cell.as_str()].map(|c| ev.passes(c));
+    let mut seen = HashSet::new();
     ev.failing("old@candidate")
         .unwrap_or_default()
         .iter()
-        .filter(|t| {
-            ["old@base", "old@corrected", stage_cell.as_str()]
-                .iter()
-                .all(|cell| ev.passes(cell, t))
-        })
+        .filter(|t| seen.insert(t.as_str()) && cells.iter().all(|passes| passes(t)))
         .cloned()
         .collect()
 }
@@ -561,6 +588,13 @@ fn protection(
         failing_assertion: failing,
         rollback: Some(rollback(d)),
     }
+}
+
+/// Size of what every protection finding of one fault repeats, as the report writes it: indented,
+/// at the depth of a finding's fields. Above the budget it is `u64::MAX`.
+fn evidence_bytes(f: &Finding) -> u64 {
+    let nested = [[[[(&f.witness, &f.rollback, &f.message, &f.test_diff)]]]];
+    render::indented_len(&nested, MAX_PROTECTION_EVIDENCE_BYTES).unwrap_or(u64::MAX)
 }
 
 fn check(id: String, status: CheckStatus, cause: Option<&Observation>) -> CheckResult {
@@ -731,24 +765,49 @@ pub fn stage(kind: StageKind, ev: &Evidence) -> Stage {
         .iter()
         .find(|d| d.class == Class::Preserve)
         .or_else(|| candidate.iter().find(|d| d.class == Class::Observed));
-    for (test, d) in tests.iter().filter_map(|t| fault.map(|d| (t, d))) {
+    if let Some(d) = fault {
+        // One fault for every lost test, so all are confirmed or none is: the cut hides no
+        // confirmed finding behind an unconfirmed one.
         let confirmed = d.class == Class::Preserve && diverging == 1 && complete;
-        findings.push(protection(ev, kind, test, d, confirmed));
-        if !confirmed {
-            let why = if !complete {
-                format!(
-                    "{test}: a candidate probe lacks outputs, so other diverging inputs cannot be excluded"
-                )
-            } else if diverging > 1 {
-                format!(
-                    "{test} cannot be tied to one of {diverging} diverging inputs; map it to its input or review each"
-                )
-            } else {
-                format!(
-                    "the fault behind {test} has no independent oracle; add a contract or requirement"
-                )
-            };
-            checks.push(open_question(format!("protection:{test}"), why));
+        let mut listed = 0;
+        let mut limit = MAX_PROTECTION_FINDINGS;
+        for test in &tests {
+            if listed == limit {
+                break;
+            }
+            let finding = protection(ev, kind, test, d, confirmed);
+            if listed == 0 {
+                let fit = MAX_PROTECTION_EVIDENCE_BYTES / evidence_bytes(&finding);
+                limit = limit.min(fit as usize).max(1);
+            }
+            listed += 1;
+            findings.push(finding);
+            if !confirmed {
+                let why = if !complete {
+                    format!(
+                        "{test}: a candidate probe lacks outputs, so other diverging inputs cannot be excluded"
+                    )
+                } else if diverging > 1 {
+                    format!(
+                        "{test} cannot be tied to one of {diverging} diverging inputs; map it to its input or review each"
+                    )
+                } else {
+                    format!(
+                        "the fault behind {test} has no independent oracle; add a contract or requirement"
+                    )
+                };
+                checks.push(open_question(format!("protection:{test}"), why));
+            }
+        }
+        let omitted = tests.len() - listed;
+        if omitted > 0 {
+            let remedy = format!(
+                "{omitted} more tests lost protection and are not listed; fix the listed ones and rerun"
+            );
+            checks.push(CheckResult {
+                remedy: Some(remedy),
+                ..check("protection:omitted".into(), CheckStatus::NotRun, None)
+            });
         }
     }
 
@@ -780,6 +839,65 @@ pub fn stage(kind: StageKind, ev: &Evidence) -> Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unrecorded_candidate_makes_the_match_ambiguous() {
+        let kind = RuntimeKind::NativeBuiltin;
+        let embedded = crate::fixture::FixtureSource::Embedded;
+        let fixture = crate::fixture::load(kind, "standard", &embedded).unwrap();
+        let args = [Value::from(1)];
+        let call = format!("{}(1)", fixture.function);
+        let mut obs = crate::runtime::blank("p", Some("s"), String::new());
+        obs.tests_failed = 2;
+        obs.failures.push(blindhunk_core::report::Failure {
+            test_id: "recorded".into(),
+            assertion: call,
+            location: String::new(),
+            message: String::new(),
+        });
+        let cell = |id: &str, failing: &[&str]| MatrixCell {
+            cell_id: id.into(),
+            suite: "s".into(),
+            production: "p".into(),
+            observation_id: format!("cell:{id}"),
+            passed: 0,
+            total: 2,
+            failing_test_ids: failing.iter().map(|s| s.to_string()).collect(),
+            status: CheckStatus::Fail,
+        };
+        let cells = [cell("s@p", &["recorded", "cut"]), cell("s@base", &[])];
+        let observations = [obs];
+        let ev = Evidence {
+            fixture: &fixture,
+            cells: &cells,
+            observations: &observations,
+            probes: &[],
+            changes: &[],
+        };
+        assert_eq!(ev.caught("s", "p", "s@base", &args), None);
+
+        // A repeated match stays ambiguous; repeats that do not match change nothing.
+        let mut obs = observations[0].clone();
+        let mut other = obs.failures[0].clone();
+        (other.test_id, other.assertion) = ("other".into(), "no".into());
+        obs.failures.push(other);
+        let observations = [obs];
+        for (failing, matched) in [
+            (vec!["recorded", "recorded"], None),
+            (vec!["other", "recorded", "other"], Some("recorded")),
+        ] {
+            let cells = [cell("s@p", &failing), cell("s@base", &[])];
+            let ev = Evidence {
+                fixture: &fixture,
+                cells: &cells,
+                observations: &observations,
+                probes: &[],
+                changes: &[],
+            };
+            let found = ev.caught("s", "p", "s@base", &args).map(|a| a.test_id);
+            assert_eq!(found.as_deref(), matched, "{failing:?}");
+        }
+    }
 
     #[test]
     fn location_line_handles_column_and_plain_forms() {

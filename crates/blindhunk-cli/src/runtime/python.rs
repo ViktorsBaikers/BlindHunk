@@ -126,7 +126,7 @@ mod imp {
     const UV: &str = "uv venv fixtures/retry/python/.venv && uv pip install --python fixtures/retry/python/.venv --require-hashes -r fixtures/retry/python/requirements-dev.txt";
     const PIP: &str = "python3 -m venv fixtures/retry/python/.venv && fixtures/retry/python/.venv/bin/pip install --require-hashes -r fixtures/retry/python/requirements-dev.txt";
     const CELL: &str =
-        "{python} -I -B -m pytest -q -p no:cacheprovider --junitxml={work}/junit.xml {tests}";
+        "{python} -I -B -m pytest -q -pno:cacheprovider --junitxml={work}/junit.xml {tests}";
     const PROBE_ARGS: &str = "probe.py {source_path} {function} inputs.json";
 
     pub struct Interpreter {
@@ -229,7 +229,8 @@ mod imp {
                     let (pinned, isolated) = (self.pinned.as_ref(), self.isolated.as_ref());
                     discover(pinned, isolated, &self.executions).inspect_err(|r| {
                         if !cancel_requested() {
-                            eprintln!("error: python runner unavailable: {}", r.remedy);
+                            let why = crate::render::cell(&r.remedy);
+                            eprintln!("error: python runner unavailable: {why}");
                         }
                     })
                 })
@@ -285,7 +286,7 @@ mod imp {
             .map_err(|e| format!("cannot start {}: {e}", interp.python.display()))?;
         runner::note(&py.executions, &outcome);
         outcome.argv[0] = "{python}".into();
-        runner::record(&outcome, obs);
+        runner::record(&mut outcome, obs);
         Ok(outcome)
     }
 
@@ -377,8 +378,8 @@ mod imp {
             "-m".into(),
             "pytest".into(),
             "-q".into(),
-            "-p".into(),
-            "no:cacheprovider".into(),
+            // Attached: DEC-006 redacts what follows a lone `-p`.
+            "-pno:cacheprovider".into(),
             format!("--junitxml={}", junit.display()),
             tests,
         ];
@@ -386,16 +387,37 @@ mod imp {
             Ok(o) => o,
             Err(e) => return failed(obs, ErrorClass::Internal, e),
         };
+        // The first line of every failure that is no assertion, recorded or not.
+        let mut thrown = Vec::new();
         let mut class = match runner::forced(&outcome) {
             Some(ErrorClass::Cancelled) => return cancelled(&production.name, Some(&suite.name)),
             Some(class) => Some(class),
-            None => classify(&mut obs, fx, &outcome, &junit, work.path()),
+            None => classify(&mut obs, &mut thrown, fx, &outcome, &junit, work.path()),
         };
+        // A refused result file already says why.
+        if obs.remedy.is_none()
+            && matches!(
+                class,
+                Some(ErrorClass::Protocol | ErrorClass::MalformedOutput)
+            )
+        {
+            let paths = [
+                (Some(interp.python.as_path()), "{python}"),
+                (interp.python.parent(), "{python_dir}"),
+            ];
+            let mut paths: Vec<_> = paths
+                .into_iter()
+                .filter_map(|(p, name)| Some((p?.to_path_buf(), name)))
+                .collect();
+            paths.push((runner::checkout_root(), "{root}"));
+            obs.remedy = Some(format!(
+                "pytest report is missing, oversized or malformed: {}",
+                runner::cause(&outcome, paths)
+            ));
+        }
         // What was thrown, its type first: the failed tests' messages, else pytest's `E` lines.
         let said: Vec<&str> = match class {
-            Some(ErrorClass::NonAssertionFailure) => {
-                obs.failures.iter().map(|f| f.message.as_str()).collect()
-            }
+            Some(ErrorClass::NonAssertionFailure) => thrown.iter().map(String::as_str).collect(),
             _ => outcome
                 .stdout
                 .lines()
@@ -412,6 +434,7 @@ mod imp {
 
     fn classify(
         obs: &mut Observation,
+        thrown: &mut Vec<String>,
         fx: &Fixture,
         outcome: &RunOutcome,
         junit: &Path,
@@ -423,41 +446,59 @@ mod imp {
             Some(0 | 1) => {}
             _ => return Some(ErrorClass::Protocol),
         }
-        let Ok((bytes, false)) = runner::read_capped_bytes(junit) else {
-            return Some(ErrorClass::Protocol);
+        let cases = match runner::result_text(junit).and_then(|xml| runner::parse_junit(&xml)) {
+            Ok(cases) => cases,
+            Err(class) => return Some(class),
         };
-        let Ok(cases) = String::from_utf8(bytes)
-            .map_err(|e| e.to_string())
-            .and_then(|xml| runner::parse_junit(&xml))
-        else {
-            return Some(ErrorClass::Protocol);
-        };
-        let (mut errored, mut foreign) = (false, false);
+        let (mut errored, mut foreign, mut nameless) = (false, false, false);
+        let rewrite = runner::rewriter(work);
         obs.tests_collected = cases.len() as u32;
         for case in cases {
+            nameless |= case.name.is_none();
             match case.outcome {
                 CaseOutcome::Passed => obs.tests_passed += 1,
                 CaseOutcome::Skipped => {}
                 CaseOutcome::Errored { .. } => errored = true,
                 CaseOutcome::Failed { message, text } => {
-                    foreign |= non_assertion(&message, &text);
+                    let other = non_assertion(&message, &text);
+                    foreign |= other;
                     obs.tests_failed += 1;
                     // Cleaned before parsing: `location` skips a path with a space in it.
                     let scratch = outcome.scratch.as_deref();
-                    let clean = |s: &str| runner::rewrite(&runner::hide(s, scratch), work);
-                    let (name, message, text) = (clean(&case.name), clean(&message), clean(&text));
+                    let clean = |s: &str| rewrite(&runner::hide(s, scratch));
+                    let name = clean(case.name.as_deref().unwrap_or_default());
+                    let (message, text) = (clean(&message), clean(&text));
                     obs.failing_test_ids.push(name.clone());
-                    obs.failures.push(Failure {
-                        test_id: name,
-                        assertion: assertion(&text, &message),
-                        location: location(&text, &fx.suite_path),
-                        message: message.lines().next().unwrap_or_default().to_owned(),
-                    });
+                    let first = message.lines().next().unwrap_or_default().to_owned();
+                    if other {
+                        thrown.push(first.clone());
+                    }
+                    if obs.failures.len() < runner::MAX_RECORDED_FAILURES {
+                        obs.failures.push(Failure {
+                            test_id: name,
+                            assertion: assertion(&text, &message),
+                            location: location(&text, &fx.suite_path),
+                            message: first,
+                        });
+                    }
                 }
             }
         }
+        runner::note_omitted(obs);
+        // `pytest.exit(returncode=0)` drops the tests it had not reached; pytest names it on a
+        // `!` line, and leaves a nameless case when called from a test. Output past the cap ends
+        // the run over budget, so the line is never cut off unnoticed.
+        let stopped = || {
+            nameless
+                || outcome
+                    .stdout
+                    .lines()
+                    .any(|l| l.starts_with('!') && l.contains("_pytest.outcomes.Exit"))
+        };
         if errored {
             Some(ErrorClass::Collection)
+        } else if outcome.exit.code == Some(0) && (obs.tests_failed > 0 || stopped()) {
+            Some(ErrorClass::Protocol)
         } else if foreign {
             Some(ErrorClass::NonAssertionFailure)
         } else {
@@ -555,12 +596,12 @@ mod imp {
                 return broken(obs, &production.name, count, class, why);
             }
         };
-        let results = report["outputs"].as_array().filter(|o| o.len() == count);
-        let (Some(results), Some(executed), Some(total)) = (
-            results,
-            report["executed"].as_u64(),
-            report["total"].as_u64(),
-        ) else {
+        let results = match runner::probe_results(&report, count) {
+            Ok(results) => results,
+            Err((class, why)) => return broken(obs, &production.name, count, class, why),
+        };
+        let (Some(executed), Some(total)) = (report["executed"].as_u64(), report["total"].as_u64())
+        else {
             return broken(
                 obs,
                 &production.name,

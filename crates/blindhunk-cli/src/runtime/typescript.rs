@@ -110,6 +110,8 @@ mod imp {
 
     use blindhunk_core::report::{ErrorClass, Execution, ExitKind, Failure, Observation};
     use blindhunk_runner::plan::RunnerMapping;
+    use serde::Deserialize;
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
     use serde_json::Value;
 
     use super::Typescript;
@@ -287,7 +289,8 @@ mod imp {
                     let (pinned, isolated) = (self.pinned.as_ref(), self.isolated.as_ref());
                     discover(pinned, isolated, &self.executions).inspect_err(|r| {
                         if !cancel_requested() {
-                            eprintln!("error: typescript runner unavailable: {}", r.remedy);
+                            let why = crate::render::cell(&r.remedy);
+                            eprintln!("error: typescript runner unavailable: {why}");
                         }
                     })
                 })
@@ -355,7 +358,7 @@ mod imp {
                 *arg = format!("{{vitest}}{rest}");
             }
         }
-        runner::record(&outcome, obs);
+        runner::record(&mut outcome, obs);
         Ok(outcome)
     }
 
@@ -367,17 +370,120 @@ mod imp {
             .is_some_and(|name| name.trim().starts_with("AssertionError"))
     }
 
+    /// The parts of Vitest's JSON report that are read; unknown fields are not kept.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VitestReport {
+        num_total_tests: u64,
+        num_passed_tests: Option<u64>,
+        num_failed_tests: Option<u64>,
+        success: Option<bool>,
+        test_results: Vec<VitestFile>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VitestFile {
+        status: String,
+        #[serde(default)]
+        message: Text,
+        assertion_results: Vec<VitestCase>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VitestCase {
+        status: String,
+        #[serde(default)]
+        full_name: Text,
+        #[serde(default)]
+        title: Text,
+        #[serde(default)]
+        failure_messages: First,
+    }
+
+    /// A string if it is one. Vitest copies whatever a test threw, so a number or an object is as
+    /// real as a string; none of those is kept.
+    #[derive(Default)]
+    struct Text(Option<String>);
+
+    /// The `Text` at the head of a list.
+    #[derive(Default)]
+    struct First(Text);
+
+    impl<'de> Deserialize<'de> for Text {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Loose(false)).map(Text)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for First {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Loose(true)).map(|head| First(Text(head)))
+        }
+    }
+
+    /// Reads a string, or with `true` the string at the head of a list; anything else is `None`.
+    struct Loose(bool);
+
+    impl<'de> Visitor<'de> for Loose {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+
+        fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+            Ok((!self.0).then(|| s.to_owned()))
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let head = if self.0 {
+                seq.next_element::<Text>()?.and_then(|t| t.0)
+            } else {
+                None
+            };
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(head)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
     /// The first line of every error in a report: each file's own message (a load or a hook) and
     /// each failed test's.
-    fn thrown(doc: &Value) -> Vec<&str> {
-        let files = doc["testResults"].as_array().into_iter().flatten();
-        files
+    fn thrown(report: &VitestReport) -> Vec<&str> {
+        report
+            .test_results
+            .iter()
             .flat_map(|file| {
-                let cases = file["assertionResults"].as_array().into_iter().flatten();
-                std::iter::once(&file["message"])
-                    .chain(cases.map(|case| &case["failureMessages"][0]))
+                let cases = file.assertion_results.iter();
+                std::iter::once(&file.message).chain(cases.map(|case| &case.failure_messages.0))
             })
-            .filter_map(|said| said.as_str()?.lines().next())
+            .filter_map(|said| said.0.as_deref()?.lines().next())
             .collect()
     }
 
@@ -460,7 +566,13 @@ mod imp {
                 (work.path(), &run.vitest),
             ),
         };
-        if class == Some(ErrorClass::Protocol) {
+        // A refused result file already says why.
+        if obs.remedy.is_none()
+            && matches!(
+                class,
+                Some(ErrorClass::Protocol | ErrorClass::MalformedOutput)
+            )
+        {
             obs.remedy = Some(protocol_cause(&outcome, run));
         }
         // A file that cannot load, and a hook that threw, say why only in the report.
@@ -469,8 +581,9 @@ mod imp {
             Some(ErrorClass::Collection | ErrorClass::NonAssertionFailure)
         ) {
             let bytes = runner::read_capped_bytes(&report).map(|(bytes, _)| bytes);
-            let doc: Value = serde_json::from_slice(&bytes.unwrap_or_default()).unwrap_or_default();
-            if let Some(remedy) = lacking(ts.isolated.as_ref(), class, &thrown(&doc)) {
+            let doc = serde_json::from_slice::<VitestReport>(&bytes.unwrap_or_default()).ok();
+            let said = doc.as_ref().map(thrown).unwrap_or_default();
+            if let Some(remedy) = lacking(ts.isolated.as_ref(), class, &said) {
                 obs.remedy = Some(remedy);
                 class = Some(ErrorClass::Dependency);
             }
@@ -491,19 +604,10 @@ mod imp {
                 .map(|p| (p.to_path_buf(), "{node_modules}")),
         );
         paths.extend(run.node.parent().map(|p| (p.to_path_buf(), "{node_dir}")));
-        // Longest first: the checkout root prefixes the other paths.
-        paths.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
-        let line = outcome.stderr.lines().rev().find(|l| !l.trim().is_empty());
-        let detail = line.map_or_else(
-            || format!("exit {:?}, no stderr", outcome.exit.code),
-            |l| {
-                let text = paths.iter().fold(l.trim().to_owned(), |t, (path, name)| {
-                    t.replace(&path.display().to_string(), name)
-                });
-                text.chars().take(200).collect()
-            },
-        );
-        format!("vitest report is missing, oversized or malformed: {detail}")
+        format!(
+            "vitest report is missing, oversized or malformed: {}",
+            runner::cause(outcome, paths)
+        )
     }
 
     fn classify(
@@ -517,65 +621,86 @@ mod imp {
         if !matches!(outcome.exit.code, Some(0 | 1)) {
             return Some(ErrorClass::Protocol);
         }
-        let Ok((bytes, false)) = runner::read_capped_bytes(report) else {
+        let text = match runner::result_text(report) {
+            Ok(text) => text,
+            Err(class) => return Some(class),
+        };
+        if !runner::unique_keys(&text, None) {
+            return Some(ErrorClass::MalformedOutput);
+        }
+        let Ok(doc) = serde_json::from_str::<VitestReport>(&text) else {
             return Some(ErrorClass::Protocol);
         };
-        let Ok(doc) = String::from_utf8(bytes)
-            .map_err(|e| e.to_string())
-            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()))
-        else {
-            return Some(ErrorClass::Protocol);
-        };
-        let (Some(files), Some(total)) =
-            (doc["testResults"].as_array(), doc["numTotalTests"].as_u64())
-        else {
-            return Some(ErrorClass::Protocol);
-        };
+        drop(text);
         let vitest = vitest.display().to_string();
         let scratch = outcome.scratch.as_deref();
-        let clean =
-            |s: &str| runner::rewrite(&runner::hide(s, scratch), work).replace(&vitest, "{vitest}");
-        let (mut collection, mut foreign) = (false, false);
-        for file in files {
-            let Some(cases) = file["assertionResults"].as_array() else {
-                return Some(ErrorClass::Protocol);
-            };
+        let rewrite = runner::rewriter(work);
+        let clean = |s: &str| rewrite(&runner::hide(s, scratch)).replace(&vitest, "{vitest}");
+        let (mut collection, mut foreign, mut failed_file) = (false, false, false);
+        for file in &doc.test_results {
             // A file that declares nothing is `no_tests`; one that cannot load is a collection error.
-            let message = file["message"].as_str().unwrap_or_default();
-            collection |= file["status"] == "failed"
-                && cases.is_empty()
+            let message = file.message.0.as_deref().unwrap_or_default();
+            let failed = match file.status.as_str() {
+                "failed" => true,
+                "passed" => false,
+                _ => return Some(ErrorClass::Protocol),
+            };
+            failed_file |= failed;
+            collection |= failed
+                && file.assertion_results.is_empty()
                 && !message.starts_with("No test suite found");
-            // A failure outside any test (a hook) is not an assertion verdict either.
-            foreign |= file["status"] == "failed" && !message.is_empty() && !cases.is_empty();
-            for case in cases {
+            // A failure outside any test (a hook) is not an assertion verdict either. It may leave
+            // no message, so a failed file without a failed case is one too.
+            let unexplained = !file.assertion_results.iter().any(|c| c.status == "failed");
+            foreign |= failed
+                && !file.assertion_results.is_empty()
+                && (!message.is_empty() || unexplained);
+            for case in &file.assertion_results {
                 obs.tests_collected += 1;
-                match case["status"].as_str() {
-                    Some("passed") => obs.tests_passed += 1,
-                    Some("pending" | "skipped" | "todo") => {}
-                    Some("failed") => {
+                match case.status.as_str() {
+                    "passed" => obs.tests_passed += 1,
+                    "pending" | "skipped" | "todo" => {}
+                    "failed" => {
                         obs.tests_failed += 1;
-                        let name = case["fullName"].as_str().or(case["title"].as_str());
+                        let name = case.full_name.0.as_deref().or(case.title.0.as_deref());
                         let name = clean(name.unwrap_or_default());
-                        let stack = clean(case["failureMessages"][0].as_str().unwrap_or_default());
+                        let said = case.failure_messages.0.0.as_deref();
+                        let stack = clean(said.unwrap_or_default());
                         let first = stack.lines().next().unwrap_or_default();
                         foreign |= non_assertion(first);
                         obs.failing_test_ids.push(name.clone());
-                        let location = location(&stack, &fx.suite_path);
-                        obs.failures.push(Failure {
-                            test_id: name,
-                            assertion: assertion(suite, &fx.suite_path, &location, first),
-                            location,
-                            message: first.to_owned(),
-                        });
+                        if obs.failures.len() < runner::MAX_RECORDED_FAILURES {
+                            let location = location(&stack, &fx.suite_path);
+                            obs.failures.push(Failure {
+                                test_id: name,
+                                assertion: assertion(suite, &fx.suite_path, &location, first),
+                                location,
+                                message: first.to_owned(),
+                            });
+                        }
                     }
                     _ => return Some(ErrorClass::Protocol),
                 }
             }
         }
-        if total != u64::from(obs.tests_collected) {
-            return Some(ErrorClass::Protocol);
-        }
-        if collection {
+        runner::note_omitted(obs);
+        let exit_0 = outcome.exit.code == Some(0);
+        // Each summary must agree with the cases, and the exit code with all of them.
+        if doc.num_total_tests != u64::from(obs.tests_collected)
+            || doc
+                .num_passed_tests
+                .is_some_and(|n| n != u64::from(obs.tests_passed))
+            || doc
+                .num_failed_tests
+                .is_some_and(|n| n != u64::from(obs.tests_failed))
+            // With no results at all, `success: false` contradicts nothing.
+            || doc.success.is_some_and(|ok| {
+                !doc.test_results.is_empty() && ok == (obs.tests_failed > 0 || failed_file)
+            })
+            || (exit_0 && (obs.tests_failed > 0 || failed_file))
+        {
+            Some(ErrorClass::Protocol)
+        } else if collection {
             Some(ErrorClass::Collection)
         } else if obs.tests_collected == 0 {
             Some(ErrorClass::NoTests)
@@ -659,9 +784,9 @@ mod imp {
                 return broken(obs, &production.name, count, class, why);
             }
         };
-        let Some(results) = report["outputs"].as_array().filter(|o| o.len() == count) else {
-            let why = "probe JSON has the wrong shape".into();
-            return broken(obs, &production.name, count, ErrorClass::Protocol, why);
+        let results = match runner::probe_results(&report, count) {
+            Ok(results) => results,
+            Err((class, why)) => return broken(obs, &production.name, count, class, why),
         };
         probe_outputs(obs, results, unmeasured(&production.name, REASON))
     }

@@ -1,15 +1,22 @@
 //! The cli's only bridge to `blindhunk_runner`: the adapters describe an invocation in their work
 //! directory, and it runs as a trusted-local plan over a private copy of that directory.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use blindhunk_core::report::{self, ErrorClass, ExitKind, ExitState, Observation};
+use blindhunk_core::report::{self, ErrorClass, ExitKind, ExitState, Failure, Observation};
+use blindhunk_repo::store::redact::{redact_argv, redact_url};
 use blindhunk_runner::outcome::Termination;
 use blindhunk_runner::plan::{Arg, Caps, Input, Plan, PlanKind, RunnerMapping, Tier};
+use serde::de::{
+    DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -17,8 +24,14 @@ use super::exec;
 
 /// Largest captured stdout or stderr; a child writing more is killed and reported as over budget.
 pub const OUTPUT_CAP: u64 = 1024 * 1024;
+/// Largest indented form of a probe's JSON report.
+const MAX_PROBE_INDENTED: u64 = 4 * OUTPUT_CAP;
 /// Largest result file (JUnit, Vitest JSON, package manifest) an adapter reads.
 pub const RESULT_CAP: u64 = 16 * 1024 * 1024;
+/// Failed tests per run recorded in detail; counts and failing ids always cover all of them.
+pub const MAX_RECORDED_FAILURES: usize = 100;
+/// Most attributes one JUnit tag may carry; pytest writes at most six.
+const MAX_ATTRIBUTES: usize = 64;
 /// The result files the adapters ask their runners to write into the work directory.
 const ARTIFACTS: [&str; 2] = ["junit.xml", "vitest.json"];
 
@@ -130,7 +143,7 @@ impl Unavailable {
         Self {
             class: ErrorClass::RunnerUnavailable,
             cap: None,
-            remedy,
+            remedy: redact_url(&remedy),
         }
     }
 
@@ -142,7 +155,7 @@ impl Unavailable {
             class if outcome.gated => Some(Self {
                 class,
                 cap: outcome.cap,
-                remedy: remedy.to_owned(),
+                remedy: redact_url(remedy),
             }),
             ErrorClass::Internal => Some(Self::runner(provision(remedy))),
             _ => None,
@@ -164,8 +177,10 @@ pub fn forced(outcome: &RunOutcome) -> Option<ErrorClass> {
 }
 
 /// Copies a finished run's argv, exit state, duration and any budget or refusal onto `obs`.
-pub fn record(outcome: &RunOutcome, obs: &mut Observation) {
-    obs.argv = outcome.argv.clone();
+/// What is recorded passes DEC-006 redaction, and `outcome.remedy` is redacted for later users.
+pub fn record(outcome: &mut RunOutcome, obs: &mut Observation) {
+    outcome.remedy = outcome.remedy.as_deref().map(redact_url);
+    obs.argv = redact_argv(&outcome.argv);
     obs.exit_state = outcome.exit.clone();
     obs.duration_ms = outcome.duration_ms;
     obs.cap = outcome.cap;
@@ -180,12 +195,46 @@ pub fn probe_report(outcome: &RunOutcome, work: &Path) -> Result<Value, (ErrorCl
     let Some(mut report) = report else {
         return Err((ErrorClass::Protocol, "probe printed no valid JSON".into()));
     };
+    // What a fixture function returned sits under `value`, and may repeat keys.
+    if !unique_keys(&outcome.stdout, Some("value")) {
+        let why = "probe JSON repeats a key".into();
+        return Err((ErrorClass::MalformedOutput, why));
+    }
     hide_json(&mut report, outcome.scratch.as_deref());
+    // The stored report repeats these values indented, far larger than stdout for deep nesting.
+    if crate::render::indented_len(&report, MAX_PROBE_INDENTED).is_none() {
+        let why = format!(
+            "probe JSON is over {} MiB once indented; return smaller or less deeply nested values",
+            MAX_PROBE_INDENTED / (1024 * 1024)
+        );
+        return Err((ErrorClass::MalformedOutput, why));
+    }
     if let Some(why) = report["load_error"].as_str() {
-        let remedy = format!("fix the fixture source: {}", rewrite(why, work));
+        let remedy = format!(
+            "fix the fixture source: {}",
+            redact_url(&rewrite(why, work))
+        );
         return Err((ErrorClass::Collection, remedy));
     }
     Ok(report)
+}
+
+/// The probe report's `outputs`, one per input; another count is bad worker data (DEC-012).
+pub fn probe_results(report: &Value, inputs: usize) -> Result<&[Value], (ErrorClass, String)> {
+    match report["outputs"].as_array() {
+        Some(outputs) if outputs.len() == inputs => Ok(outputs),
+        Some(outputs) => Err((
+            ErrorClass::MalformedOutput,
+            format!(
+                "probe JSON claims {} outputs for {inputs} inputs",
+                outputs.len()
+            ),
+        )),
+        None => Err((
+            ErrorClass::Protocol,
+            "probe JSON has the wrong shape".into(),
+        )),
+    }
 }
 
 /// The only environment a child sees; `-I` makes `PYTHON*` variables irrelevant.
@@ -210,14 +259,21 @@ pub fn sanitized_env(interpreter_dir: &Path, work: &Path) -> Vec<(String, String
 /// Replaces the work directory with `{work}` as given and canonical, longest spelling first
 /// so a symlinked root cannot leave a half-rewritten path behind.
 pub fn rewrite(text: &str, root: &Path) -> String {
+    rewriter(root)(text)
+}
+
+/// `rewrite` for many strings: the root is resolved once, not once per string.
+pub fn rewriter(root: &Path) -> impl Fn(&str) -> String + use<> {
     let mut spellings = vec![root.display().to_string()];
     if let Ok(canonical) = root.canonicalize() {
         spellings.push(canonical.display().to_string());
     }
     spellings.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    spellings
-        .iter()
-        .fold(text.to_owned(), |out, s| out.replace(s.as_str(), "{work}"))
+    move |text| {
+        spellings
+            .iter()
+            .fold(text.to_owned(), |out, s| out.replace(s.as_str(), "{work}"))
+    }
 }
 
 /// Reads at most `RESULT_CAP` bytes; the flag says the file held more.
@@ -229,6 +285,108 @@ pub fn read_capped_bytes(path: &Path) -> io::Result<(Vec<u8>, bool)> {
     let over = bytes.len() as u64 > RESULT_CAP;
     bytes.truncate(RESULT_CAP as usize);
     Ok((bytes, over))
+}
+
+/// A result file's text: a missing one is `protocol`, one over the cap or not UTF-8 is
+/// `malformed_output`.
+pub fn result_text(path: &Path) -> Result<String, ErrorClass> {
+    let (bytes, over) = read_capped_bytes(path).map_err(|_| ErrorClass::Protocol)?;
+    if over {
+        return Err(ErrorClass::MalformedOutput);
+    }
+    String::from_utf8(bytes).map_err(|_| ErrorClass::MalformedOutput)
+}
+
+/// The last stderr line with `paths` replaced and URL logins redacted, at most 200 characters and
+/// on one line; else the exit code.
+pub fn cause(outcome: &RunOutcome, mut paths: Vec<(PathBuf, &str)>) -> String {
+    // Longest first: one path may prefix another.
+    paths.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+    let line = outcome.stderr.lines().rev().find(|l| !l.trim().is_empty());
+    line.map_or_else(
+        || format!("exit {:?}, no stderr", outcome.exit.code),
+        |l| {
+            let text = paths.iter().fold(l.trim().to_owned(), |t, (path, name)| {
+                t.replace(&path.display().to_string(), name)
+            });
+            // Before the cut, which could drop the `@` that marks the userinfo.
+            let text: String = redact_url(&text).chars().take(200).collect();
+            crate::render::cell(&text)
+        },
+    )
+}
+
+/// Whether `json` is one document, nested no deeper than serde_json allows, in which no object
+/// repeats a key. What sits under the key `opaque` is not looked into.
+pub fn unique_keys(json: &str, opaque: Option<&str>) -> bool {
+    let mut doc = serde_json::Deserializer::from_str(json);
+    Unique(opaque)
+        .deserialize(&mut doc)
+        .and_then(|()| doc.end())
+        .is_ok()
+}
+
+#[derive(Clone, Copy)]
+struct Unique<'a>(Option<&'a str>);
+
+impl<'de> DeserializeSeed<'de> for Unique<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Unique<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(self)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<Cow<str>>()? {
+            if self.0 == Some(&*key) {
+                map.next_value::<IgnoredAny>()?;
+            } else {
+                map.next_value_seed(self)?;
+            }
+            if !seen.insert(key) {
+                return Err(A::Error::custom("repeated key"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Every regular file below `dir`, keyed by its path relative to `root`.
@@ -316,7 +474,7 @@ pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
             scratch: None,
         });
     }
-    let result = exec::run_plan(plan(inv)?, &super::context());
+    let mut result = exec::run_plan(plan(inv)?, &super::context());
     let ending = exec::ending(&result);
     let (oversized, gated) = match &result.termination {
         Termination::CapExceeded(cap) => (
@@ -338,7 +496,8 @@ pub fn run(inv: &Invocation) -> io::Result<RunOutcome> {
     // `HOME`, `TMPDIR` and `XDG_*` sit beside the work directory, under the scratch root.
     let scratch = work.and_then(Path::parent);
     // Written as collected: the adapters hide run paths in the strings they parse out.
-    for artifact in &result.artifacts {
+    // By value: a result file can be far over `RESULT_CAP`, so only one copy of it is held.
+    for artifact in std::mem::take(&mut result.artifacts) {
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -370,21 +529,117 @@ pub enum CaseOutcome {
 }
 
 pub struct Case {
-    pub name: String,
+    /// `None` without a `name` attribute, as `pytest.exit` leaves one.
+    pub name: Option<String>,
     pub outcome: CaseOutcome,
 }
 
-/// Every `testcase` in a JUnit XML document; malformed or truncated XML is an error.
-pub fn parse_junit(xml: &str) -> Result<Vec<Case>, String> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
+/// Whether every tag is cheap to parse, found in one pass. The parser compares each attribute and
+/// namespace with all the others, so thousands of them exhaust time or memory.
+fn cheap_to_parse(xml: &str) -> bool {
+    let mut rest = xml.as_bytes();
+    while let Some(open) = rest.iter().position(|&b| b == b'<') {
+        rest = &rest[open..];
+        let section: Option<(&[u8], &[u8])> = [
+            (&b"<!--"[..], &b"-->"[..]),
+            (&b"<![CDATA["[..], &b"]]>"[..]),
+            (&b"<?"[..], &b"?>"[..]),
+        ]
+        .into_iter()
+        .find(|(start, _)| rest.starts_with(start));
+        if let Some((start, end)) = section {
+            let body = &rest[start.len()..];
+            let Some(at) = body.windows(end.len()).position(|w| w == end) else {
+                return false;
+            };
+            rest = &body[at + end.len()..];
+            continue;
+        }
+        let (mut quote, mut attributes, mut end) = (None, 0, None);
+        for (i, &b) in rest.iter().enumerate().skip(1) {
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None => match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'=' => attributes += 1,
+                    b'>' => {
+                        end = Some(i);
+                        break;
+                    }
+                    b'x' if rest[i..].starts_with(b"xmlns") => return false,
+                    _ => {}
+                },
+            }
+        }
+        match end {
+            Some(i) if attributes <= MAX_ATTRIBUTES => rest = &rest[i + 1..],
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Refuses totals that the cases contradict. Only the root suite or its suites are summed; a suite may count
+/// more tests than it has cases (subtests, a skip in teardown), and `pytest.exit` leaves a case
+/// without a name that no total counts.
+fn check_totals(doc: &roxmltree::Document) -> Result<(), ErrorClass> {
+    let elements = |tag: &'static str| doc.descendants().filter(move |n| n.has_tag_name(tag));
+    let named = elements("testcase")
+        .filter(|n| n.has_attribute("name"))
+        .count();
+    // The root or its children only: looking up every suite's ancestors is quadratic.
+    let root = doc.root_element();
+    let suites = || {
+        std::iter::once(root)
+            .chain(root.children())
+            .filter(|n| n.has_tag_name("testsuite"))
+            .take(if root.has_tag_name("testsuite") {
+                1
+            } else {
+                usize::MAX
+            })
+    };
+    for (attribute, cases, at_least) in [
+        ("tests", named, true),
+        ("failures", elements("failure").count(), false),
+        ("errors", 0, false),
+    ] {
+        let totals: Option<Vec<&str>> = suites().map(|n| n.attribute(attribute)).collect();
+        let Some(totals) = totals.filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let sum = totals
+            .iter()
+            .try_fold(0_usize, |sum, t| sum.checked_add(t.parse().ok()?))
+            .ok_or(ErrorClass::Protocol)?;
+        if sum < cases || (!at_least && sum != cases) {
+            return Err(ErrorClass::Protocol);
+        }
+    }
+    Ok(())
+}
+
+/// Every `testcase` in a JUnit XML document. XML that does not parse (a DTD is refused, so no
+/// entity ever expands) or would be costly to parse is `malformed_output`; another document, or
+/// totals that contradict the cases, is `protocol`.
+pub fn parse_junit(xml: &str) -> Result<Vec<Case>, ErrorClass> {
+    if !cheap_to_parse(xml) {
+        return Err(ErrorClass::MalformedOutput);
+    }
+    let doc = roxmltree::Document::parse(xml).map_err(|_| ErrorClass::MalformedOutput)?;
     if !matches!(
         doc.root_element().tag_name().name(),
         "testsuites" | "testsuite"
     ) {
-        return Err(format!(
-            "unexpected root element `{}`",
-            doc.root_element().tag_name().name()
-        ));
+        return Err(ErrorClass::Protocol);
+    }
+    // A verdict outside its case would be lost, and the case would pass.
+    if doc.descendants().any(|n| {
+        (n.has_tag_name("failure") || n.has_tag_name("error"))
+            && !n.parent().is_some_and(|p| p.has_tag_name("testcase"))
+    }) {
+        return Err(ErrorClass::Protocol);
     }
     let mut cases = Vec::new();
     for node in doc.descendants().filter(|n| n.has_tag_name("testcase")) {
@@ -399,21 +654,42 @@ pub fn parse_junit(xml: &str) -> Result<Vec<Case>, String> {
                 (message, text)
             })
         };
-        let outcome = if let Some((message, text)) = detail("failure") {
-            CaseOutcome::Failed { message, text }
-        } else if let Some((message, text)) = detail("error") {
+        let outcome = if let Some((message, text)) = detail("error") {
             CaseOutcome::Errored { message, text }
+        } else if let Some((message, text)) = detail("failure") {
+            CaseOutcome::Failed { message, text }
         } else if node.children().any(|c| c.has_tag_name("skipped")) {
             CaseOutcome::Skipped
         } else {
             CaseOutcome::Passed
         };
         cases.push(Case {
-            name: node.attribute("name").unwrap_or_default().to_owned(),
+            name: node.attribute("name").map(str::to_owned),
             outcome,
         });
     }
+    // pytest counts a failed test with a teardown error in ways the cases do not show.
+    if !cases
+        .iter()
+        .any(|c| matches!(c.outcome, CaseOutcome::Errored { .. }))
+    {
+        check_totals(&doc)?;
+    }
     Ok(cases)
+}
+
+/// Adds the note for failed tests past the cap; `tests_failed` and `failing_test_ids` keep them.
+pub fn note_omitted(obs: &mut Observation) {
+    let omitted = (obs.tests_failed as usize).saturating_sub(obs.failures.len());
+    if omitted > 0 {
+        let note = format!("({omitted} more failures not recorded)");
+        obs.failures.push(Failure {
+            test_id: note.clone(),
+            assertion: String::new(),
+            location: String::new(),
+            message: note,
+        });
+    }
 }
 
 #[cfg(test)]

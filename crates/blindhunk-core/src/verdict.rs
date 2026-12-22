@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use crate::report::{
     Certainty, CheckResult, CheckStatus, Reason, ReasonCode, Severity, State, Verdict,
 };
@@ -25,8 +27,9 @@ fn scoped(check: &CheckResult) -> bool {
         .is_some_and(|rule| !rule.trim().is_empty())
 }
 
-fn push_unique(list: &mut Vec<String>, id: &str) {
-    if !list.iter().any(|existing| existing == id) {
+/// Appends `id` unless `seen` has it; `list` keeps the first occurrences in order.
+fn push_unique<'a>(list: &mut Vec<String>, seen: &mut HashSet<&'a str>, id: &'a str) {
+    if seen.insert(id) {
         list.push(id.to_owned());
     }
 }
@@ -38,7 +41,17 @@ pub fn evaluate(input: &EvaluationInput) -> Verdict {
     let mut unknown_checks = Vec::new();
     let mut omissions = Vec::new();
     let mut mandatory_complete = true;
-    let mut contradictory: Vec<&str> = Vec::new();
+    let mut contradictory = HashSet::new();
+    let (mut unknown_seen, mut omitted_seen) = (HashSet::new(), HashSet::new());
+    // Per id: its first status, whether another differs from it, and whether any check is required.
+    let mut groups = HashMap::new();
+    for check in &input.checks {
+        let group = groups
+            .entry(check.check_id.as_str())
+            .or_insert((check.status, false, false));
+        group.1 |= group.0 != check.status;
+        group.2 |= check.required;
+    }
 
     let mut reason = |state: State,
                       code: ReasonCode,
@@ -59,16 +72,8 @@ pub fn evaluate(input: &EvaluationInput) -> Verdict {
 
     for check in &input.checks {
         let id = check.check_id.as_str();
-        let conflicts = input
-            .checks
-            .iter()
-            .any(|other| other.check_id == check.check_id && other.status != check.status);
-        if conflicts && !contradictory.contains(&id) {
-            contradictory.push(id);
-            let required = input
-                .checks
-                .iter()
-                .any(|c| c.check_id == check.check_id && c.required);
+        let (_, conflicts, required) = groups[id];
+        if conflicts && contradictory.insert(id) {
             let state = if required {
                 State::Inconclusive
             } else {
@@ -82,14 +87,14 @@ pub fn evaluate(input: &EvaluationInput) -> Verdict {
                 format!("check {id} has conflicting statuses"),
             );
             if required {
-                push_unique(&mut unknown_checks, id);
+                push_unique(&mut unknown_checks, &mut unknown_seen, id);
                 mandatory_complete = false;
             }
         }
         let status = check.status;
         let unscoped_na = status == CheckStatus::NotApplicable && !scoped(check);
         if matches!(status, CheckStatus::NotRun | CheckStatus::Stale) || unscoped_na {
-            push_unique(&mut omissions, id);
+            push_unique(&mut omissions, &mut omitted_seen, id);
         }
         if status == CheckStatus::Cancelled {
             reason(
@@ -100,7 +105,7 @@ pub fn evaluate(input: &EvaluationInput) -> Verdict {
                 format!("check {id} was cancelled"),
             );
             if check.required {
-                push_unique(&mut unknown_checks, id);
+                push_unique(&mut unknown_checks, &mut unknown_seen, id);
                 mandatory_complete = false;
             }
             continue;
@@ -145,7 +150,7 @@ pub fn evaluate(input: &EvaluationInput) -> Verdict {
                     format!("check {id} is not_applicable without a scope rule"),
                 );
                 if check.required {
-                    push_unique(&mut unknown_checks, id);
+                    push_unique(&mut unknown_checks, &mut unknown_seen, id);
                     mandatory_complete = false;
                 }
             }
@@ -158,7 +163,7 @@ pub fn evaluate(input: &EvaluationInput) -> Verdict {
                     format!("check {id} is {}", status.as_str()),
                 );
                 if check.required {
-                    push_unique(&mut unknown_checks, id);
+                    push_unique(&mut unknown_checks, &mut unknown_seen, id);
                     mandatory_complete = false;
                 }
             }
@@ -512,6 +517,54 @@ mod tests {
         }
         assert_eq!(v.omissions, ["c1", "c3"]);
         assert_eq!(v.scope, "stage:broken");
+    }
+
+    #[test]
+    fn many_checks_evaluate_in_linear_time() {
+        let checks = (0..100_000)
+            .map(|i| chk(&format!("protection:{i}"), true, Stale, None))
+            .collect();
+        let started = std::time::Instant::now();
+        let v = evaluate(&input(checks));
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 30, "{elapsed:?}");
+        assert_eq!(
+            (v.unknown_checks.len(), v.omissions.len()),
+            (100_000, 100_000)
+        );
+    }
+
+    #[test]
+    fn repeated_ids_keep_reasons_and_lists_in_order() {
+        use ReasonCode::*;
+        let v = evaluate(&input(vec![
+            chk("b", false, Stale, None),
+            chk("a", false, Pass, None),
+            chk("b", true, Fail, None),
+            chk("c", true, NotRun, None),
+            chk("a", false, Cancelled, None),
+            chk("c", true, NotRun, None),
+        ]));
+        let got: Vec<_> = v
+            .reasons
+            .iter()
+            .map(|r| (r.code, r.check_id.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (CheckCancelled, "a"),
+                (RequiredCheckFailed, "b"),
+                (ContradictoryStatus, "b"),
+                (RequiredCheckUnknown, "c"),
+                (RequiredCheckUnknown, "c"),
+                (OptionalCheckNotPassing, "b"),
+                (ContradictoryStatus, "a"),
+            ]
+        );
+        assert_eq!(v.unknown_checks, ["b", "c"]);
+        assert_eq!(v.omissions, ["b", "c"]);
+        assert_eq!(v.state, State::Cancelled);
     }
 
     #[test]

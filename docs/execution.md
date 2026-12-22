@@ -125,6 +125,8 @@ A run that does not exit by itself is inconclusive, never a pass or a fail:
 | killed by a signal | `non_assertion_failure` (`runner_unavailable` for the version probe) | |
 | the runner could not start or copy an input | `internal` (`runner_unavailable` for the version probe) | `remedy` |
 | `isolated` only: tests could not be collected for want of the network or a module, or a test or hook threw a network error | `dependency` | the `prepare` command as `remedy` |
+| a result file that cannot be trusted: not well formed, over 16777216 bytes, a DTD, a JUnit tag with over 64 attributes or an `xmlns` name; a repeated JSON key; a wrong probe result count | `malformed_output` | `remedy` |
+| a missing report, or one that contradicts itself or the exit code; probe stdout that is not JSON; a pytest run that exits 0 after stopping early | `protocol` | `remedy` |
 
 Cancellation is reported as `cancelled`. Three endings are ambiguous; all of them are inconclusive:
 
@@ -153,6 +155,28 @@ There are two shapes:
 | `unsupported_platform` | The operating system does not support the tier |
 
 `isolation_required` has no CLI trigger yet: only library callers can build such a plan.
+
+## Redaction and untrusted data
+
+Redacted: in recorded `argv`, the values of `--password`, `--token`, `--secret`, `--api-key` and `-p`,
+`Authorization:` header values and URL logins (`user:password@`); in remedies, URL logins. The attached form
+`-pSECRET` is not redacted. Environment values are stored only as keyed hashes.
+
+Not redacted: failure messages, test names, probe values and runner versions are kept verbatim. Flags outside the
+list above are not recognised. `--replay` prints the file's content as it is, so treat a report as sensitive as the
+code that produced it.
+
+Text output escapes control and bidi characters, and no replayed or runner text can start a line that looks like a
+`reproduce:` line. JSON keeps the data as it is.
+
+`observations[].failures` details at most 100 failures per run; a last entry says how many more were left out.
+Counts and `failing_test_ids` cover all of them. `tests_failed` above the number of recorded failures (100) is the
+reliable sign of a cut: a test name can imitate the last entry.
+
+A probe report over 4 MiB once indented is `malformed_output`, and `--replay` refuses a report over 16 MiB once indented. A stage lists at most 100 protection findings, fewer when their evidence would pass 16 MiB; its check `protection:omitted` and the text output give the number left out.
+
+BlindHunk checks that a report agrees with itself and with the exit code, not that the tests ran: a runner that
+lies consistently can still pass, and so can a suite that stops pytest early with its own subclass of `Exit`.
 
 ## Residual risks
 

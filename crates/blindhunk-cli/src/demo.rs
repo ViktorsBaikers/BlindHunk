@@ -445,7 +445,7 @@ impl Directory {
         let paths: Vec<&str> = self.changed.iter().map(String::as_str).collect();
         eprintln!(
             "warning: input changed during run: {}; observations resting on it are stale",
-            paths.join(", ")
+            crate::render::cell(&paths.join(", "))
         );
         for obs in observations.iter_mut() {
             let hit: Vec<String> = self

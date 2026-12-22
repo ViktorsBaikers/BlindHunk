@@ -42,6 +42,12 @@ pub fn load(path: &Path) -> Result<Report, CliError> {
     }
     let mut report: Report = serde_json::from_value(value)
         .map_err(|e| bad(format!("`{shown}` is not a report v1: {e}")))?;
+    // A compact file under the cap can indent to far more than the memory to print it.
+    if crate::render::indented_len(&report, MAX_BYTES).is_none() {
+        return Err(bad(format!(
+            "`{shown}` is larger than 16 MiB once indented"
+        )));
+    }
     report.replay = Some(Replay {
         source_run_id: report.run.run_id.clone(),
         replayed_at: crate::demo::rfc3339(
@@ -55,16 +61,6 @@ pub fn load(path: &Path) -> Result<Report, CliError> {
 
 /// First text line of a replayed report; stored text is untrusted, so controls are escaped.
 pub fn banner(replay: &Replay) -> String {
-    let id: String = replay
-        .source_run_id
-        .chars()
-        .flat_map(|c| {
-            if c.is_control() {
-                c.escape_unicode().collect::<Vec<_>>()
-            } else {
-                vec![c]
-            }
-        })
-        .collect();
+    let id = crate::render::cell(&replay.source_run_id);
     format!("REPLAY of run {id} at {}\n", replay.replayed_at)
 }

@@ -182,7 +182,7 @@ fn python_matrix_from_junit_matches_prd() {
     }
     for line in cells {
         assert!(line.contains("-I -B -m pytest") && line.contains("--junitxml="));
-        assert!(line.contains("-p no:cacheprovider"), "{line}");
+        assert!(line.contains("-pno:cacheprovider"), "{line}");
     }
     assert_eq!(bh_work_entries(tmp.path()), 0);
 }
@@ -386,7 +386,7 @@ fn python_fixture_byte_identical_after_run() {
 }
 
 #[test]
-fn truncated_junit_is_protocol() {
+fn truncated_junit_is_malformed_output() {
     let scratch = tempfile::tempdir().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let fake = script(
@@ -404,7 +404,7 @@ fn truncated_junit_is_protocol() {
     assert_eq!(suites.len(), 9);
     for o in suites {
         assert_eq!(o.status, CheckStatus::Inconclusive);
-        assert_eq!(o.error_class, Some(ErrorClass::Protocol));
+        assert_eq!(o.error_class, Some(ErrorClass::MalformedOutput));
     }
 }
 
@@ -439,7 +439,7 @@ fn python_two_runs_same_ids() {
 const FAKE_HEAD: &str = "for a in \"$@\"; do [ \"$a\" = -c ] && { echo 9.2.0; exit 0; }; done\n";
 
 #[test]
-fn oversized_junit_is_protocol() {
+fn oversized_junit_is_malformed_output() {
     let scratch = tempfile::tempdir().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let body = format!(
@@ -455,7 +455,7 @@ fn oversized_junit_is_protocol() {
         .collect();
     assert_eq!(suites.len(), 9);
     for o in suites {
-        assert_eq!(o.error_class, Some(ErrorClass::Protocol), "{o:?}");
+        assert_eq!(o.error_class, Some(ErrorClass::MalformedOutput), "{o:?}");
     }
 }
 
@@ -479,7 +479,7 @@ fn pytest_timeout_is_inconclusive_timeout() {
 }
 
 #[test]
-fn invalid_utf8_junit_is_protocol() {
+fn invalid_utf8_junit_is_malformed_output() {
     let scratch = tempfile::tempdir().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let body = format!(
@@ -495,6 +495,6 @@ fn invalid_utf8_junit_is_protocol() {
         .collect();
     assert_eq!(suites.len(), 9);
     for o in suites {
-        assert_eq!(o.error_class, Some(ErrorClass::Protocol), "{o:?}");
+        assert_eq!(o.error_class, Some(ErrorClass::MalformedOutput), "{o:?}");
     }
 }
