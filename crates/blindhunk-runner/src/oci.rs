@@ -440,7 +440,7 @@ fn refusal(plan: &Plan, check: &CapabilityCheck) -> Refusal {
         // A socket this user may not use is not a missing or stopped Docker.
         let denied = "permission denied while trying to connect";
         let fix = if failed.is_some_and(|c| c.detail.contains(denied)) {
-            "your user may not use the Docker socket; join the `docker` group (root-equivalent) or run rootless Docker"
+            "your user may not use the Docker socket; join the `docker` group (root-equivalent)"
         } else {
             "install or start Docker so that docker version succeeds"
         };
@@ -2087,78 +2087,231 @@ mod tests {
         })
     }
 
-    /// The verified container is exactly the sandbox asked for: one security option, no host
-    /// namespaces of any kind.
+    /// The verified container is exactly the sandbox asked for: each comparison refuses its own
+    /// weakening, for the reason it names.
     #[test]
     fn verify_accepts_the_sandbox_and_refuses_each_weakening() {
+        use serde_json::json;
+        use std::os::unix::net::UnixListener;
+        let refused = |plan: &Plan, good: &Value, pointer: &str, value: Value, why: &str| {
+            let mut inspect = good.clone();
+            *inspect.pointer_mut(pointer).unwrap() = value.clone();
+            let got = verify(plan, &inspect, "r1", NOBODY);
+            assert_eq!(got, Err(why.to_string()), "{pointer} {value}");
+        };
+        let bind = |source: &str, at: &str, rw: bool| json!({"Type": "bind", "Source": source, "Destination": at, "RW": rw});
+        let inputs = bind("/nonexistent/x", "/inputs", false);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+
         let plan = sample_plan(false);
-        verify(&plan, &good_inspect(), "r1", NOBODY).unwrap();
-        let weaker = [
+        let good = good_inspect();
+        verify(&plan, &good, "r1", NOBODY).unwrap();
+        let privileged = "the container is privileged";
+        let dropped = "capabilities were not all dropped";
+        let security = "the security options are not exactly no-new-privileges";
+        let shared = "the ipc or cgroup namespace is shared";
+        let added = "binds or devices were added";
+        let core = "the core limit differs";
+        let tmpfs_differs = "the tmpfs mounts differ";
+        let plain = "/inputs is not a plain bind mount";
+        let want = r#"not [("/inputs", false)]"#;
+        for (pointer, value, why) in [
+            ("/HostConfig/Privileged", json!(true), privileged),
             (
-                "/HostConfig/SecurityOpt",
-                serde_json::json!(["no-new-privileges", "seccomp=unconfined"]),
+                "/HostConfig/CapAdd",
+                json!(["SYS_ADMIN"]),
+                "capabilities were added",
+            ),
+            ("/HostConfig/CapDrop", json!(null), dropped),
+            ("/HostConfig/CapDrop", json!(["NET_RAW"]), dropped),
+            (
+                "/HostConfig/ReadonlyRootfs",
+                json!(false),
+                "the root filesystem is writable",
+            ),
+            (
+                "/HostConfig/NetworkMode",
+                json!("bridge"),
+                "the network mode differs",
             ),
             (
                 "/HostConfig/SecurityOpt",
-                serde_json::json!(["seccomp=unconfined", "no-new-privileges"]),
-            ),
-            ("/HostConfig/IpcMode", serde_json::json!("host")),
-            ("/HostConfig/IpcMode", serde_json::json!("container:abc")),
-            ("/HostConfig/UsernsMode", serde_json::json!("host")),
-            ("/HostConfig/CgroupnsMode", serde_json::json!("host")),
-            ("/HostConfig/PidMode", serde_json::json!("host")),
-            ("/HostConfig/Memory", serde_json::json!(0)),
-            ("/HostConfig/MemorySwap", serde_json::json!(-1)),
-            ("/HostConfig/OomKillDisable", serde_json::json!(true)),
-            ("/HostConfig/PidsLimit", serde_json::json!(null)),
-            ("/HostConfig/NanoCpus", serde_json::json!(0)),
-            ("/HostConfig/LogConfig/Type", serde_json::json!("json-file")),
-            ("/HostConfig/Ulimits", serde_json::json!(null)),
-            (
-                "/HostConfig/Ulimits",
-                serde_json::json!([{"Name": "core", "Soft": -1, "Hard": -1}]),
+                json!(["no-new-privileges", "seccomp=unconfined"]),
+                security,
             ),
             (
+                "/HostConfig/SecurityOpt",
+                json!(["seccomp=unconfined", "no-new-privileges"]),
+                security,
+            ),
+            ("/HostConfig/IpcMode", json!("host"), shared),
+            ("/HostConfig/IpcMode", json!("container:abc"), shared),
+            ("/HostConfig/CgroupnsMode", json!("host"), shared),
+            (
+                "/HostConfig/UsernsMode",
+                json!("host"),
+                "the user namespace is shared",
+            ),
+            ("/Config/User", json!("0:0"), "the container user differs"),
+            (
+                "/Config/Labels/blindhunk.run",
+                json!("r2"),
+                "the run label is missing",
+            ),
+            ("/HostConfig/Binds", json!(["/:/host"]), added),
+            (
+                "/HostConfig/Devices",
+                json!([{"PathOnHost": "/dev/kmsg"}]),
+                added,
+            ),
+            (
+                "/HostConfig/PidMode",
+                json!("host"),
+                "the pid namespace is shared",
+            ),
+            ("/HostConfig/Memory", json!(0), "the memory limit differs"),
+            (
+                "/HostConfig/OomKillDisable",
+                json!(true),
+                "the memory limit differs",
+            ),
+            (
+                "/HostConfig/MemorySwap",
+                json!(-1),
+                "swap is not capped at the memory limit",
+            ),
+            (
+                "/HostConfig/PidsLimit",
+                json!(null),
+                "the process limit differs",
+            ),
+            ("/HostConfig/NanoCpus", json!(0), "the cpu rate differs"),
+            ("/HostConfig/Ulimits", json!(null), core),
+            (
                 "/HostConfig/Ulimits",
-                serde_json::json!([{"Name": "core", "Soft": 0, "Hard": 0}]),
+                json!([{"Name": "core", "Soft": -1, "Hard": 1}]),
+                core,
+            ),
+            (
+                "/HostConfig/Ulimits",
+                json!([{"Name": "core", "Soft": 1, "Hard": -1}]),
+                core,
+            ),
+            (
+                "/HostConfig/Ulimits",
+                json!([{"Name": "nofile", "Soft": 1, "Hard": 1}]),
+                core,
+            ),
+            (
+                "/HostConfig/LogConfig/Type",
+                json!("json-file"),
+                "the container logs to the host",
             ),
             (
                 "/Config/Env",
-                serde_json::json!(["http_proxy=http://proxy"]),
+                json!(["http_proxy=http://proxy"]),
+                "a proxy setting reached the container",
             ),
-            ("/HostConfig/Tmpfs/~1dev~1shm", serde_json::json!("rw")),
+            ("/HostConfig/Tmpfs/~1dev~1shm", json!("rw"), tmpfs_differs),
             (
                 "/HostConfig/Tmpfs",
-                serde_json::json!({"/scratch": good_inspect()["HostConfig"]["Tmpfs"]["/scratch"]}),
+                json!({"/scratch": good["HostConfig"]["Tmpfs"]["/scratch"]}),
+                tmpfs_differs,
             ),
-        ];
-        for (pointer, value) in weaker {
-            let mut inspect = good_inspect();
-            *inspect.pointer_mut(pointer).unwrap() = value.clone();
-            assert!(
-                verify(&plan, &inspect, "r1", NOBODY).is_err(),
-                "{pointer} {value}"
-            );
+            (
+                "/Mounts",
+                json!([inputs, bind("/nonexistent/y", "/extra", false)]),
+                &format!(r#"mounts are [("/extra", false), ("/inputs", false)], {want}"#),
+            ),
+            ("/Mounts", json!([]), &format!("mounts are [], {want}")),
+            (
+                "/Mounts/0/RW",
+                json!(true),
+                &format!(r#"mounts are [("/inputs", true)], {want}"#),
+            ),
+            ("/Mounts/0/Type", json!("volume"), plain),
+            ("/Mounts/0/Source", json!(socket), plain),
+        ] {
+            refused(&plan, &good, pointer, value, why);
+        }
+        // A run reads its dependencies and never writes them.
+        let mut good = good_inspect();
+        good["Mounts"] = json!([inputs, bind("/nonexistent/d", "/deps", false)]);
+        let deps = sample_plan(true);
+        verify(&deps, &good, "r1", NOBODY).unwrap();
+        let why = r#"mounts are [("/deps", true), ("/inputs", false)], not [("/deps", false), ("/inputs", false)]"#;
+        refused(&deps, &good, "/Mounts/1/RW", json!(true), why);
+        // A preparation has the bridge network, `/lock` for inputs and a writable `/deps`.
+        let mut prepare = sample_plan(true);
+        prepare.kind = PlanKind::Prepare;
+        let mut good = good_inspect();
+        good["HostConfig"]["NetworkMode"] = "bridge".into();
+        good["HostConfig"]["Tmpfs"] = json!({
+            "/tmp": "rw,nosuid,nodev,size=268435456,nr_inodes=10000,mode=1777",
+            "/dev/shm": "rw,noexec,nosuid,nodev,size=268435456,nr_inodes=10000,mode=1777"
+        });
+        let lock = bind("/nonexistent/x", "/lock", false);
+        good["Mounts"] = json!([lock, bind("/nonexistent/d", "/deps", true)]);
+        verify(&prepare, &good, "r1", NOBODY).unwrap();
+        let want = r#"not [("/deps", true), ("/lock", false)]"#;
+        for (pointer, value, why) in [
+            (
+                "/HostConfig/NetworkMode",
+                json!("none"),
+                "the network mode differs",
+            ),
+            (
+                "/Mounts/0/Destination",
+                json!("/inputs"),
+                &format!(r#"mounts are [("/deps", true), ("/inputs", false)], {want}"#),
+            ),
+            (
+                "/Mounts/0/RW",
+                json!(true),
+                &format!(r#"mounts are [("/deps", true), ("/lock", true)], {want}"#),
+            ),
+            (
+                "/Mounts/1/RW",
+                json!(false),
+                &format!(r#"mounts are [("/deps", false), ("/lock", false)], {want}"#),
+            ),
+        ] {
+            refused(&prepare, &good, pointer, value, why);
         }
         // A zero cap is no cap, even when docker records exactly that.
-        let mut unlimited = sample_plan(false);
-        unlimited.caps.memory = 0;
-        let mut inspect = good_inspect();
-        inspect["HostConfig"]["Memory"] = 0.into();
-        inspect["HostConfig"]["MemorySwap"] = 0.into();
-        assert!(verify(&unlimited, &inspect, "r1", NOBODY).is_err());
-        // Likewise a zero scratch cap, which docker records as a tmpfs of size 0.
-        for zero in [
-            |p: &mut Plan| p.caps.scratch_bytes = 0,
-            |p: &mut Plan| p.caps.scratch_files = 0,
+        for (zero, field, why) in [
+            (
+                (|p: &mut Plan| p.caps.memory = 0) as fn(&mut Plan),
+                &["Memory", "MemorySwap"][..],
+                "the memory limit differs",
+            ),
+            (
+                |p| p.caps.processes = 0,
+                &["PidsLimit"],
+                "the process limit differs",
+            ),
+            (
+                |p| p.caps.cpu_rate = Some(0),
+                &["NanoCpus"],
+                "the cpu rate differs",
+            ),
+            // Docker records a zero scratch cap as a tmpfs of size 0.
+            (|p| p.caps.scratch_bytes = 0, &[], tmpfs_differs),
+            (|p| p.caps.scratch_files = 0, &[], tmpfs_differs),
         ] {
             let mut unlimited = sample_plan(false);
             zero(&mut unlimited);
             let mut inspect = good_inspect();
+            for field in field {
+                inspect["HostConfig"][*field] = 0.into();
+            }
             for (at, _, options) in tmpfs(&unlimited) {
                 inspect["HostConfig"]["Tmpfs"][at] = options.into();
             }
-            assert!(verify(&unlimited, &inspect, "r1", NOBODY).is_err());
+            let got = verify(&unlimited, &inspect, "r1", NOBODY);
+            assert_eq!(got, Err(why.to_string()));
         }
     }
 

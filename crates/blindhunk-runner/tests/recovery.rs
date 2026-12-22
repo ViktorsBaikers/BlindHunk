@@ -1024,6 +1024,17 @@ fn recovery_reads_the_boot_and_pid_namespace() {
     assert!(stranger.alive() && entry.scratch.exists() && path.exists());
     fs::remove_file(&path).unwrap();
 
+    // Without a boot id nothing tells a reboot from a live run.
+    let mut entry = Entry::new("run-no-boot", &tmp);
+    entry.boot = String::new();
+    fs::create_dir(&entry.scratch).unwrap();
+    let path = entry.write(&journal, &[root(stranger.id())]);
+    let report = recover(&journal, &ctx(&tmp));
+    assert!(entry.scratch.exists() && path.exists(), "{report:?}");
+    let why = "cannot tell which boot wrote it";
+    assert!(report.warnings[0].contains(why), "{report:?}");
+    fs::remove_file(&path).unwrap();
+
     // A `/proc` that shows nothing proves nothing about a live owner.
     let mut entry = Entry::new("run-unseen", &tmp);
     entry.owner = (std::process::id(), identity(std::process::id()).1);

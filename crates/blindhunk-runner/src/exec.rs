@@ -77,6 +77,16 @@ fn refusal(plan: &Plan, ctx: &Context) -> Option<Refusal> {
 ///
 /// `Exited(0)` alone is not a clean run: with `skipped_inputs` the program did not see all it was
 /// given, and with `refused_artifacts` not all it wrote was collected.
+///
+/// The tiers are not reachable past the refusal checks:
+///
+/// ```compile_fail
+/// use blindhunk_runner::local::run;
+/// ```
+///
+/// ```compile_fail
+/// use blindhunk_runner::oci::run;
+/// ```
 pub fn execute(plan: &Plan, ctx: &Context) -> RunResult {
     if let Some(refusal) = refusal(plan, ctx) {
         return RunResult::refused(ctx.run_id.clone(), plan, refusal);

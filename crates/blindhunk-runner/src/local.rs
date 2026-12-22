@@ -435,6 +435,7 @@ fn handshake(
     File::from(go).write_all(&[1]).map_err(|_| Failure::Gone)?;
     Ok(root)
 }
+
 /// The identities of one tree of processes and the means to signal and reap them.
 struct Swarm<'a> {
     proc_root: &'a Path,
@@ -1245,6 +1246,8 @@ mod tests {
             let base = 1_000_000 + std::process::id();
             let mut bystander = Command::new("/bin/sleep");
             bystander.arg(format!("{base}.2"));
+            // A holder of this process's pipes would hang the parent when an assert fails.
+            bystander.stdout(Stdio::null()).stderr(Stdio::null());
             // SAFETY: `setsid` is async-signal-safe and the closure does nothing else.
             unsafe {
                 std::os::unix::process::CommandExt::pre_exec(
@@ -1260,18 +1263,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             let script = format!("setsid -w sh -c 'sleep {base}.1 &'; echo ok");
             let done = run(&plan(&["/bin/sh", "-c", &script]), &Context::default());
+            let spared = bystander.try_wait().unwrap().is_none();
+            bystander.kill().unwrap();
+            bystander.wait().unwrap();
             assert_eq!(done.termination, Termination::Exited(0));
             assert_eq!(
                 running(&format!("{base}.1")),
                 Vec::<u32>::new(),
                 "the orphan survived"
             );
-            assert!(
-                bystander.try_wait().unwrap().is_none(),
-                "the bystander was killed"
-            );
-            bystander.kill().unwrap();
-            bystander.wait().unwrap();
+            assert!(spared, "the bystander was killed");
             return;
         }
         reexec(

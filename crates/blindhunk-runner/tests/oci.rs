@@ -1389,6 +1389,7 @@ fn failed_removal_on_a_refusal_path_is_an_error() {
             "{name}: the refusal is named: {message}"
         );
         let recorded = r.execution.capability_check.as_ref().unwrap();
+        assert!(!recorded.passed, "{name}");
         assert!(
             recorded.checks.iter().any(|c| c.name == row && !c.ok),
             "{name}"
@@ -1858,7 +1859,7 @@ fn a_denied_docker_socket_is_named_in_the_remedy() {
     ctx.docker.env.push(("DOCKER_HOST".into(), host));
     let r = execute(&iso("true"), &ctx);
     let want = format!(
-        "your user may not use the Docker socket; join the `docker` group (root-equivalent) or run rootless Docker, then run {REMEDY}"
+        "your user may not use the Docker socket; join the `docker` group (root-equivalent), then run {REMEDY}"
     );
     assert_eq!(refusal(&r).remedy, want, "{}", text(&r));
 }
