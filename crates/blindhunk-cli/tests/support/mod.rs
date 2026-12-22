@@ -38,7 +38,17 @@ impl GitRepo {
 
     pub fn command(&self) -> Command {
         let mut cmd = Command::new("git");
+        // A test run started by a git hook inherits `GIT_DIR` and friends: the fixture's traps and
+        // commits would land in the developer's own repository.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(name);
+            }
+        }
+        let home = self.tmp.path().join("home");
         cmd.current_dir(&self.dir)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("HOME", home)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "t")

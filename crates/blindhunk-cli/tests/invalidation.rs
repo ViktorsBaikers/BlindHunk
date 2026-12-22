@@ -901,7 +901,7 @@ fn untracked_nested_repo_dependencies_refuse_reuse() {
     r.write("nest/x.rs", "fn x() {}\n");
     let nest = r.dir.join("nest");
     assert!(
-        Command::new("git")
+        r.command()
             .args(["init", "-q"])
             .current_dir(&nest)
             .status()
@@ -1006,7 +1006,7 @@ fn dependencies_below_an_included_nested_repo_refuse_reuse() {
     let r = fixture_repo();
     r.write("nest/x.rs", "fn x() {}\n");
     assert!(
-        Command::new("git")
+        r.command()
             .args(["init", "-q"])
             .current_dir(r.path("nest"))
             .status()

@@ -99,6 +99,28 @@ fn kill_group(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Test builds only: one `tool:git <argv>` line per spawn, in the runner's audit log format.
+#[cfg(feature = "test-hooks")]
+fn log_spawn(cmd: &Command) {
+    let Some(path) = std::env::var_os("BLINDHUNK_TEST_SPAWN_LOG") else {
+        return;
+    };
+    let mut line = String::from("tool:git");
+    for word in std::iter::once(cmd.get_program()).chain(cmd.get_args()) {
+        line.push(' ');
+        line.push_str(&word.to_string_lossy());
+    }
+    line.push('\n');
+    // One `write_all` of a single buffer on an O_APPEND file is one atomic append.
+    // A lost line would make the zero counts the tests read from this log meaningless.
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(line.as_bytes()))
+        .expect("write the spawn log");
+}
+
 /// Runs `cmd` with `input` on stdin, hands stdout to `read`, and kills and reaps the child at `limit`.
 fn supervise<T: Send>(
     mut cmd: Command,
@@ -107,6 +129,8 @@ fn supervise<T: Send>(
     read: impl FnOnce(ChildStdout) -> Result<T, GitError> + Send,
     what: &str,
 ) -> Result<(T, ExitStatus, Vec<u8>), GitError> {
+    #[cfg(feature = "test-hooks")]
+    log_spawn(&cmd);
     // Its own process group, so a timeout can kill helpers that inherited the pipes too.
     let mut child = cmd
         .process_group(0)
@@ -832,7 +856,7 @@ impl Git {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command as Std;
 
@@ -855,6 +879,23 @@ mod tests {
         );
     }
 
+    /// Plain `git` for test setup, in `dir`. A run started by a git hook inherits `GIT_DIR` and
+    /// friends, which would aim the setup at the developer's own repository.
+    pub(crate) fn plain_git(dir: &Path) -> Std {
+        let mut cmd = Std::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(name);
+            }
+        }
+        let home = dir.join(".git/test-home");
+        cmd.current_dir(dir)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd
+    }
+
     fn init_repo() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         for args in [
@@ -871,23 +912,16 @@ mod tests {
                 "x",
             ],
         ] {
-            let out = Std::new("git")
-                .args(args)
-                .current_dir(tmp.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output()
-                .unwrap();
+            let out = plain_git(tmp.path()).args(args).output().unwrap();
             assert!(out.status.success(), "{out:?}");
         }
         tmp
     }
 
     fn plain_commit(dir: &Path) {
-        let out = Std::new("git")
+        let out = plain_git(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(["commit", "-q", "--allow-empty", "-m", "again"])
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -1095,9 +1129,8 @@ mod tests {
         assert_eq!(args[at - 1], "-c");
         let out = git.ok(&["config", "--get", "protocol.allow"], b"").unwrap();
         assert_eq!(out, b"never\n");
-        std::process::Command::new("git")
+        plain_git(repo.path())
             .args(["config", "protocol.ssh.allow", "always"])
-            .current_dir(repo.path())
             .status()
             .unwrap();
         let out = git

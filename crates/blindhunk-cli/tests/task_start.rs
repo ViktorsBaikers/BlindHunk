@@ -95,10 +95,10 @@ fn task_start_opaque_entries_are_never_unchanged() {
     let home = tempfile::tempdir().unwrap();
     let nested = r.path("vendor/lib");
     fs::create_dir_all(&nested).unwrap();
-    let out = std::process::Command::new("git")
+    let out = r
+        .command()
         .args(["init", "-q"])
         .current_dir(&nested)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .unwrap();
     assert!(out.status.success());

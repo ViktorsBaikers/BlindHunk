@@ -342,10 +342,11 @@ fn nested_repo_and_workspace_package() {
     // Created after the staging above: a nested repository stays untracked.
     let nested = f.repo.path("vendor/inner");
     std::fs::create_dir_all(&nested).unwrap();
-    let init = Command::new("git")
+    let init = f
+        .repo
+        .command()
         .args(["init", "-q"])
         .current_dir(&nested)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .status()
         .unwrap();
     assert!(init.success());

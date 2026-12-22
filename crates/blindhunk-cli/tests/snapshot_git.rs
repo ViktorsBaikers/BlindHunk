@@ -517,12 +517,12 @@ fn plant(dir: &std::path::Path, rels: &[&str], marker: &std::path::Path) {
     }
 }
 
-fn init(dir: &std::path::Path) {
+fn init(host: &GitRepo, dir: &std::path::Path) {
     fs::create_dir_all(dir).unwrap();
-    let out = std::process::Command::new("git")
+    let out = host
+        .command()
         .args(["init", "-q", "-b", "main"])
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -623,9 +623,9 @@ fn planted_git_in_the_repository_never_runs() {
     let root = tmp.path().canonicalize().unwrap();
     let nested_marker = root.join("nested-ran");
     let outer = root.join("super");
-    init(&outer);
+    init(&r, &outer);
     plant(&outer, &["bin/git"], &nested_marker);
-    init(&outer.join("sub"));
+    init(&r, &outer.join("sub"));
     run_with_path(
         "nested repo",
         &outer.join("sub"),
@@ -636,7 +636,7 @@ fn planted_git_in_the_repository_never_runs() {
     let bogus = root.join("bogus");
     fs::create_dir_all(bogus.join(".git")).unwrap();
     plant(&bogus, &["bin/git"], &nested_marker);
-    init(&bogus.join("sub"));
+    init(&r, &bogus.join("sub"));
     run_with_path(
         "bogus .git",
         &bogus.join("sub"),
@@ -647,7 +647,7 @@ fn planted_git_in_the_repository_never_runs() {
 
     // A linked worktree: the main work tree it was added from is untrusted too.
     let main = root.join("main");
-    init(&main);
+    init(&r, &main);
     fs::write(main.join("f.txt"), "f\n").unwrap();
     for args in [
         &["add", "-A"][..],
@@ -662,20 +662,15 @@ fn planted_git_in_the_repository_never_runs() {
             "m",
         ][..],
     ] {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&main)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
+        let out = r.command().args(args).current_dir(&main).output().unwrap();
         assert!(out.status.success(), "{out:?}");
     }
     let wt = root.join("wt");
-    let out = std::process::Command::new("git")
+    let out = r
+        .command()
         .args(["worktree", "add", "-q", "-b", "wt-branch"])
         .arg(&wt)
         .current_dir(&main)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");

@@ -380,16 +380,14 @@ pub fn read_worktree_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::plain_git;
     use std::fs;
     use std::path::Path;
-    use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = plain_git(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
@@ -415,12 +413,7 @@ mod tests {
         git(dir, &["checkout", "-q", "main"]);
         fs::write(dir.join("conflict.txt"), "ours\n").unwrap();
         git(dir, &["commit", "-q", "-am", "ours"]);
-        let merge = Command::new("git")
-            .args(["merge", "other"])
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
+        let merge = plain_git(dir).args(["merge", "other"]).output().unwrap();
         assert!(!merge.status.success(), "the merge must conflict");
         git(dir, &["update-index", "--skip-worktree", "skipped.txt"]);
         fs::write(dir.join("skipped.txt"), "edited but hidden\n").unwrap();
