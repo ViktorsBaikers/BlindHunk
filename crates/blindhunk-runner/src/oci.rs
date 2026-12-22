@@ -2,11 +2,13 @@
 //! (`Prepare` plans excepted), a read-only root, all capabilities dropped, a non-root user and a
 //! tmpfs scratch. The container idles under `--init`; the plan runs through `docker exec`. Every
 //! container carries the label `blindhunk.run=<run id>` and is removed by that label on every
-//! path: normal end, timeout, cancellation, refusal and panic.
+//! path: normal end, timeout, cancellation, refusal and panic. A plan that ended by itself is
+//! judged against its caps (`attrib`) before the container goes.
 //!
 //! Contract for in-process spawners: the docker CLI is spawned without `setsid`, so it stays in
 //! this process's session and the trusted-local sweep never mistakes it for an orphan.
 
+pub mod attrib;
 pub mod images;
 pub mod tar;
 
@@ -19,6 +21,7 @@ use crate::outcome::{
 };
 use crate::plan::{Arg, Context, Plan, PlanKind};
 use crate::scratch::{self, Mode, Scratch};
+use attrib::Attribution;
 use images::Image;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -46,6 +49,18 @@ const NOBODY: &str = "65534:65534";
 const MKDIR: &str = "/bin/mkdir";
 const CP: &str = "/bin/cp";
 const XDG: [&str; 5] = ["config", "cache", "data", "state", "runtime"];
+/// Both `df` calls share this: judging a plan that ended by itself takes at most this long. Setup
+/// before the plan, artifact collection and container removal are not in it: collection shares one
+/// `CONTROL_LIMIT`, and every other docker call has its own.
+const ATTRIB_LIMIT: Duration = Duration::from_secs(5);
+/// GNU `tar` pads its output to a multiple of this.
+const RECORD: u64 = 10_240;
+/// With `tar::OVER_BYTES`, the refusal reasons that are cap breaches.
+const OVER_COUNT: &str = "artifact count cap exceeded";
+const NOT_IN_TIME: &str = "not collected: artifact collection passed its 30 s limit";
+// The plan's processes run as `NOBODY` and can outlive its root: another uid keeps them from
+// signalling, or writing into, the `df` that judges them.
+const READER: &str = "65533:65533";
 
 /// What a docker call printed. `code` is `None` when the CLI was killed by a signal.
 pub struct Output {
@@ -148,7 +163,8 @@ fn pipes(child: &mut Child, out_cap: u64, err_cap: u64) -> io::Result<(Drain, Dr
 }
 
 /// `watch` ends the call early, with `Interrupted`, once cancellation is requested. Cleanup calls
-/// never watch: they must finish after a cancel.
+/// never watch: they must finish after a cancel. Output past `cap` stops the client, with no exit
+/// code and `truncated` set.
 fn call(
     ctx: &Context,
     args: &[String],
@@ -162,6 +178,11 @@ fn call(
     let status = loop {
         if let Some(status) = child.0.try_wait()? {
             break status;
+        }
+        // Nothing past the cap is kept, and a `tar` over a sparse file streams for minutes.
+        if out.exceeded() {
+            child.0.kill()?;
+            break child.0.wait()?;
         }
         if watch && (ctx.cancel)() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -315,13 +336,53 @@ pub fn capability_check(plan: &Plan, ctx: &Context) -> CapabilityCheck {
     }
 }
 
+/// What to change when a limit kept the container from being made or verified: docker's words for
+/// a limit it cannot set, or `verify`'s for one it did not record.
+fn limit_fix(detail: &str) -> Option<&'static str> {
+    [
+        (
+            "range of CPUs",
+            "lower the cpu_rate cap to the Docker host's CPU count or less",
+        ),
+        (
+            "Minimum memory limit",
+            "raise the memory cap to at least 6 MiB",
+        ),
+        (
+            "swap is not capped",
+            "enable cgroup swap accounting on the Docker host so the memory cap also bounds swap",
+        ),
+        (
+            "the memory limit differs",
+            "set a nonzero memory cap on a Docker host with the cgroup memory controller",
+        ),
+        (
+            "the process limit differs",
+            "set a nonzero processes cap on a Docker host with the cgroup pids controller",
+        ),
+        (
+            "the cpu rate differs",
+            "set a nonzero cpu_rate cap on a Docker host with the cgroup cpu controller",
+        ),
+        (
+            "the tmpfs mounts differ",
+            "set nonzero scratch_bytes and scratch_files caps",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(sign, fix)| detail.contains(sign).then_some(fix))
+}
+
 /// `isolation_unavailable` for the first failing row. A missing image or dependency is fixed by
-/// the mapping's own command; a backend failure needs Docker first.
+/// the mapping's own command, a limit by changing it; a backend failure needs Docker first.
 fn refusal(plan: &Plan, check: &CapabilityCheck) -> Refusal {
     let failed = check.checks.iter().find(|c| !c.ok);
     let name = failed.map_or("", |c| c.name.as_str());
+    let fix = failed.and_then(|c| limit_fix(&c.detail));
     let remedy = if matches!(name, "image" | "deps") {
         plan.mapping.remedy.clone()
+    } else if let Some(fix) = fix {
+        format!("{fix}, then run {}", plan.mapping.remedy)
     } else {
         format!(
             "install or start Docker so that docker version succeeds, then run {}",
@@ -471,9 +532,33 @@ fn mount(src: &str, dst: &str, read_only: bool) -> Vec<String> {
     ]
 }
 
+/// The container's writable mounts, each a tmpfs the scratch caps bound on its own: mount point,
+/// byte limit and options. The second replaces docker's own `/dev/shm`, which no cap covers.
+fn tmpfs(plan: &Plan) -> [(&'static str, u64, String); 2] {
+    let caps = &plan.caps;
+    let (mount, owner) = if plan.kind == PlanKind::Prepare {
+        ("/tmp", "mode=1777")
+    } else {
+        ("/scratch", "uid=65534,gid=65534,mode=0700")
+    };
+    let tmpfs = |at, flags: &str, size: u64, owner: &str| {
+        let files = caps.scratch_files;
+        let options = format!("rw,{flags}nosuid,nodev,size={size},nr_inodes={files},{owner}");
+        (at, size, options)
+    };
+    [
+        tmpfs(mount, "", caps.scratch_bytes, owner),
+        tmpfs("/dev/shm", "noexec,", caps.scratch_bytes, "mode=1777"),
+    ]
+}
+
+fn pids_limit(plan: &Plan) -> i64 {
+    i64::try_from(plan.caps.processes).unwrap_or(i64::MAX)
+}
+
 /// The `docker create` argv. `Run` plans get no network, read-only `/inputs` and `/deps` and a
 /// `/scratch` tmpfs; `Prepare` plans get the bridge network, read-write `/deps`, read-only `/lock`
-/// and a `/tmp` tmpfs. Everything else is the same.
+/// and a `/tmp` tmpfs. Everything else, the `/dev/shm` tmpfs included, is the same.
 fn create_args(
     plan: &Plan,
     ctx: &Context,
@@ -484,9 +569,7 @@ fn create_args(
     let prepare = plan.kind == PlanKind::Prepare;
     let caps = &plan.caps;
     let memory = caps.memory.to_string();
-    let pids = i64::try_from(caps.processes)
-        .unwrap_or(i64::MAX)
-        .to_string();
+    let pids = pids_limit(plan).to_string();
     let mut out = args(&["create", "--name"]);
     out.extend([
         container_name(&ctx.run_id),
@@ -517,18 +600,9 @@ fn create_args(
         "--cpus",
         &caps.cpu_rate.to_string(),
     ]));
-    let tmpfs = if prepare {
-        format!(
-            "/tmp:rw,nosuid,nodev,size={},nr_inodes={},mode=1777",
-            caps.scratch_bytes, caps.scratch_files
-        )
-    } else {
-        format!(
-            "/scratch:rw,nosuid,nodev,size={},nr_inodes={},uid=65534,gid=65534,mode=0700",
-            caps.scratch_bytes, caps.scratch_files
-        )
-    };
-    out.extend(["--tmpfs".into(), tmpfs]);
+    for (at, _, options) in tmpfs(plan) {
+        out.extend(["--tmpfs".into(), format!("{at}:{options}")]);
+    }
     let staged = mount_src(staged)?;
     out.extend(mount(
         staged,
@@ -553,6 +627,8 @@ fn verify(plan: &Plan, inspect: &Value, run_id: &str, user: &str) -> Result<(), 
     let prepare = plan.kind == PlanKind::Prepare;
     let host = &inspect["HostConfig"];
     let empty = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
+    let caps = &plan.caps;
+    let nano_cpus = caps.cpu_rate.saturating_mul(1_000_000_000);
     let checks = [
         (host["Privileged"] == false, "the container is privileged"),
         (empty(&host["CapAdd"]), "capabilities were added"),
@@ -598,6 +674,23 @@ fn verify(plan: &Plan, inspect: &Value, run_id: &str, user: &str) -> Result<(), 
             host["PidMode"].as_str().is_none_or(str::is_empty),
             "the pid namespace is shared",
         ),
+        // Docker reads a zero limit as none.
+        (
+            caps.memory > 0 && host["Memory"] == caps.memory && host["OomKillDisable"] != true,
+            "the memory limit differs",
+        ),
+        (
+            host["MemorySwap"] == caps.memory,
+            "swap is not capped at the memory limit",
+        ),
+        (
+            caps.processes > 0 && host["PidsLimit"] == pids_limit(plan),
+            "the process limit differs",
+        ),
+        (
+            caps.cpu_rate > 0 && host["NanoCpus"] == nano_cpus,
+            "the cpu rate differs",
+        ),
     ];
     if let Some((_, what)) = checks.iter().find(|(ok, _)| !ok) {
         return Err((*what).into());
@@ -622,11 +715,11 @@ fn verify(plan: &Plan, inspect: &Value, run_id: &str, user: &str) -> Result<(), 
     if got != want {
         return Err(format!("mounts are {got:?}, not {want:?}"));
     }
-    let tmpfs = if prepare { "/tmp" } else { "/scratch" };
-    let tmpfs_ok = host["Tmpfs"]
-        .as_object()
-        .is_some_and(|t| t.len() == 1 && t.contains_key(tmpfs));
-    if !tmpfs_ok {
+    let want: serde_json::Map<String, Value> = tmpfs(plan)
+        .into_iter()
+        .map(|(at, _, options)| (at.into(), options.into()))
+        .collect();
+    if caps.scratch_bytes == 0 || caps.scratch_files == 0 || host["Tmpfs"] != Value::Object(want) {
         return Err("the tmpfs mounts differ".into());
     }
     Ok(())
@@ -663,7 +756,7 @@ struct Done {
     skipped_inputs: Vec<Skipped>,
     work_path: PathBuf,
     check: Option<CapabilityCheck>,
-    /// `on_start` was called, so `on_end` must follow.
+    /// `on_start` was called and no container is known to be left, so `on_end` must follow.
     started: bool,
 }
 
@@ -698,7 +791,8 @@ impl Done {
 pub fn run(plan: &Plan, ctx: &Context) -> RunResult {
     let started = Instant::now();
     let done = go(plan, ctx);
-    // Scratch, container and docker clients are gone by now; only then is the run over.
+    // Scratch, container and docker clients are gone by now; only then is the run over. A container
+    // that could not be removed leaves it open, so the observer's journal outlives the run.
     if done.started
         && let Some(observer) = &ctx.observer
     {
@@ -895,6 +989,14 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         });
     }
     done.check = Some(check);
+    // Resolved now, while the main process surely runs; judged only if the plan ends by itself.
+    let pid = control(ctx, &args(&["inspect", "--format", "{{.State.Pid}}", &id]))
+        .map(|out| first_line(&out.stdout))
+        .map_err(|e| format!("isolated cap attribution failed: docker inspect: {e}"));
+    let cgroup = pid
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|pid| attrib::cgroup_dir(&ctx.proc_root, &ctx.cgroup_root, pid, &id));
     let exec_prefix = |workdir: &str| args(&["exec", "--user", &user, "--workdir", workdir, &name]);
     let tools = images::tools(reference);
 
@@ -980,8 +1082,10 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         let _ = container.remove();
     }
     drop(exec);
-    (done.stdout, _) = out.finish();
-    (done.stderr, _) = err.finish();
+    let (out_over, err_over);
+    (done.stdout, out_over) = out.finish();
+    (done.stderr, err_over) = err.finish();
+    let exited = matches!(stop, Stop::Exit(_));
     done.termination = match stop {
         Stop::Exit(_) if (ctx.cancel)() => Termination::Cancelled,
         Stop::Exit(status) => match (status.code(), status.signal()) {
@@ -994,13 +1098,79 @@ fn go(plan: &Plan, ctx: &Context) -> Done {
         Stop::Cap(cap) => Termination::CapExceeded(cap),
         Stop::Lost(e) => Termination::Error(format!("cannot wait for docker exec: {e}")),
     };
-    if matches!(done.termination, Termination::Exited(_)) {
-        (done.artifacts, done.refused_artifacts) = collect(plan, ctx, &name, &user, work);
-        if (ctx.cancel)() {
-            done.termination = Termination::Cancelled;
+    if matches!(
+        done.termination,
+        Termination::Exited(_) | Termination::Signaled(_)
+    ) {
+        // A burst of output can end the plan before the loop sees the overflow.
+        let end = Instant::now() + ATTRIB_LIMIT;
+        let left = || end.saturating_duration_since(Instant::now());
+        let verdict = if out_over {
+            Attribution::Exceeded(Cap::Stdout)
+        } else if err_over {
+            Attribution::Exceeded(Cap::Stderr)
+        } else {
+            let mounts = tmpfs(plan).map(|(at, size, _)| (at, size));
+            let df = |flag: &str| {
+                let mut df = args(&["exec", "--user", READER, &name, tools.df, flag]);
+                df.extend(mounts.map(|(at, _)| at.to_string()));
+                match call(ctx, &df, left(), ERR_CAP, true) {
+                    Ok(out) if out.code == Some(0) && !out.truncated => Ok(out.stdout),
+                    Ok(out) => Err(describe(&out)),
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(format!(
+                        "the df calls ran past their shared {} s",
+                        ATTRIB_LIMIT.as_secs()
+                    )),
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            let cgroup = cgroup.as_deref().map_err(String::as_str);
+            let output = [&done.stdout[..], &done.stderr[..]];
+            attrib::attribute(cgroup, df, &mounts, plan.caps.scratch_files, output)
+        };
+        match verdict {
+            Attribution::Clear => {}
+            Attribution::Exceeded(cap) => done.termination = Termination::CapExceeded(cap),
+            Attribution::Unobservable(why) => {
+                // Only a container that was seen running can be said to have stopped.
+                let gone = cgroup.is_ok() && pid.is_ok_and(|pid| stopped(&ctx.proc_root, &pid));
+                done.termination = Termination::BudgetUnobservable(if gone {
+                    "the container stopped before its caps could be read".into()
+                } else {
+                    why
+                });
+            }
         }
     }
+    if matches!(done.termination, Termination::Exited(_)) {
+        let end = Instant::now() + CONTROL_LIMIT;
+        (done.artifacts, done.refused_artifacts) = collect(plan, ctx, &name, &user, work, end);
+        // As at trusted-local: the first cap hit ends the run, with no partial artifacts.
+        let over = |s: &Skipped| match s.reason.as_str() {
+            tar::OVER_BYTES => Some(Cap::ArtifactBytes),
+            OVER_COUNT => Some(Cap::ArtifactCount),
+            _ => None,
+        };
+        if let Some(cap) = done.refused_artifacts.iter().find_map(over) {
+            done.termination = Termination::CapExceeded(cap);
+            done.artifacts.clear();
+        }
+    }
+    // A cancel that arrived while the run was judged or collected wins.
+    if exited && (ctx.cancel)() {
+        done.termination = Termination::Cancelled;
+    }
     finish(done, &mut container)
+}
+
+/// Whether the container's main process has exited. Asked of the kernel: the container's cgroup
+/// goes before docker records the stop. A `/proc` that cannot show this process says nothing.
+fn stopped(proc_root: &Path, pid: &str) -> bool {
+    let stat = |pid| procfs::read_stat(proc_root, pid);
+    stat(std::process::id()).is_some()
+        && pid
+            .parse()
+            .is_ok_and(|pid| stat(pid).is_none_or(|s| matches!(s.state, 'Z' | 'X')))
 }
 
 /// Ends a run that stopped during setup: a requested cancellation wins over whatever the
@@ -1033,6 +1203,7 @@ fn finish(mut done: Done, container: &mut Container) -> Done {
             _ => String::new(),
         };
         done.termination = Termination::Error(format!("cannot remove the container: {e}{refused}"));
+        done.started = false;
     }
     done
 }
@@ -1093,10 +1264,11 @@ fn judge(chain: &[String], items: Vec<tar::Item>) -> (Judged, Vec<Skipped>) {
     for parent in parents {
         match by_name.get(parent) {
             Some(tar::Item::Dir { .. }) => {}
-            Some(tar::Item::Rejected { reason, .. }) => {
+            // An oversize parent is a file, not the artifact: no cap hit.
+            Some(tar::Item::Rejected { reason, .. }) if reason != tar::OVER_BYTES => {
                 return (Judged::Refused(reason.clone()), unmatched);
             }
-            Some(tar::Item::File { .. }) => {
+            Some(_) => {
                 let why = "path crosses a non-directory or symlink";
                 return (Judged::Refused(why.into()), unmatched);
             }
@@ -1121,36 +1293,44 @@ fn archive(
     user: &str,
     work: &str,
     chain: &[String],
+    limit: Duration,
 ) -> Result<Vec<tar::Item>, String> {
     let tools = images::tools(plan.mapping.image.as_ref().map_or("", |i| i.0.as_str()));
     let mut tar = args(&["exec", "--user", user, container, tools.tar]);
     tar.extend(args(&["-C", work, "--no-recursion", "-cf", "-"]));
     tar.extend(chain.iter().map(|n| format!("./{n}")));
-    let cap = plan
-        .caps
-        .artifact_bytes
-        .saturating_add(chain.len() as u64 * 1024 + 4096);
+    let max = plan.caps.artifact_bytes;
+    // Room for the padding and every header of an archive whose artifact is within the cap.
+    let headers: u64 = chain.iter().map(|n| 2048 + n.len() as u64).sum();
+    let cap = max.saturating_add(2 * RECORD + headers);
     // tar exits 1 or 2 for a path that is not there; the other entries are still archived.
-    let out = match call(ctx, &tar, CONTROL_LIMIT, cap, true) {
-        Ok(out) if out.code.is_some_and(|c| c <= 2) => out,
+    let out = match call(ctx, &tar, limit, cap, true) {
+        Ok(out) if out.truncated || out.code.is_some_and(|c| c <= 2) => out,
         Ok(out) => return Err(format!("collection failed: {}", describe(&out))),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(NOT_IN_TIME.into()),
         Err(e) => return Err(format!("collection failed: {e}")),
     };
-    if out.truncated {
-        return Err("artifact bytes cap exceeded".into());
+    let items = tar::read_entries(out.stdout.as_slice(), max)
+        .map_err(|e| format!("collection failed: {e}"))?;
+    // Only an entry over the cap explains a cut; `judge` calls it a breach only for the artifact
+    // itself.
+    let over = matches!(items.last(), Some(tar::Item::Rejected { reason, .. }) if reason == tar::OVER_BYTES);
+    if out.truncated && !over {
+        return Err("collection failed: the archive was cut".into());
     }
-    tar::read_entries(&out.stdout[..], plan.caps.artifact_bytes)
-        .map_err(|e| format!("collection failed: {e}"))
+    Ok(items)
 }
 
 /// Collects the named files from the container, each from its own archive, so one oversize or
-/// broken artifact refuses only itself.
+/// broken artifact refuses only itself. Every path not collected by `end`, or after a cancel, is
+/// listed as refused.
 fn collect(
     plan: &Plan,
     ctx: &Context,
     container: &str,
     user: &str,
     work: &str,
+    end: Instant,
 ) -> (Vec<Artifact>, Vec<Skipped>) {
     let (mut artifacts, mut refused) = (Vec::new(), Vec::new());
     let mut total = 0u64;
@@ -1171,7 +1351,16 @@ fn collect(
             continue;
         };
         let chain: Vec<String> = (1..=parts.len()).map(|n| parts[..n].join("/")).collect();
-        let items = match archive(plan, ctx, container, user, work, &chain) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            refuse(NOT_IN_TIME);
+            continue;
+        }
+        if (ctx.cancel)() {
+            refuse("collection cancelled");
+            continue;
+        }
+        let items = match archive(plan, ctx, container, user, work, &chain, left) {
             Ok(items) => items,
             Err(reason) => {
                 refuse(&reason);
@@ -1183,10 +1372,10 @@ fn collect(
             Judged::Absent => {}
             Judged::Refused(reason) => refuse(&reason),
             Judged::File(_) if artifacts.len() as u64 >= plan.caps.artifact_count => {
-                refuse("artifact count cap exceeded");
+                refuse(OVER_COUNT);
             }
             Judged::File(ref data) if total + data.len() as u64 > plan.caps.artifact_bytes => {
-                refuse("artifact bytes cap exceeded");
+                refuse(tar::OVER_BYTES);
             }
             Judged::File(bytes) => {
                 total += bytes.len() as u64;
@@ -1228,9 +1417,18 @@ mod tests {
 
     fn fake_docker(dir: &Path, body: &str) -> PathBuf {
         let fake = dir.join("docker");
-        std::fs::write(&fake, format!("#!/bin/sh\n{body}")).unwrap();
+        let text = format!("#!/bin/sh\n[ \"$1\" = probe ] && exit\n{body}");
+        std::fs::write(&fake, text).unwrap();
         std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
+        // Another test's fork can hold the script open for writing until it execs.
+        while Command::new(&fake)
+            .arg("probe")
+            .status()
+            .is_err_and(|e| e.kind() == io::ErrorKind::ExecutableFileBusy)
+        {
+            std::thread::sleep(SLICE);
+        }
         fake
     }
 
@@ -1343,6 +1541,35 @@ mod tests {
         }
     }
 
+    /// One deadline covers the whole collection, and what it cuts off is listed.
+    #[test]
+    fn artifacts_share_one_collection_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let fake = fake_docker(
+            dir.path(),
+            &format!("echo call >> '{}'\nexec sleep 3\n", calls.display()),
+        );
+        let ctx = Context {
+            docker: DockerCli {
+                program: fake,
+                env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            },
+            ..Context::default()
+        };
+        let mut plan = sample_plan(false);
+        plan.artifacts = ["a", "b", "c"].map(PathBuf::from).to_vec();
+        let end = Instant::now() + Duration::from_millis(500);
+        let (artifacts, refused) = collect(&plan, &ctx, "c", NOBODY, "/scratch/work", end);
+        let refused: Vec<(&str, &str)> = refused
+            .iter()
+            .map(|s| (s.rel.to_str().unwrap(), s.reason.as_str()))
+            .collect();
+        assert!(artifacts.is_empty());
+        assert_eq!(refused, ["a", "b", "c"].map(|rel| (rel, NOT_IN_TIME)));
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "call\n");
+    }
+
     fn sample_plan(deps: bool) -> Plan {
         use crate::plan::{Caps, ImageRef, RunnerMapping, Tier};
         Plan {
@@ -1372,7 +1599,13 @@ mod tests {
                 "Privileged": false, "CapAdd": null, "CapDrop": ["ALL"], "ReadonlyRootfs": true,
                 "NetworkMode": "none", "SecurityOpt": ["no-new-privileges"], "Binds": null,
                 "Devices": null, "PidMode": "", "IpcMode": "private", "UsernsMode": "",
-                "CgroupnsMode": "private", "Tmpfs": {"/scratch": "rw"}
+                "CgroupnsMode": "private", "Memory": 2147483648u64,
+                "MemorySwap": 2147483648u64, "PidsLimit": 256, "NanoCpus": 2000000000u64,
+                "OomKillDisable": null,
+                "Tmpfs": {
+                    "/scratch": "rw,nosuid,nodev,size=268435456,nr_inodes=10000,uid=65534,gid=65534,mode=0700",
+                    "/dev/shm": "rw,noexec,nosuid,nodev,size=268435456,nr_inodes=10000,mode=1777"
+                }
             },
             "Mounts": [{"Type": "bind", "Source": "/nonexistent/x", "Destination": "/inputs", "RW": false}]
         })
@@ -1398,6 +1631,16 @@ mod tests {
             ("/HostConfig/UsernsMode", serde_json::json!("host")),
             ("/HostConfig/CgroupnsMode", serde_json::json!("host")),
             ("/HostConfig/PidMode", serde_json::json!("host")),
+            ("/HostConfig/Memory", serde_json::json!(0)),
+            ("/HostConfig/MemorySwap", serde_json::json!(-1)),
+            ("/HostConfig/OomKillDisable", serde_json::json!(true)),
+            ("/HostConfig/PidsLimit", serde_json::json!(null)),
+            ("/HostConfig/NanoCpus", serde_json::json!(0)),
+            ("/HostConfig/Tmpfs/~1dev~1shm", serde_json::json!("rw")),
+            (
+                "/HostConfig/Tmpfs",
+                serde_json::json!({"/scratch": good_inspect()["HostConfig"]["Tmpfs"]["/scratch"]}),
+            ),
         ];
         for (pointer, value) in weaker {
             let mut inspect = good_inspect();
@@ -1406,6 +1649,26 @@ mod tests {
                 verify(&plan, &inspect, "r1", NOBODY).is_err(),
                 "{pointer} {value}"
             );
+        }
+        // A zero cap is no cap, even when docker records exactly that.
+        let mut unlimited = sample_plan(false);
+        unlimited.caps.memory = 0;
+        let mut inspect = good_inspect();
+        inspect["HostConfig"]["Memory"] = 0.into();
+        inspect["HostConfig"]["MemorySwap"] = 0.into();
+        assert!(verify(&unlimited, &inspect, "r1", NOBODY).is_err());
+        // Likewise a zero scratch cap, which docker records as a tmpfs of size 0.
+        for zero in [
+            |p: &mut Plan| p.caps.scratch_bytes = 0,
+            |p: &mut Plan| p.caps.scratch_files = 0,
+        ] {
+            let mut unlimited = sample_plan(false);
+            zero(&mut unlimited);
+            let mut inspect = good_inspect();
+            for (at, _, options) in tmpfs(&unlimited) {
+                inspect["HostConfig"]["Tmpfs"][at] = options.into();
+            }
+            assert!(verify(&unlimited, &inspect, "r1", NOBODY).is_err());
         }
     }
 

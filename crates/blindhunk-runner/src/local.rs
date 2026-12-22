@@ -409,15 +409,17 @@ impl Drain {
         })
     }
 
-    /// Waits a bounded time for EOF (the tree is dead, so it comes at once), then takes what was read.
-    fn finish(self) -> Vec<u8> {
+    /// Waits a bounded time for EOF (the tree is dead, so it comes at once), then takes what was
+    /// read and whether it passed the cap.
+    fn finish(self) -> (Vec<u8>, bool) {
         for _ in 0..200 {
             if self.handle.is_finished() {
                 break;
             }
             std::thread::sleep(SLICE);
         }
-        std::mem::take(&mut *self.buf.lock().unwrap_or_else(PoisonError::into_inner))
+        let bytes = std::mem::take(&mut *self.buf.lock().unwrap_or_else(PoisonError::into_inner));
+        (bytes, self.exceeded.load(Ordering::SeqCst))
     }
 }
 
@@ -1069,7 +1071,19 @@ fn supervise(
         Some(Stop::Unobservable(reason)) => Termination::BudgetUnobservable(reason),
     };
     let mut done = Done::new(termination, work.clone());
-    (done.stdout, done.stderr) = (drains.0.finish(), drains.1.finish());
+    let (out_over, err_over);
+    (done.stdout, out_over) = drains.0.finish();
+    (done.stderr, err_over) = drains.1.finish();
+    // The root can leave before the loop sees an overflow: the drains have the last word.
+    if (out_over || err_over)
+        && matches!(
+            done.termination,
+            Termination::Exited(_) | Termination::Signaled(_)
+        )
+    {
+        let cap = if out_over { Cap::Stdout } else { Cap::Stderr };
+        done.termination = Termination::CapExceeded(cap);
+    }
     done
 }
 

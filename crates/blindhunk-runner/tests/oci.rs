@@ -597,8 +597,17 @@ fn isolated_observer_polls_after_start() {
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+    let text = format!("#!/bin/sh\n[ \"$1\" = probe ] && exit\n{body}");
+    std::fs::write(&path, text).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another test's fork can hold the script open for writing until it execs.
+    while Command::new(&path)
+        .arg("probe")
+        .status()
+        .is_err_and(|e| e.kind() == io::ErrorKind::ExecutableFileBusy)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     path
 }
 
@@ -920,13 +929,13 @@ fn isolated_artifacts_collected_without_following_symlinks() {
     capped.caps.artifact_bytes = 8;
     capped.caps.artifact_count = 1;
     let r = execute(&capped, &ctx(&root, &id));
+    assert_eq!(r.termination, Termination::CapExceeded(Cap::ArtifactBytes));
     let refused: Vec<(String, &str)> = r
         .refused_artifacts
         .iter()
         .map(|s| (s.rel.display().to_string(), s.reason.as_str()))
         .collect();
-    assert_eq!(r.artifacts.len(), 1, "{refused:?}");
-    assert_eq!(r.artifacts[0].rel, Path::new("a"));
+    assert!(r.artifacts.is_empty(), "{refused:?}");
     assert_eq!(
         refused,
         [
@@ -1230,7 +1239,7 @@ fn isolated_long_artifact_paths_are_collected() {
 }
 
 #[test]
-fn one_oversize_artifact_refuses_only_that_file() {
+fn one_oversize_artifact_ends_the_run_as_artifact_bytes() {
     if !docker_gate() {
         return;
     }
@@ -1244,13 +1253,13 @@ fn one_oversize_artifact_refuses_only_that_file() {
         .to_vec();
     plan.caps.artifact_bytes = 1 << 20;
     let r = execute(&plan, &ctx(tmp.path(), &id));
-    assert_eq!(r.termination, Termination::Exited(0), "{}", text(&r));
-    let got: Vec<&str> = r
-        .artifacts
-        .iter()
-        .map(|a| a.rel.to_str().unwrap())
-        .collect();
-    assert_eq!(got, ["small.txt", "after.txt"]);
+    assert_eq!(
+        r.termination,
+        Termination::CapExceeded(Cap::ArtifactBytes),
+        "{}",
+        text(&r)
+    );
+    assert!(r.artifacts.is_empty(), "a capped run keeps no artifacts");
     let refused: Vec<(&str, &str)> = r
         .refused_artifacts
         .iter()

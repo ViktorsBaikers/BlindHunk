@@ -6,6 +6,9 @@ use std::io::{self, Read};
 
 const BLOCK: usize = 512;
 
+/// The refusal of a regular file over the entry cap.
+pub const OVER_BYTES: &str = "artifact bytes cap exceeded";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Item {
     File { name: String, data: Vec<u8> },
@@ -50,6 +53,21 @@ fn octal(field: &[u8]) -> io::Result<u64> {
     let text = std::str::from_utf8(field).map_err(|_| invalid("number is not text"))?;
     let digits = text.trim_matches(|c| c == '\0' || c == ' ');
     u64::from_str_radix(digits, 8).map_err(|_| invalid("number is not octal"))
+}
+
+/// A size field: octal, or GNU base-256 (high bit set), which `tar` writes from 8 GiB on. Bit 6
+/// is the sign.
+fn size_field(field: &[u8]) -> io::Result<u64> {
+    match field[0] {
+        0..0x80 => octal(field),
+        first if first & 0x40 != 0 => Err(invalid("negative size")),
+        first => field[1..]
+            .iter()
+            .try_fold(u64::from(first & 0x3f), |n, b| {
+                n.checked_mul(256)?.checked_add(u64::from(*b))
+            })
+            .ok_or_else(|| invalid("size overflows")),
+    }
 }
 
 fn cstr(field: &[u8]) -> &[u8] {
@@ -141,7 +159,7 @@ fn padded(size: u64) -> io::Result<u64> {
 }
 
 /// Reads every entry. Data of at most `max_entry` bytes is kept; a larger regular file is
-/// skipped and refused. A GNU longname or pax `path` names the entry after it (4096 bytes at
+/// skipped and refused, and an archive that ends inside its data ends there. A GNU longname or pax `path` names the entry after it (4096 bytes at
 /// most; a larger or malformed one refuses that entry). A malformed or truncated header is an
 /// error.
 pub fn read_entries(mut reader: impl Read, max_entry: u64) -> io::Result<Vec<Item>> {
@@ -167,7 +185,7 @@ pub fn read_entries(mut reader: impl Read, max_entry: u64) -> io::Result<Vec<Ite
         if stored != computed {
             return Err(invalid("header checksum mismatch"));
         }
-        let header_size = octal(&block[124..136])?;
+        let header_size = size_field(&block[124..136])?;
         let kind = block[156];
         if matches!(kind, b'L' | b'x' | b'g' | b'K') {
             let padded = padded(header_size)?;
@@ -234,13 +252,20 @@ pub fn read_entries(mut reader: impl Read, max_entry: u64) -> io::Result<Vec<Ite
                     b'2' => Some("symlink"),
                     b'1' => Some("hardlink"),
                     b'3' | b'4' | b'6' => Some("device or special file"),
-                    b'0' | 0 if size > max_entry => Some("artifact bytes cap exceeded"),
+                    b'0' | 0 if size > max_entry => Some(OVER_BYTES),
                     b'0' | 0 | b'5' => None,
                     _ => Some("unsupported entry type"),
                 };
                 match (refusal, kind) {
                     (Some(reason), _) => {
-                        skip(&mut reader, padded)?;
+                        if let Err(e) = skip(&mut reader, padded) {
+                            // The caller stops an archive at its cap, inside such an entry.
+                            if reason != OVER_BYTES || e.kind() != io::ErrorKind::UnexpectedEof {
+                                return Err(e);
+                            }
+                            items.push(reject(name, reason));
+                            return Ok(items);
+                        }
                         reject(name, reason)
                     }
                     (None, b'5') => {
@@ -370,10 +395,64 @@ mod tests {
         );
         let mut max = pax(&[("size", "68719476735")]);
         max.extend(entry("f", b'0', b"abc", ""));
+        // Over the cap, the reader stops where the data was cut.
         assert_eq!(
-            read_entries(&max[..], 8).unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
+            read_entries(&max[..], 8).unwrap(),
+            [rejected("f", "artifact bytes cap exceeded")]
         );
+    }
+
+    /// `f` with these twelve bytes as its size field, followed by `data`.
+    fn sized(field: [u8; 12], data: &[u8]) -> Vec<u8> {
+        let mut block = header("f", b'0', 0, "");
+        block[124..136].copy_from_slice(&field);
+        block[148..156].copy_from_slice(b"        ");
+        let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        block.extend_from_slice(data);
+        block.resize(block.len().div_ceil(512) * 512, 0);
+        block
+    }
+
+    fn base256(value: u64) -> [u8; 12] {
+        let mut field = [0; 12];
+        field[0] = 0x80;
+        field[4..].copy_from_slice(&value.to_be_bytes());
+        field
+    }
+
+    /// GNU `tar` writes sizes of 8 GiB and more in base-256.
+    #[test]
+    fn base_256_sizes_are_read_with_overflow_checks() {
+        let small = sized(base256(3), b"abc");
+        assert_eq!(
+            read_entries(&small[..], 8).unwrap(),
+            [Item::File {
+                name: "f".into(),
+                data: b"abc".to_vec()
+            }]
+        );
+        // 8 GiB, the first size octal cannot hold, and the largest one: both over the cap.
+        for size in [1 << 33, u64::MAX / 1024] {
+            let cut = sized(base256(size), b"abc");
+            assert_eq!(
+                read_entries(&cut[..], 8).unwrap(),
+                [rejected("f", "artifact bytes cap exceeded")],
+                "{size}"
+            );
+        }
+        let negative = [0xff; 12];
+        let mut wide = [0xff; 12];
+        wide[0] = 0x80;
+        for field in [negative, wide, base256(u64::MAX)] {
+            assert!(
+                read_entries(&sized(field, b"abc")[..], 8).is_err(),
+                "{field:?}"
+            );
+        }
+        // Data cut short of a size within the cap is still a broken archive.
+        let short = sized(base256(8), b"");
+        assert!(read_entries(&short[..], 8).is_err());
     }
 
     fn long_header(kind: u8, data: &[u8]) -> Vec<u8> {

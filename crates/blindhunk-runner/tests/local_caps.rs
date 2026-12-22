@@ -281,6 +281,52 @@ mod linux {
         assert_eq!(r.termination, Termination::Exited(0));
     }
 
+    /// Holds the first poll until the root is dead, so the loop finds it gone before it can see
+    /// the overflow the root writes once `go` exists.
+    struct HoldFirstPoll {
+        go: PathBuf,
+        root: AtomicU32,
+    }
+
+    impl RunObserver for HoldFirstPoll {
+        fn on_root(&self, pid: u32, _: u64, _: u32) -> io::Result<()> {
+            self.root.store(pid, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn on_poll(&self, tick: u64) {
+            if tick == 1 {
+                std::fs::write(&self.go, "").unwrap();
+                let root = self.root.load(Ordering::SeqCst);
+                Handoff::wait(|| {
+                    read_stat(Path::new("/proc"), root).is_none_or(|s| s.state == 'Z')
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn output_over_its_cap_seen_only_after_the_exit_is_a_breach() {
+        let _watchdog = support::watchdog();
+        let (tmp, root) = temp_root();
+        for (redirect, cap) in [("", Cap::Stdout), (">&2", Cap::Stderr)] {
+            let go = tmp.path().join(format!("go-{cap:?}"));
+            let mut p = sh(&format!(
+                "until [ -e {} ]; do sleep 0.01; done; head -c 5000 /dev/zero {redirect}",
+                go.display()
+            ));
+            (p.caps.stdout, p.caps.stderr) = (1000, 1000);
+            let mut ctx = context(&root, Vec::new());
+            ctx.observer = Some(Arc::new(HoldFirstPoll {
+                go,
+                root: AtomicU32::new(0),
+            }));
+            let r = execute(&p, &ctx);
+            assert_eq!(r.termination, Termination::CapExceeded(cap));
+            assert!(empty_dir(&root), "scratch was left behind");
+        }
+    }
+
     #[test]
     fn memory_cap_sums_the_whole_tree() {
         let _watchdog = support::watchdog();
