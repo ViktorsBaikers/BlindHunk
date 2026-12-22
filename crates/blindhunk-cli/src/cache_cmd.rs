@@ -34,6 +34,11 @@ fn unmarked_line(u: &Unmarked) -> String {
     )
 }
 
+/// A stored `used_at` as RFC 3339 UTC; `-` for a value that is no time.
+fn utc(secs: i64) -> String {
+    u64::try_from(secs).map_or_else(|_| "-".into(), crate::demo::rfc3339)
+}
+
 fn stats_text(s: &Stats) -> String {
     let mut out = format!(
         "data dir: {}\ncache dir: {}\nroots: {}, entries: {}, bytes: {}\n",
@@ -43,7 +48,7 @@ fn stats_text(s: &Stats) -> String {
         s.entries,
         s.bytes
     );
-    let when = |t: Option<i64>| t.map_or_else(|| "-".into(), |t| t.to_string());
+    let when = |t: Option<i64>| t.map_or_else(|| "-".into(), utc);
     for u in &s.unmarked {
         let _ = writeln!(out, "{}", unmarked_line(u));
     }
@@ -78,7 +83,7 @@ fn prune_text(p: &PruneReport) -> String {
         let _ = writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}",
-            e.used_at,
+            utc(e.used_at),
             cell(&e.root_id),
             cell(&e.key),
             e.bytes,

@@ -4,7 +4,9 @@ use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::io::{ErrorKind, Write};
 
-use blindhunk_core::report::{CheckResult, CheckStatus, ErrorClass, Finding, Report, Stage};
+use blindhunk_core::report::{
+    CacheStatus, CacheStore, CheckResult, CheckStatus, ErrorClass, Finding, Report, Stage,
+};
 use blindhunk_runner::outcome::HIDEPID_RISK;
 use serde::Serialize;
 
@@ -321,6 +323,28 @@ fn reason(class: Option<ErrorClass>) -> &'static str {
     }
 }
 
+/// What a run with a fixture directory took from the component cache. Other runs have none.
+fn component_cache(out: &mut Out, report: &Report) {
+    let Some(cache) = &report.run.cache else {
+        return;
+    };
+    let total = cache.components.len();
+    let reused = cache
+        .components
+        .iter()
+        .filter(|c| c.status == CacheStatus::Reused)
+        .count();
+    let _ = writeln!(
+        out,
+        "component cache: {reused} cells reused, {} executed",
+        total - reused
+    );
+    if cache.store == CacheStore::Unavailable {
+        let why = cache.reason.as_deref().unwrap_or("no reason");
+        let _ = writeln!(out, "component cache unavailable: {}", cell(&bounded(why)));
+    }
+}
+
 pub fn text_with(report: &Report, color: bool) -> String {
     let mut out = Out(String::new());
     let run = &report.run;
@@ -331,6 +355,7 @@ pub fn text_with(report: &Report, color: bool) -> String {
         cell(&run.variant)
     );
     execution(&mut out, report);
+    component_cache(&mut out, report);
     let _ = writeln!(out, "matrix (suite@production passed/total):");
     for c in &report.matrix.cells {
         let _ = write!(out, "  {} {}/{}", cell(&c.cell_id), c.passed, c.total);

@@ -12,12 +12,12 @@ nullable field is `T | null`. Only additive optional fields may appear after rel
 | `tool_version`, `created_at` | BlindHunk version; RFC 3339 UTC, whole seconds |
 | `root` | `root_id`, `root_alias` (the directory name), `worktree_id`, `kind` (`git` or `directory`) |
 | `comparison` | `status` (`available` or `unavailable`) and `reason` (`not a git repository`, `git unavailable`, or `null`) |
-| `selection` | `mode` (`directory` for a plain directory), `base`, `head` and `task_start_id` (all `null` for a directory) |
-| `inclusion` | `untracked`, `paths` and `ignored` (always `listed_not_hashed`: ignored paths are listed, never read) |
-| `identities` | `base`, `head`, `staged`, `unstaged`: `null` or one 64-hex identity for each of the nine classes. A directory fills `head` only |
-| `entries` | One per path, sorted by path. A directory lists every file with status `present` and `new_mode`, `new_digest`, `binary`, `class`, `incomplete`; the `old_*` fields are `null` |
-| `dirty`, `ignored_paths` | Empty for a directory |
-| `incomplete` | `{side, path, reason}` for every entry whose content could not be hashed |
+| `selection` | `mode`, `base`, `head` and `task_start_id`; a plain directory has mode `directory` and `null` for the rest |
+| `inclusion` | `untracked`, `paths` (the normalized `--paths`) and `ignored` (always `listed_not_hashed`: ignored paths are listed, never read) |
+| `identities` | `base`, `head`, `staged`, `unstaged`: `null` or one 64-hex identity for each of the nine classes. A directory fills `head` only; see [Git records](#git-records) |
+| `entries` | One per path, sorted by path. A Git record lists changed paths only. A directory lists every file with status `present` and `new_mode`, `new_digest`, `binary`, `class`, `incomplete`; the `old_*` fields are `null` |
+| `dirty`, `ignored_paths` | Empty for a directory; see [Git records](#git-records) |
+| `incomplete` | `{side, path, reason}` for every listed entry whose content could not be hashed or stands for unread bytes |
 
 Classes (path classification `v1`, first match wins): `policy`, `requirements`, `ci`, `environment`,
 `test_fixtures`, `tests`, `docs`, `source`, `unknown`.
@@ -30,7 +30,9 @@ as modified, which over-invalidates and never under-invalidates. A symlink's dig
 its target is never opened.
 
 A class identity is the BLAKE3 hex of `blindhunk.class.v1\0<class>\0` followed, for each file of that class sorted
-by path bytes, by `<path>\0<mode>\0<digest | incomplete:<reason>>\n`. `mode` is `100644`, `100755` or `120000`. An
+by path bytes, by `<path>\0<mode>\0<digest | incomplete:<reason>[:<object id>]>\n`. `mode` is `100644`, `100755`,
+`120000` or, for a submodule, `160000`. The object ID is added when the content is incomplete and Git named the object
+(a submodule, or a too large or missing blob, in a commit or the index). In a directory record, an
 entry whose type is not recorded (a FIFO, socket or device, a nested repository, a non-UTF-8 name, a read error)
 has `new_mode: null` and is hashed as `100644`; a `too_large` file keeps its real mode. An empty class still has
 an identity. Path, mode and content therefore each change the identity of exactly the class the path belongs to.
@@ -39,24 +41,69 @@ Only the bytes are fd-protected: file bytes and link text are read through direc
 `O_NOFOLLOW`, but names come from a path-based listing. A directory swapped mid-walk can therefore yield unreadable
 or missing entries, never bytes from outside the root.
 
+## Git records
+
+`selection.mode` says what was compared. `base` and `head` are `{spec, commit}` or `null`.
+
+| `mode` | Base | Compared with |
+| --- | --- | --- |
+| `worktree` | HEAD, or `--base` | The tracked files on disk |
+| `staged` | HEAD, or `--base` | The index |
+| `revisions` | `--base` | `--head` |
+| `merge_base` | The merge base (`spec` is `merge-base(A,B)`) | `--head`, or the files on disk |
+| `commit` | The first parent of `--commit`; `null` for a root commit | `--commit` |
+| `task_start` | The captured work tree; `base` is `null` | The files on disk |
+
+`head` is `null` when the compared side is the index or the work tree. `task_start_id` is set for `task_start` mode and
+after `--capture-task-start`. `base` is also `null` on a branch with no commit yet: HEAD counts as unborn only when the
+branch it names does not exist. A damaged HEAD or branch file, or one that names a missing or unreadable commit, is
+refused with `invalid_revision`. A branch that Git itself reports as missing after damage (an emptied `packed-refs`, a
+symbolic branch that points at a missing one) reads as unborn.
+
+`entries` lists the changed paths only, with status `added`, `modified`, `deleted`, `renamed`, `copied` or
+`type_changed`. `old_path` is set for `renamed` and `copied`; `old_mode` and `old_digest` describe the base, `new_mode`
+and `new_digest` the compared side. `generated` is the `linguist-generated` attribute. `--paths` filters both sides and
+keeps their LFS and generated marks. A task start stores both marks, so a base read from it has them; a capture made
+without them still loads.
+
+A file flagged skip-worktree is read from disk when it is there; its index entry counts only when it is absent. Parents
+come from the commit objects only: grafts and the commit graph are ignored.
+
+`identities.base` and `identities.head` cover every file of the base and of the compared side, changed or not, within
+`--paths`. `staged` (the index) and `unstaged` (the files on disk) are filled unless the selection uses `--base`,
+`--commit` or `--task-start`.
+
+`dirty.staged` lists paths that differ between HEAD and the index, `dirty.unstaged` between the index and the files on
+disk (untracked files count when `inclusion.untracked` is true), and `dirty.untracked` the untracked files that are not
+ignored. `ignored_paths` lists ignored paths; a wholly ignored directory shows as `dir/`. `--paths` does not filter
+`dirty` or `ignored_paths`.
+
 ## Incomplete content
 
 | `incomplete` | Cause | `new_digest` |
 | --- | --- | --- |
-| `too_large` | The file is over 16 MiB (16 MiB exactly is read); it is not opened | `null` |
+| `lfs_pointer` | The content is a Git LFS pointer; the object it names is not read | Of the pointer |
+| `submodule` | A submodule; its own files and HEAD are not read, so on disk it is always reported modified | `null` |
+| `nested_repository` | A directory holding `.git` (in a Git record, an untracked one); it is listed once and not descended | `null` |
 | `unreadable` | A FIFO, socket or device (never read; a file swapped for one mid-walk may be opened non-blocking and is rejected by the dev/ino check), a read or open error, or a directory nested deeper than 256 levels (not descended) | `null` |
-| `nested_repository` | A subdirectory holding `.git`; it is listed once and not descended | `null` |
-| `non_utf8_path` | The name is not UTF-8; invalid bytes show as `\xHH` in `path`, and a `\` is appended while the path equals another entry's, so no entry is dropped; the file is not read | `null` |
+| `too_large` | The file or blob is over 16 MiB (16 MiB exactly is read); it is not read | `null` |
+| `missing_object` | Git names a blob that the repository does not hold (nothing is fetched) | `null` |
+| `non_utf8_path` | The name is not UTF-8; invalid bytes show as `\xHH` in `path`, and a `\` is appended while the path equals another entry's, so no entry is dropped. A file on disk is not read | `null` on disk; the blob's in a commit or the index |
+| `unmerged` | A conflicted path, on the index side | `null` |
 
-An incomplete entry still contributes `incomplete:<reason>` to its class identity, so changing a file from readable
-to unreadable changes the identity.
+An entry whose content has no digest still contributes `incomplete:<reason>` to its class identity, so changing a file
+from readable to unreadable changes the identity.
 
 ## Root and worktree IDs
 
-`root_id` is `BH-ROOT-` and the first 16 hex of BLAKE3 over the canonical path (symlinks resolved) of the
-directory; `worktree_id` is `BH-WT-` and the same 16 hex for a directory root. Both are stable across runs.
-**Moving or renaming a directory changes its canonical path and therefore both IDs**; data stored under the old ID
-stays on disk and remains exportable and purgeable under that ID.
+`root_id` is `BH-ROOT-` and the first 16 hex of BLAKE3 over a canonical path (symlinks resolved); `worktree_id` is
+`BH-WT-` and the same for another. A plain directory uses its own path for both. A Git record uses the Git common
+directory for `root_id`, so linked worktrees share it, and the top level of the work tree for `worktree_id` and
+`root_alias`. The top level must be the directory that holds the `.git` entry found by walking up from the requested
+directory; a `core.worktree` that points elsewhere is refused with `git_failed`. Both IDs are stable across runs.
+**Moving or renaming a directory or repository changes the paths and therefore the IDs**; data stored under the old ID
+stays on disk and remains exportable and purgeable under that ID. Moving only a linked worktree changes its
+`worktree_id`.
 
 ## Example
 

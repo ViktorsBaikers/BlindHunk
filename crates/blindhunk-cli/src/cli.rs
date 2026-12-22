@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -134,7 +135,7 @@ impl ErrorCode {
                 "retry the `blindhunk cache` command when the other blindhunk process using the store has finished"
             }
             (Some("data"), Self::InvalidArgument) => {
-                "`blindhunk cache stats` lists the root IDs and aliases; `blindhunk data --help` lists the flags"
+                "`blindhunk data purge --all` without `--yes` deletes nothing and lists the root IDs and aliases; `blindhunk data --help` lists the flags"
             }
             (Some("data"), Self::ConflictingArguments) => {
                 "drop one of the conflicting options; see `blindhunk data --help`"
@@ -320,10 +321,35 @@ impl CliError {
         } else {
             writeln!(
                 err,
-                "error: {}\nremedy: {remedy}",
-                crate::render::cell(&self.message)
+                "error: {}{}\nremedy: {remedy}",
+                crate::render::cell(&self.message),
+                self.candidates(&remedy)
             )
         };
+    }
+
+    /// The `details` lists the remedy points at, one candidate a line: text errors show no `details`.
+    fn candidates(&self, remedy: &str) -> String {
+        let mut out = String::new();
+        let Some(details) = &self.details else {
+            return out;
+        };
+        for key in ["root_ids", "task_start_ids"] {
+            let named = remedy.contains(&format!("details.{key}"));
+            let Some(ids) = details[key].as_array().filter(|_| named) else {
+                continue;
+            };
+            let none = if ids.is_empty() { " none" } else { "" };
+            let _ = write!(out, "\ndetails.{key}:{none}");
+            for (i, id) in ids.iter().enumerate() {
+                let id = crate::render::cell(id.as_str().unwrap_or_default());
+                let _ = write!(out, "\n  {id}");
+                if let Some(path) = details["paths"][i].as_str() {
+                    let _ = write!(out, " {}", crate::render::cell(path));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -458,8 +484,11 @@ pub struct PrepareArgs {
 const SNAPSHOT_AFTER_HELP: &str = "\
 Exit codes:
   0  snapshot printed
-  2  inconclusive: store_busy, the only retryable error
-  3  invalid invocation or refusal; stderr carries the error code and its remedy
+  2  inconclusive: store_busy, the only retryable error; or no git 2.44 or newer, and a
+     directory snapshot with comparison unavailable is printed
+  3  invalid invocation or refusal; stderr carries the error code and its remedy. Without git
+     2.44 or newer, revision and task start selections (--base, --head, --merge-base, --commit,
+     --capture-task-start, --task-start) exit 3 git_failed
 
 Error codes:
   invalid_argument (exit 3)
@@ -718,6 +747,7 @@ mod tests {
             ("cache", StoreBusy, "retry the `blindhunk cache` command"),
             ("data", AmbiguousRoot, "to `blindhunk data`"),
             ("data", StoreError, "rerun the `blindhunk data` command"),
+            ("data", InvalidArgument, "`blindhunk data purge --all`"),
             (
                 "prepare",
                 IoError,

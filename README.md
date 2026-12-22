@@ -39,7 +39,13 @@ names the program that way. Other messages say `blindhunk ...`: run `target/rele
 blindhunk demo [--runtime native|python|typescript] [--tier trusted-local|isolated]
                [--stage broken|code-only|restored]... [--variant NAME] [--fixture-dir PATH] [--format text|json | --json]
                [--output PATH] [--replay FILE] [--no-color] [--offline] [--no-input]
-blindhunk snapshot [PATH] [--format text|json | --json] [--no-color]
+blindhunk snapshot [PATH] [--staged] [--base REV] [--head REV] [--merge-base] [--commit REV]
+                   [--paths PATH]... [--include-untracked] [--capture-task-start | --task-start ID]
+                   [--format text|json | --json] [--no-color]
+blindhunk cache stats [--root ID|ALIAS] [--format text|json | --json] [--no-color]
+blindhunk cache prune [--root ID|ALIAS] [--retain-days N] [--max-bytes N] [--yes]
+                      [--format text|json | --json] [--no-color]
+blindhunk cache repair [--root ID|ALIAS] [--format text|json | --json] [--no-color]
 blindhunk data export --output PATH [--root ID|ALIAS] [--format text|json | --json] [--no-color]
 blindhunk data purge (--root ID|ALIAS | --all) [--yes] [--format text|json | --json] [--no-color]
 blindhunk --help | --version
@@ -63,19 +69,53 @@ replayed JSON report carries `replay.source_run_id` (the stored `run.run_id`); b
 run concluded. Replay reads at most 16 MiB.
 
 `blindhunk snapshot` prints the snapshot record of PATH (default: the current directory): the root, the comparison
-status, every file with its class, mode and BLAKE3 digest, and one identity per path class. A directory that is not a
-Git repository has `comparison: unavailable` with reason `not a git repository`. Symlinks are never followed (their
+status, the entries and one identity per path class. In a Git work tree it compares HEAD with the tracked files of the
+work tree and lists the changed paths only, not every file. A directory that is not a Git repository lists every file
+and has `comparison: unavailable` with reason `not a git repository`. Text output shows each entry's status, mode,
+path and `incomplete` reason; its class and BLAKE3 digests are in `--format json`. Symlinks are never followed (their
 digest is that of the link text) and special files are never opened; a file over 16 MiB is `incomplete: too_large`.
 The JSON record follows `schemas/snapshot.v1.schema.json`; fields are described in
 [docs/snapshot-record.md](docs/snapshot-record.md).
+
+| Flag | Meaning |
+| --- | --- |
+| `--staged` | Compare the index with HEAD (or with `--base`) instead of the work tree |
+| `--base REV` | Compare from REV instead of HEAD |
+| `--head REV` | Compare with REV instead of the work tree; needs `--base` |
+| `--merge-base` | Use the merge base of `--base` and `--head` (or HEAD) as the base; needs `--base` |
+| `--commit REV` | Compare REV with its first parent |
+| `--paths PATH` | Keep only entries at or below PATH (relative to the repository root, or to the directory outside Git); repeatable. LFS and generated marks stay |
+| `--include-untracked` | Also list untracked files that are not ignored, as added |
+| `--capture-task-start` | Record the work tree in the local store and print a task start ID |
+| `--task-start ID` | Report only changes since that capture, in the same worktree |
+
+Options that exclude each other exit 3 `conflicting_arguments`. Outside a Git work tree, or without a usable git,
+`--staged` and `--include-untracked` change nothing: the whole directory is listed with `comparison: unavailable`
+(`--paths` still filters). The other selections need Git: outside a work tree they exit 3 `invalid_argument`, and
+without git 2.44 or newer they exit 3 `git_failed` with a message that names the selection.
+
+A skip-worktree file that is on disk is read from disk; its index entry counts only when the file is absent. Parents
+come from the commit objects only: grafts and the commit graph are ignored. HEAD counts as unborn only when the branch
+it names does not exist; a damaged HEAD or branch file, or one that names a missing or unreadable commit, exits 3
+`invalid_revision`. A branch that Git itself reports as missing after damage (an emptied `packed-refs`, a symbolic
+branch that points at a missing one) reads as unborn. The work tree root
+must be the directory that holds the `.git` entry found by
+walking up from PATH, so a `core.worktree` that points elsewhere exits 3 `git_failed`; submodules and linked
+worktrees work. A `.git` file, a `commondir` file or an alternates list may name a repository elsewhere, as linked
+worktrees and separate git directories do: the base side and the root ID then come from that repository, while the
+files still come from the requested tree.
+
+blindhunk does not read the user's or the system's git configuration, so a `safe.directory` set there has no effect:
+a checkout owned by another user exits 3 `git_failed` with Git's `dubious ownership` message. Run blindhunk as the
+owner of the checkout, or give the checkout to the user who runs it.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay |
+| 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay, and a successful `snapshot`, `cache` or `data` command, previews included |
 | 1 | The demonstration did not match its expectations |
-| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, a run ended as `budget_exhausted` (for capped runs see [Errors](#errors)), `budget_unobservable`, `malformed_output` or `refused`, `demo prepare --apply` failed, or `snapshot`, `cache` or `data` found the store busy |
+| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, a run ended as `budget_exhausted` (for capped runs see [Errors](#errors)), `budget_unobservable`, `malformed_output` or `refused`, `demo prepare --apply` failed, `snapshot`, `cache` or `data` found the store busy, or `snapshot` found no git 2.44 or newer and printed a directory snapshot |
 | 3 | Invalid invocation or refusal (see Errors) |
 | 130 | Cancelled by SIGINT, or for `demo` also SIGTERM. For `demo` stdout stays empty, stderr says `cancelled; N cells not run` and no `--output` file is left behind. The other commands end by the signal, without a message, and an interrupted `data export` can leave `<output>.tmp-<hex>`, which is safe to delete. |
 
@@ -89,7 +129,8 @@ has a normal report. It exits 1 if another expected result differs, else 2, and 
 capped call, which `--stage` allows. Everything else below is the `error` object.
 
 Every invalid invocation exits 3, except `store_busy`, which exits 2. With `--format json` or `--json`, stderr is
-one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
+one JSON object; otherwise one plain `error:` line followed by a `remedy:` line. When the remedy names
+`details.root_ids` or `details.task_start_ids`, the text form lists those IDs (root IDs with their paths) between the two.
 
 ```json
 {"error":{"code":"invalid_argument","details":{"argument":"--runtime <RUNTIME>","value":"ruby"},"exit_code":3,"message":"invalid value 'ruby' for '--runtime <RUNTIME>'; accepted: native, python, typescript","remedy":"`blindhunk demo --help` lists the accepted values and flags","retryable":false}}
@@ -107,14 +148,14 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `invalid_replay` | 3 | The `--replay` file is unreadable, over 16 MiB, not JSON, `schema_version` is not 1, or it is not a report v1 |
 | `output_exists` | 3 | The `--output` path already exists (even as a dangling symlink); its bytes stay unchanged |
 | `io_error` | 3 | Writing the report failed (missing directory, permissions, closed disk), or the `snapshot` PATH cannot be read |
-| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit |
+| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit, or HEAD is damaged or names a missing or unreadable one |
 | `missing_merge_base` | 3 | `snapshot --merge-base` found no common ancestor of the two revisions |
 | `shallow_history` | 3 | A revision or merge base is missing because the clone is shallow |
 | `unknown_task_start` | 3 | `snapshot --task-start` names an ID that was never captured for this worktree |
 | `ambiguous_root` | 3 | A root alias matches more than one stored root; `details.root_ids` lists them |
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait; retryable |
-| `git_failed` | 3 | `snapshot` found `git` but a run timed out (120 s), failed or broke the plumbing output format; a missing `git`, or one older than 2.44 (which would lazily fetch from a partial-clone remote of the repository), is not an error (exit 2, `comparison.reason` `git unavailable`) |
+| `git_failed` | 3 | A `git` run of `snapshot` timed out (120 s), failed or broke the plumbing output format; the work tree root is not the directory that holds `.git`; or a revision or task start selection found no git 2.44 or newer. Other selections without it (older git would lazily fetch from a partial-clone remote) are not an error: exit 2, `comparison.reason` `git unavailable` |
 | `tier_not_applicable` | 3 | `--tier` with the native runtime: ``add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo`` |
 
 ## Local store
@@ -125,12 +166,27 @@ absolute path (a relative value is a `store_error` that quotes it). Without it t
 `${XDG_DATA_HOME:-$HOME/.local/share}/blindhunk` and `${XDG_CACHE_HOME:-$HOME/.cache}/blindhunk` on Linux
 (relative XDG values are ignored) and in `$HOME/Library/Application Support/blindhunk` and
 `$HOME/Library/Caches/blindhunk` on macOS. Directories are 0700 and files 0600; each of `data` and `cache` holds a
-`.blindhunk-store` marker file. Commands read and write the store only, never the checkout or `.git`.
+`.blindhunk-store` marker file. Commands keep their state in the store only and never write the checkout or `.git`.
+(With a split index, git itself refreshes the modification time of `.git/sharedindex.*` when it reads the index; the
+bytes of that file and `.git/index` stay the same.)
+
+`demo --fixture-dir` stores each executed cell that passed or failed and reuses it while its inputs are unchanged; the
+text report says how many cells were reused and executed, and when the cache was unavailable. A cell whose result holds a URL with a
+user name or password is not stored: it runs again each time, with reason `url_userinfo`. From the command line only native runs
+use the cache. For pytest and Vitest the cache identity lists installed packages by name and version (Vitest: the lock
+file), so a package edited without a version change is not noticed.
+
+`blindhunk cache stats` prints the data and cache directories and, for each root with a cache database, its entries,
+bytes and oldest and newest use (text times are RFC 3339 UTC). `cache prune` lists the entries unused for more than
+`--retain-days` days (default 30) and, with `--max-bytes`, the oldest of the rest until at most N bytes remain; it
+deletes only with `--yes`. `cache repair` quarantines corrupt entries and recreates an unreadable cache database. The
+`cache` commands never read or change run history.
 
 `blindhunk data export --output PATH` writes a sanitized JSON archive (`schema_version` `export.v1`) of every run and
 task start, per root; `--root ID|ALIAS` limits it to one root. The archive holds redacted argv, environment
 variable names with keyed hashes of their values, and task-start file digests re-keyed under the store key
-(`BLAKE3-keyed(key, "task-start\0" || stored digest)`, so a plain BLAKE3 of a guessable file such as `.env` cannot be confirmed). It never holds the hash key, cache payloads,
+(`BLAKE3-keyed(key, "task-start\0" || stored digest)`, so a plain BLAKE3 of a guessable file such as `.env` cannot be confirmed). Every file digest in a run's component proofs, and the component keys
+derived from them, are re-keyed the same way. It never holds the hash key, cache payloads,
 the roots' stored canonical paths, secret values or file contents; recorded argv keeps whatever paths the user typed.
 The archive is written to a 0600 temporary file and linked to PATH only when complete, so PATH never holds a partial
 archive, and the command never overwrites: an existing PATH (a symlink too, dangling or not) exits 3 `output_exists`
@@ -143,7 +199,9 @@ and reason, never an empty archive.
 `blindhunk data purge (--root ID|ALIAS | --all)` previews by default: it lists each root's ID, alias, canonical path,
 run, task-start and cache-entry counts and bytes, prints an export hint and `nothing deleted` (JSON `applied: false`;
 `--all` also reports the root count). Nothing is deleted without `--yes`. `--root --yes` removes exactly that root's
-history and cache; `--all --yes` removes the whole store, key included. An alias shared by two roots exits 3
+history and cache; `--all --yes` removes the history, cache and key of every root and the store itself, except the
+prepared dependencies of the isolated tier (`deps` in the cache directory, which keeps its marker) and the crash journal
+(`journal` in the data directory), when present; their directories are reported as `kept`. An alias shared by two roots exits 3
 `ambiguous_root` and removes nothing: pass a root ID. Purge deletes only known store files, and only below a `data` or
 `cache` directory that is a real directory carrying the `.blindhunk-store` marker. With `--yes`, a store directory
 that is a symlink or lacks the marker is a `store_error` (exit 3) and nothing is deleted; the preview lists it.

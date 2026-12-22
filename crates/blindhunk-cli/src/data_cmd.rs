@@ -146,10 +146,14 @@ fn purge_cmd(args: &PurgeArgs, format: Format) -> Result<String, CliError> {
     };
     if let Some(done) = result.as_ref().filter(|d| !d.remaining_roots.is_empty()) {
         // Everything deletable is gone, but a root is still there: a rerun must be told.
+        let again = match scope {
+            PurgeScope::Root(_) => format!("--root {}", done.remaining_roots.join(", ")),
+            PurgeScope::All => "--all".into(),
+        };
         let mut e = CliError::new(
             ErrorCode::StoreError,
             format!(
-                "purge incomplete: root(s) {} still present ({} files deleted); kept: {}; remove the unknown files or rerun `blindhunk data purge`",
+                "purge incomplete: root(s) {} still present ({} files deleted); kept: {}; remove the unknown files, then rerun `blindhunk data purge {again} --yes`",
                 done.remaining_roots.join(", "),
                 done.files_removed,
                 if done.kept.is_empty() {

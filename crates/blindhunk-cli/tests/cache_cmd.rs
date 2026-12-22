@@ -224,6 +224,14 @@ fn stats_match_store_contents_per_root() {
     for id in &ids {
         assert!(text.contains(id.as_str()), "{text}");
     }
+    // Text prints times as RFC 3339 UTC; JSON above keeps the seconds.
+    assert!(
+        text.contains("oldest used_at 2023-11-14T22:15:00Z, newest used_at 2023-11-14T22:16:40Z"),
+        "{text}"
+    );
+    let out = w.run(&["cache", "prune", "--retain-days", "1"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("\n2023-11-14T22:15:00Z\t"), "{text}");
 }
 
 #[test]
@@ -363,6 +371,13 @@ fn prune_retain_days_removes_aged_entries() {
     w.demo("one");
     let a = w.root_of("one");
     let t = now();
+    // The default retention is 30 days.
+    w.seed(
+        &a,
+        &[("d29", t - 29 * 86_400, 10), ("d31", t - 31 * 86_400, 10)],
+    );
+    let aged = w.json(&["cache", "prune", "--json"]);
+    assert_eq!(pairs(&aged, "key", "root_id"), [("d31".into(), a.clone())]);
     let two_days = 2 * 86_400;
     w.seed(
         &a,
@@ -372,7 +387,7 @@ fn prune_retain_days_removes_aged_entries() {
             ("fresh", t - 60, 10),
         ],
     );
-    // The default retention is 30 days, so nothing is two days too old.
+    // Nothing is two days too old by default.
     let none = w.json(&["cache", "prune", "--json"]);
     assert_eq!(none["entry_count"], 0);
     assert_eq!(none["applied"], false);
@@ -841,6 +856,51 @@ fn cache_commands_accept_root_filter() {
             .unwrap()
             .contains("blindhunk cache"),
         "clap errors name the cache command"
+    );
+}
+
+#[test]
+fn text_errors_print_the_candidate_ids() {
+    let w = World::new();
+    w.demo("a/proj");
+    w.demo("b\u{1b}/proj");
+    let ids = w.root_ids();
+    for command in [["cache", "stats"], ["data", "purge"]] {
+        let out = w.run(&[command[0], command[1], "--root", "proj"]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert!(text.starts_with("error: "), "{text}");
+        assert!(text.contains("\ndetails.root_ids:\n  BH-ROOT-"), "{text}");
+        for id in &ids {
+            assert!(text.contains(&format!("\n  {id} /")), "{id}: {text}");
+        }
+        assert!(text.contains("b\\u{1b}/proj\n"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(text.contains("\nremedy: "), "{text}");
+    }
+
+    let repo = GitRepo::new();
+    repo.write("f", "x\n");
+    repo.commit_all("base");
+    let snapshot = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("snapshot")
+            .args(args)
+            .current_dir(&repo.dir)
+            .env("BLINDHUNK_HOME", &w.home)
+            .output()
+            .unwrap()
+    };
+    let unknown = ["--task-start", "BH-TASK-nope"];
+    let none = String::from_utf8(snapshot(&unknown).stderr).unwrap();
+    assert!(none.contains("\ndetails.task_start_ids: none\n"), "{none}");
+    let captured = snapshot(&["--capture-task-start", "--json"]);
+    let captured: Value = serde_json::from_slice(&captured.stdout).unwrap();
+    let id = captured["selection"]["task_start_id"].as_str().unwrap();
+    let text = String::from_utf8(snapshot(&unknown).stderr).unwrap();
+    assert!(
+        text.contains(&format!("\ndetails.task_start_ids:\n  {id}\n")),
+        "{text}"
     );
 }
 

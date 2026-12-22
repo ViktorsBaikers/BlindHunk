@@ -15,6 +15,7 @@ use blindhunk_repo::classify::{Class, classify};
 use blindhunk_repo::identity;
 use blindhunk_repo::snapshot::{self, Selection, Snapshot};
 use blindhunk_repo::store::fingerprint::env_fingerprint;
+use blindhunk_repo::store::redact::redact_json;
 use blindhunk_repo::store::{Location, RunManifest, Store, StoreError};
 use blindhunk_runner::outcome::TRUSTED_LOCAL_NOTE;
 use clap::ValueEnum;
@@ -503,6 +504,15 @@ impl Directory {
             }) else {
                 continue;
             };
+            // INV-005: URL userinfo never reaches the store. A redacted copy would not be what was
+            // executed (test ids could differ), so such a result is not stored at all.
+            let executed = serde_json::to_value(obs).expect("observation serializes");
+            let mut redacted = executed.clone();
+            redact_json(&mut redacted);
+            if redacted != executed {
+                self.components[i].entry.reason = Some("url_userinfo".into());
+                continue;
+            }
             let payload = serde_json::to_vec(obs).expect("observation serializes");
             let stored = match self.cache.as_mut() {
                 Some(cache) => cache.put(&key, &worktree_id, run_id, &payload),

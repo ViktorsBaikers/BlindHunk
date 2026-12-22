@@ -272,6 +272,21 @@ fn mid_run_production_edit_marks_dependent_cells_stale() {
     ];
     assert_eq!(stale_cells(&report), stale);
     assert_stale_everywhere(&report, &after, &stale, path);
+    // AC-012: every probe runs a production, so no probe result survives the edit.
+    let probes: Vec<_> = report
+        .observations
+        .iter()
+        .filter(|o| o.check_id.starts_with("probe:"))
+        .collect();
+    assert!(!probes.is_empty());
+    for o in probes {
+        assert_eq!(
+            (o.status, o.freshness),
+            (CheckStatus::Stale, Freshness::Stale),
+            "{}",
+            o.check_id
+        );
+    }
 }
 
 #[test]

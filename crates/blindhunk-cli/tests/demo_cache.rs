@@ -163,6 +163,202 @@ fn second_run_reuses_all_nine_cells() {
 }
 
 #[test]
+fn text_report_counts_reused_and_executed_cells() {
+    let s = scratch();
+    let text = || {
+        let out = Command::new(BIN)
+            .args(["demo", "--runtime", "native", "--fixture-dir"])
+            .arg(&s.copy)
+            .env("BLINDHUNK_HOME", &s.home)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let first = text();
+    assert!(
+        first.contains("\ncomponent cache: 0 cells reused, 9 executed\n"),
+        "{first}"
+    );
+    assert!(!first.contains("unavailable"), "{first}");
+    let second = text();
+    assert!(
+        second.contains("\ncomponent cache: 9 cells reused, 0 executed\n"),
+        "{second}"
+    );
+    for root in fs::read_dir(s.home.join("cache/roots")).unwrap() {
+        let dir = root.unwrap().path();
+        for name in ["cache.sqlite-wal", "cache.sqlite-shm"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        fs::write(dir.join("cache.sqlite"), b"not a database ".repeat(300)).unwrap();
+    }
+    let broken = text();
+    assert!(
+        broken.contains("\ncomponent cache unavailable: store_error: "),
+        "{broken}"
+    );
+    let embedded = Command::new(BIN)
+        .arg("demo")
+        .env("BLINDHUNK_HOME", &s.home)
+        .output()
+        .unwrap();
+    let embedded = String::from_utf8(embedded.stdout).unwrap();
+    assert!(!embedded.contains("component cache"), "{embedded}");
+}
+
+/// AC-020: an input with no identity refuses reuse, and the report says why.
+#[test]
+fn unidentifiable_input_reexecutes_with_identity_unavailable() {
+    let s = scratch();
+    fs::write(
+        s.copy.join("weights.bin"),
+        "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let report = run(&s, &[]);
+        let cache = report.run.cache.unwrap();
+        assert_eq!(cache.components.len(), 9);
+        for c in &cache.components {
+            assert_eq!(
+                (c.status, c.reason.as_deref(), c.proof.is_some()),
+                (CacheStatus::Executed, Some("identity_unavailable"), false),
+                "{c:?}"
+            );
+        }
+    }
+}
+
+fn cache_db(s: &Scratch) -> rusqlite::Connection {
+    let root = identity::root_id(&s.copy);
+    let path = s.home.join("cache/roots").join(root).join("cache.sqlite");
+    rusqlite::Connection::open(path).unwrap()
+}
+
+/// A payload that passes its checksum but is no observation of the cell runs the cell again.
+#[test]
+fn corrupt_cached_payload_reexecutes_the_cell() {
+    let s = scratch();
+    run(&s, &[]);
+    let changed = cache_db(&s)
+        .execute(
+            "UPDATE entries SET payload = ?1, bytes = 2, checksum = ?2 \
+             WHERE component = 'demo-cell:old@base'",
+            rusqlite::params![b"{}".as_slice(), blake3::hash(b"{}").to_hex().as_str()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let again = run(&s, &[]);
+    assert_eq!(executed(&again), ["demo-cell:old@base"]);
+    assert_eq!(
+        components(&again)["demo-cell:old@base"].1.as_deref(),
+        Some("corrupt_entry")
+    );
+    assert!(executed(&run(&s, &[])).is_empty(), "the entry is replaced");
+}
+
+/// Every regular file under `dir`.
+#[cfg(unix)]
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            files_under(&e.path(), out);
+        } else if e.file_type().unwrap().is_file() {
+            out.push(e.path());
+        }
+    }
+}
+
+/// INV-005: a cached observation holds no URL userinfo. Only pytest can put a string into an
+/// assertion, and only the library runs pytest on a directory (`--fixture-dir` is native-only).
+#[cfg(unix)]
+#[test]
+fn cached_observation_stores_no_url_userinfo() {
+    support::temp_home();
+    use blindhunk_cli::demo::{self, Options, StageKind};
+    use blindhunk_cli::fixture::FixtureSource;
+    use blindhunk_core::report::RuntimeKind;
+    const PASSWORD: &str = "synthetic-pw-7f3a";
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path().join("copy");
+    let from = repo_root().join("fixtures/retry/python");
+    fs::create_dir(&copy).unwrap();
+    for entry in fs::read_dir(&from).unwrap() {
+        let entry = entry.unwrap();
+        let (name, path) = (entry.file_name(), entry.path());
+        if name == ".venv" {
+            continue;
+        } else if path.is_dir() {
+            copy_tree(&path, &copy.join(name));
+        } else {
+            fs::copy(path, copy.join(name)).unwrap();
+        }
+    }
+    let suite = copy.join("suites/old/test_retries.py");
+    let mut text = fs::read_to_string(&suite).unwrap();
+    text.push_str(&format!(
+        "\n\ndef test_url():\n    assert str(retries(0)) == \"https://u:{PASSWORD}@h\"\n"
+    ));
+    fs::write(&suite, text).unwrap();
+    let opts = Options {
+        runtime: RuntimeKind::PythonPytest,
+        stages: StageKind::ALL.to_vec(),
+        variant: "standard".into(),
+    };
+    let run = || demo::run_in(&opts, &FixtureSource::directory(&copy).unwrap()).unwrap();
+    let assertions = |r: &Report| -> String {
+        r.observations
+            .iter()
+            .flat_map(|o| &o.failures)
+            .filter(|f| f.test_id == "test_url")
+            .map(|f| format!("{} {}\n", f.assertion, f.message))
+            .collect()
+    };
+    let first = run();
+    assert!(assertions(&first).contains(PASSWORD), "{first:?}");
+    let assert_no_password = || {
+        let home = PathBuf::from(std::env::var_os("BLINDHUNK_HOME").unwrap());
+        let mut files = Vec::new();
+        files_under(&home, &mut files);
+        assert!(!files.is_empty());
+        for file in files {
+            let bytes = fs::read(&file).unwrap();
+            assert!(
+                !bytes
+                    .windows(PASSWORD.len())
+                    .any(|w| w == PASSWORD.as_bytes()),
+                "{} holds the password",
+                file.display()
+            );
+        }
+    };
+    assert_no_password();
+    // Only the old suite's cells hold the URL: they are not stored and run again, so a reused
+    // result is always what was executed.
+    let second = run();
+    let held = [
+        "demo-cell:old@base",
+        "demo-cell:old@candidate",
+        "demo-cell:old@corrected",
+    ];
+    assert_eq!(executed(&second), held);
+    for cell in held {
+        let reason = components(&second)[cell].1.clone();
+        assert_eq!(reason.as_deref(), Some("url_userinfo"), "{cell}");
+    }
+    assert!(assertions(&second).contains(PASSWORD), "{second:?}");
+    assert_no_password();
+    let ids = |r: &Report| -> Vec<String> {
+        let findings = r.stages.iter().flat_map(|s| &s.findings);
+        findings.map(|f| f.id.clone()).collect()
+    };
+    assert_eq!(ids(&first), ids(&second));
+    assert_eq!(first.matrix, second.matrix);
+    assert_eq!(first.demo_verdict, second.demo_verdict);
+}
+
+#[test]
 fn suite_edit_reexecutes_exactly_three_cells() {
     let s = scratch();
     run(&s, &[]);
@@ -831,6 +1027,37 @@ fn runner_identity_tracks_interpreter_node_and_versions() {
         unusable.identity().is_none(),
         "an unavailable runner is never cached"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn python_identity_tracks_the_interpreter_version() {
+    support::temp_home();
+    use blindhunk_cli::runtime::{Runtime, python::Python};
+    let tmp = tempfile::tempdir().unwrap();
+    let (fake, version) = (tmp.path().join("python"), tmp.path().join("version"));
+    let real = repo_root().join("fixtures/retry/python/.venv/bin/python");
+    // The real interpreter runs the real probe; only the version it reports changes, so the
+    // script's own bytes and the installed packages stay the same.
+    script(
+        &fake,
+        &format!(
+            "exec '{}' -I -B -c 'import sys; sys.version = open(sys.argv[1]).read(); exec(sys.argv[2])' '{}' \"$4\"",
+            real.display(),
+            version.display()
+        ),
+    );
+    let identity = |v: &str| {
+        fs::write(&version, v).unwrap();
+        let timeout = std::time::Duration::from_secs(60);
+        until_spawned(|| Python::with_runner(fake.clone(), timeout).identity())
+            .expect("the interpreter is usable")
+    };
+    let base = identity("3.12.1");
+    assert_eq!(base, identity("3.12.1"));
+    let patched = identity("3.12.2");
+    assert_eq!(patched.version, base.version);
+    assert_ne!(patched.env, base.env, "another interpreter version");
 }
 
 #[cfg(unix)]

@@ -133,13 +133,15 @@ mod imp {
     pub struct Interpreter {
         python: PathBuf,
         version: String,
-        /// BLAKE3 of the sorted `name==version` list of every installed distribution.
+        /// BLAKE3 of the interpreter version and the sorted `name==version` list of every installed
+        /// distribution.
         packages: String,
         timeout: Duration,
     }
 
-    /// Prints the pytest version, then every installed distribution as `name==version`, sorted.
-    const PROBE: &str = "import importlib.metadata as m, pytest; print(pytest.__version__); print(*sorted(f\"{(d.metadata['Name'] or '').lower()}=={d.version}\" for d in m.distributions()), sep=\"\\n\")";
+    /// Prints the pytest version, then what `packages` hashes: the interpreter version and every
+    /// installed distribution as `name==version`, sorted.
+    const PROBE: &str = "import sys, importlib.metadata as m, pytest; print(pytest.__version__); print(sys.version); print(*sorted(f\"{(d.metadata['Name'] or '').lower()}=={d.version}\" for d in m.distributions()), sep=\"\\n\")";
 
     fn remedy(reason: &str) -> String {
         runner::remedy(

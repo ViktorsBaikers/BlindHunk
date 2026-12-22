@@ -363,6 +363,19 @@ fn owned_by(pid: u64) -> Vec<String> {
         .collect()
 }
 
+/// Whether recovery warned that Docker did not answer within its limit.
+fn docker_stalled(stderr: &str) -> bool {
+    let stalls = [
+        "(docker info ran past ",
+        "cannot remove its containers: docker ps ran past ",
+        "cannot remove its containers: docker rm ran past ",
+        "Docker did not answer in time",
+    ];
+    stderr.lines().any(|line| {
+        line.starts_with("warning: recovery: journal ") && stalls.iter().any(|s| line.contains(s))
+    })
+}
+
 /// Removes what the killed process `0` left, should a test fail before recovery does.
 struct Owned(u32);
 
@@ -427,7 +440,23 @@ fn sigkill_mid_run_isolated_recovers_on_next_start() {
     let dirs = work_dirs(&sandbox.tmp);
     assert_eq!(dirs.len(), 3, "bystander, scratch and staging: {dirs:?}");
 
-    sandbox.next_start(1);
+    // Docker may stall past the time recovery gives it. That start keeps the entry, says why and
+    // counts nothing, so a later one has to recover it. Any other empty start is a failure.
+    let mut recovered = 0;
+    for _ in 0..5 {
+        let out = sandbox.blindhunk(&DEMO).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        recovered += report["run"]["execution"]["recovered_runs"]
+            .as_u64()
+            .unwrap();
+        if recovered > 0 {
+            break;
+        }
+        assert!(docker_stalled(&stderr), "nothing recovered: {stderr}");
+    }
+    assert_eq!(recovered, 1);
     assert_eq!(work_dirs(&sandbox.tmp), [bystander.as_path()]);
     assert!(bystander.join("keep").is_file());
     let filter = format!("label=blindhunk.run={run}");

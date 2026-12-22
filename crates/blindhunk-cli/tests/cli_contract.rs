@@ -308,6 +308,10 @@ fn help_and_version_exit_zero() {
     }
     assert!(text.contains("exit 0 = demonstration matched; per-stage verdicts are data"));
     assert_eq!(bh(&["--help"]).status.code(), Some(0));
+    let snapshot = String::from_utf8(bh(&["snapshot", "--help"]).stdout).unwrap();
+    for needle in ["no git 2.44 or newer", "exit 3 git_failed"] {
+        assert!(snapshot.contains(needle), "{needle}:\n{snapshot}");
+    }
     let out = bh(&["demo", "--json", "--help"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty());
