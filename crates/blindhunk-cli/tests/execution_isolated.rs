@@ -66,7 +66,9 @@ fn docker_gate() -> bool {
             std::env::var_os("BLINDHUNK_REQUIRE_DOCKER").is_none(),
             "docker is required but unavailable"
         );
-        println!("NOT-RUN: docker unavailable: `docker version` failed");
+        io::stderr()
+            .write_all(b"NOT-RUN: docker unavailable: `docker version` failed\n")
+            .unwrap();
     }
     up
 }

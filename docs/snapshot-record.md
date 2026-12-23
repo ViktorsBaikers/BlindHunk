@@ -145,16 +145,24 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
 - A bare hub (`.git` naming a bare repository) is refused at the hub and works in its worktrees.
 - A `.git` that is unreadable, or holds something that is no repository, refuses the plain directories below it.
 - A bare repository inside a work tree is seen as part of that work tree.
-- A URL cut in the middle without a mark (`...`, `…`, `[N chars]`) is not recognised as holding userinfo.
-- In a shallow clone an abbreviated ID (also in `name-n-g<id>`) can be unique although the full history has another
-  match, and a name can be a branch where the full clone also has a tag of that name.
+- A URL cut in the middle without a mark (`...`, `…`, `[N chars]`), or whose password holds a raw `/` or space, is not
+  recognised as holding userinfo.
 - `:/text` does not resolve; use `^{/text}`.
+- In a clone that lacks the meant commit, a shallow one above all, an abbreviated ID (also in `name-n-g<id>`) can be
+  unique although the full history has another match. In a shallow clone a name can be a branch where the full clone
+  also has a tag of that name.
 - Git takes a ref before it reads a text as an abbreviated ID or as `git describe` output, and does not always warn:
   where others can push tags, give a full commit ID. Without such a ref any `<text>-g<hex>` is read as that abbreviated
-  ID, whether or not `<text>` names anything, and `@{-1}` is whatever now has the name of the branch last left.
+  ID, whether or not `<text>` names anything.
+- `@{-1}` is whatever now has the name of the branch last left.
 - Of several best merge bases (a criss-cross history) `--merge-base` takes git's first without a word.
-- Git guesses at a date it cannot read (`main@{2026-12-32}`) without a word. Here and in the two cases above, the
-  record's commit IDs show what was compared.
+- `<ref>@{<date>}` without a time means that day at the current time of day, so the same call can pick another commit
+  later, and `07/11/2026` is read month first: give date and time (`main@{2026-12-20 23:59}`). Git guesses only at a
+  date it can read in part (`main@{2026-12-32}`), and then without a word.
+- Of several fetched refs `FETCH_HEAD` is the first.
+- `^{/text}` takes the youngest match, whoever wrote it.
+- Where git takes a commit as above without a word, the record and the text output show the commits compared; with
+  `--merge-base` the merge base instead of the commit named.
 - A relative `LOCPATH`, `LOCALE_ARCHIVE` or `TZDIR` is looked up from the top of the work tree, not from the caller's
   directory.
 - A `blindhunk` that is killed outright does not end a git it started; that git ends by itself unless a file of the

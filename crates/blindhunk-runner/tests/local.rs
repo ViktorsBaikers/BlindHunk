@@ -11,6 +11,7 @@ use blindhunk_runner::outcome::{
 };
 use blindhunk_runner::plan::{Input, Tier};
 use blindhunk_runner::scratch::{Mode, Scratch};
+use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -792,7 +793,9 @@ fn scratch_removal_never_crosses_a_mount() {
                 std::env::var_os("BLINDHUNK_REQUIRE_USERNS").is_none(),
                 "user namespaces are required but unavailable"
             );
-            println!("NOT-RUN: no unprivileged user and mount namespace");
+            std::io::stderr()
+                .write_all(b"NOT-RUN: no unprivileged user and mount namespace\n")
+                .unwrap();
             return;
         }
         let exe = std::env::current_exe().unwrap();

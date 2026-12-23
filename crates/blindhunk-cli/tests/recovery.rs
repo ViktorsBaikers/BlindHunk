@@ -446,7 +446,7 @@ fn sigkill_mid_run_isolated_recovers_on_next_start() {
     // Docker may stall past the time recovery gives it. That start keeps the entry, says why and
     // counts nothing, so a later one has to recover it. Any other empty start is a failure.
     let mut recovered = 0;
-    for _ in 0..5 {
+    for start in 1..=5 {
         let out = sandbox.blindhunk(&DEMO).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(0), "{stderr}");
@@ -458,8 +458,12 @@ fn sigkill_mid_run_isolated_recovers_on_next_start() {
             break;
         }
         assert!(docker_stalled(&stderr), "nothing recovered: {stderr}");
-        // Shown with the test output, so a Docker that is often this slow is seen.
-        eprintln!("tolerated Docker stall: {stderr}");
+        // Past libtest's capture: a pass that needed a retry must not look like a first one.
+        std::io::stderr()
+            .write_all(
+                format!("tolerated Docker stall on next start {start}: {stderr}\n").as_bytes(),
+            )
+            .unwrap();
     }
     assert_eq!(recovered, 1);
     assert_eq!(work_dirs(&sandbox.tmp), [bystander.as_path()]);

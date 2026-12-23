@@ -106,8 +106,9 @@ ID); only a full ID alone is never questioned. A short hex name that is also the
 `HEAD@{<n>}` after a branch rename, can be refused this way too, and an entry past the reflog with a parent suffix
 (`HEAD@{99}^`, `HEAD@{99}~1`) is `git_failed`, in a shallow clone too. Git takes a ref before an abbreviated ID or
 `git describe` output and does not always warn: where others can push tags, give a full commit ID. The record's
-`selection.base.commit` and `selection.head.commit` show what was compared; other cases git answers without a word are
-under "Accepted limits" in [docs/snapshot-record.md](docs/snapshot-record.md). To search history, use
+`selection.base.commit` and `selection.head.commit` show what was compared (with `--merge-base` the base is the merge
+base, not the commit named); other cases git answers without a word are under
+[Accepted limits](docs/snapshot-record.md#accepted-limits). To search history, use
 `<revision>^{/text}`, with `.` for a `{` or `}` of the text.
 `@{push}` and short IDs follow the repository's configuration, with `core.disambiguate=committish`, never the user's
 global one. As in the caller's shell, `^{/text}` matches by the character type (`LC_ALL`, `LC_CTYPE`, `LANG`, found

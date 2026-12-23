@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -182,9 +183,16 @@ fn unshare_no_network_exit_zero() {
         .map(|u| Command::new(u).args(["-rn", "true"]).output());
     let Some(unshare) = unshare.filter(|_| matches!(&probe, Some(Ok(o)) if o.status.success()))
     else {
-        eprintln!(
-            "NOT-RUN: `unshare -rn true` failed or unshare is missing ({probe:?}); the structural scan alone gates AC-012"
+        assert!(
+            std::env::var_os("BLINDHUNK_REQUIRE_USERNS").is_none(),
+            "user namespaces are required but unavailable"
         );
+        std::io::stderr()
+            .write_all(
+                format!("NOT-RUN: `unshare -rn true` failed or unshare is missing ({probe:?}); the structural scan alone gates AC-012\n")
+                    .as_bytes(),
+            )
+            .unwrap();
         return;
     };
     let out = Command::new(unshare)

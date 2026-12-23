@@ -206,6 +206,50 @@ fn text_report_counts_reused_and_executed_cells() {
     assert!(!embedded.contains("component cache"), "{embedded}");
 }
 
+/// SQLite's messages quote the database, which is stored text: a terminal gets it escaped.
+#[test]
+fn a_cache_warning_prints_no_control_character() {
+    let hostile = "\u{1b}[31m\nforged";
+    for (damage, warning) in [
+        (
+            format!(
+                "DELETE FROM entries; CREATE TRIGGER t BEFORE INSERT ON entries \
+                 BEGIN SELECT RAISE(ABORT, '{hostile}'); END"
+            ),
+            "warning: component cache write failed",
+        ),
+        (
+            format!(
+                "PRAGMA writable_schema=ON; \
+                 UPDATE sqlite_schema SET name = '{hostile}', sql = 'x' WHERE name = 'entries'"
+            ),
+            "warning: component cache unavailable",
+        ),
+    ] {
+        let s = scratch();
+        run(&s, &[]);
+        cache_db(&s).execute_batch(&damage).unwrap();
+        let out = Command::new(BIN)
+            .args(["demo", "--runtime", "native", "--fixture-dir"])
+            .arg(&s.copy)
+            .env("BLINDHUNK_HOME", &s.home)
+            .output()
+            .unwrap();
+        for (stream, start) in [
+            (&out.stdout, "component cache unavailable: "),
+            (&out.stderr, warning),
+        ] {
+            let said = String::from_utf8_lossy(stream);
+            assert!(
+                !said.chars().any(|c| c.is_control() && c != '\n'),
+                "{said:?}"
+            );
+            let line = said.lines().find(|l| l.starts_with(start));
+            assert!(line.is_some_and(|l| l.contains("forged")), "{said}");
+        }
+    }
+}
+
 /// AC-020: an input with no identity refuses reuse, and the report says why.
 #[test]
 fn unidentifiable_input_reexecutes_with_identity_unavailable() {

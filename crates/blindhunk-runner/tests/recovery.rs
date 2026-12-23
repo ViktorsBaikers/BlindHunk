@@ -689,7 +689,11 @@ fn in_namespace(name: &str, says: &str) -> bool {
             std::env::var_os("BLINDHUNK_REQUIRE_USERNS").is_none(),
             "user namespaces are required but unavailable"
         );
-        println!("NOT-RUN: no unprivileged user and mount namespace");
+        io::Write::write_all(
+            &mut io::stderr(),
+            b"NOT-RUN: no unprivileged user and mount namespace\n",
+        )
+        .unwrap();
         return false;
     }
     let exe = std::env::current_exe().unwrap();

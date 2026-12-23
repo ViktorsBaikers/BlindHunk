@@ -592,6 +592,14 @@ fn purge_scopes_and_confirmation() {
     // Purging an absent store is a no-op, not an error.
     let again = w.json(&["data", "purge", "--all", "--yes", "--json"]);
     assert_eq!(again["root_count"], 0);
+
+    // An incomplete purge names the command to rerun, with the scope it was asked for.
+    let id = w.root_of(&w.demo("again"));
+    fs::write(w.home.join("data/roots").join(&id).join("stray"), b"keep").unwrap();
+    let out = w.run(&["data", "purge", "--root", &id, "--yes", "--json"]);
+    let e = error_of(&out);
+    let rerun = format!("rerun `blindhunk data purge --root {id} --yes`");
+    assert!(e["message"].as_str().unwrap().contains(&rerun), "{e}");
 }
 
 /// Runs `args`, expects exit 3 `store_error` whose message holds every needle, and that the tree is unchanged.

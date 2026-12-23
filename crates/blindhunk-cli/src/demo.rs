@@ -232,7 +232,10 @@ impl Directory {
             match Cache::open(&store, &record.root_id, &record.root_alias, &root) {
                 Ok(cache) => (Some(cache), None),
                 Err(e) => {
-                    eprintln!("warning: component cache unavailable, every cell will run: {e}");
+                    eprintln!(
+                        "warning: component cache unavailable, every cell will run: {}",
+                        crate::render::cell(&e.to_string())
+                    );
                     (None, Some(format!("{}: {e}", e.code())))
                 }
             };
@@ -267,7 +270,10 @@ impl Directory {
 
     /// Stops using the cache for the rest of the run; results stay correct, only slower.
     fn degrade(&mut self, what: &str, e: &blindhunk_repo::store::StoreError) {
-        eprintln!("warning: component cache {what} failed, continuing without it: {e}");
+        eprintln!(
+            "warning: component cache {what} failed, continuing without it: {}",
+            crate::render::cell(&e.to_string())
+        );
         self.unavailable.get_or_insert(format!("{}: {e}", e.code()));
         self.cache = None;
     }

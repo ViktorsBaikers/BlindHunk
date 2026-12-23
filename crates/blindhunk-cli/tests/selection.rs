@@ -1283,6 +1283,12 @@ fn a_history_search_reads_characters_as_the_callers_shell_does() {
         return;
     }
     let shell = ask(&locale);
+    if shell == accented {
+        std::io::stderr()
+            .write_all(b"SKIPPED: git finds its locale despite this LOCPATH\n")
+            .unwrap();
+        return;
+    }
     let mut env = vec![("BLINDHUNK_HOME", home.path())];
     env.extend(locale);
     let out = run_blindhunk_env(&args, &r.dir, &env);
@@ -1301,7 +1307,7 @@ fn a_failed_peel_is_not_an_unknown_revision() {
             format!("*'{}^{{commit}}'", f.a),
             "exit 128",
             f.a.as_str(),
-            "128",
+            "failed with 128",
         ),
         (
             "*warnAmbiguousRefs=true*".to_owned(),

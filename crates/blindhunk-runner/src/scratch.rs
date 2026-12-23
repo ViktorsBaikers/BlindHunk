@@ -987,7 +987,11 @@ mod tests {
                     std::env::var_os("BLINDHUNK_REQUIRE_USERNS").is_none(),
                     "user namespaces are required but unavailable"
                 );
-                println!("NOT-RUN: no unprivileged user and mount namespace");
+                std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"NOT-RUN: no unprivileged user and mount namespace\n",
+                )
+                .unwrap();
                 return;
             }
             let exe = std::env::current_exe().unwrap();
