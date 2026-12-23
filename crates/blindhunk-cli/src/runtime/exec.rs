@@ -408,6 +408,7 @@ mod tests {
 
     #[test]
     fn merged_runs_keep_every_distinct_residual_risk() {
+        runtime::temp_home();
         let run = |risks: &[&str]| {
             let mut execution =
                 to_execution(&run_plan(plan(&["/bin/true"]), &runtime::context()).execution);
@@ -425,6 +426,7 @@ mod tests {
 
     #[test]
     fn a_login_in_a_runner_record_never_reaches_the_report() {
+        runtime::temp_home();
         let said =
             |what: &str| format!("{what} https://alice:hunter2-sentinel@registry.invalid/v2/");
         let mut execution = run_plan(plan(&["/bin/true"]), &runtime::context()).execution;
@@ -449,6 +451,7 @@ mod tests {
 
     #[test]
     fn a_failed_capability_check_replaces_a_passed_one() {
+        runtime::temp_home();
         let run = |passed| {
             let mut execution =
                 to_execution(&run_plan(plan(&["/bin/true"]), &runtime::context()).execution);

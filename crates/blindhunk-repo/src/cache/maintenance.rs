@@ -81,6 +81,8 @@ fn damaged(e: &rusqlite::Error) -> bool {
 /// The `roots/<id>/cache.sqlite` of the roots `selector` names (all when `None`), opened read-only,
 /// in ID order. Built on `store::discover_in`: marked cache directory, no symlinks, valid root IDs;
 /// history is never read. A missing or unmarked directory yields no roots and creates nothing.
+/// Without a selector a `cache.sqlite` that cannot be examined or is no regular file is passed over;
+/// with one its root is compared too, as a root whose alias cannot be read (DEC-041).
 fn scan(
     location: &Location,
     selector: Option<&str>,
@@ -96,15 +98,30 @@ fn scan(
     let unmarked = discovered.unmarked;
     let mut found = discovered.roots;
     found.retain(|f| {
-        f.cache.as_ref().is_some_and(|d| {
-            std::fs::symlink_metadata(d.join("cache.sqlite")).is_ok_and(|m| m.is_file())
-        })
+        f.cache.as_ref().is_some_and(
+            |d| match std::fs::symlink_metadata(d.join("cache.sqlite")) {
+                Ok(m) => m.is_file() || selector.is_some(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound && selector.is_some(),
+            },
+        )
     });
     if let Some(selector) = selector {
         found = match (select(found, selector), blocked) {
             (Err(RootError::NoRoot { .. }), Some(e)) => return Err(e.into()),
             (r, _) => r?,
         };
+        // A root named by its ID may have a database that must not be opened.
+        for dir in found.iter().filter_map(|f| f.cache.as_ref()) {
+            let db = dir.join("cache.sqlite");
+            match std::fs::symlink_metadata(&db) {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => {
+                    let why = format!("{}: not a regular file", db.display());
+                    return Err(StoreError::Store(why).into());
+                }
+                Err(e) => return Err(StoreError::io(&db, &e).into()),
+            }
+        }
     }
     let mut roots = Vec::with_capacity(found.len());
     for f in found {

@@ -96,6 +96,23 @@ pub(crate) fn journal_dir() -> std::path::PathBuf {
         .unwrap_or_default()
 }
 
+/// Gives this test process a private `BLINDHUNK_HOME`, so that a unit test's run never journals into
+/// the user's data directory. Call before anything in the test reads it.
+#[cfg(all(test, unix))]
+pub(crate) fn temp_home() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        let home = tempfile::Builder::new()
+            .prefix("bh-home-")
+            .tempdir_in(env!("OUT_DIR"))
+            .unwrap()
+            .keep();
+        // SAFETY: a test that journals calls this first and `Once` holds it until the variable is
+        // set; std's other environment reads take the same lock as `set_var`.
+        unsafe { std::env::set_var("BLINDHUNK_HOME", home) };
+    });
+}
+
 static RECOVERED: AtomicU32 = AtomicU32::new(0);
 
 /// Cleans up after earlier processes that died mid-run. Call once, at the start of a command

@@ -5,15 +5,18 @@ pub mod history;
 pub mod location;
 pub mod migrate;
 pub mod purge;
+pub mod readonly;
 pub mod redact;
+pub mod setup;
 
 pub use history::{History, RunManifest, TaskEntry, TaskStart};
 pub use location::Location;
 
 use crate::cache::maintenance::RootRef;
 use migrate::{CACHE_MIGRATIONS, MIGRATIONS, Migration, open_db};
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, ffi};
 use std::collections::BTreeMap;
+use std::ffi::c_int;
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -99,7 +102,7 @@ fn private_dir(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// 16 lowercase hex characters from the OS RNG.
-pub(crate) fn random_hex() -> Result<String, StoreError> {
+pub fn random_hex() -> Result<String, StoreError> {
     let mut b = [0u8; 8];
     getrandom::fill(&mut b).map_err(|e| StoreError::Store(format!("OS random failed: {e}")))?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
@@ -251,7 +254,7 @@ impl Store {
             self.options.busy_timeout,
         )?;
         ensure_meta(&mut conn, root_id, alias, root_path)?;
-        Ok(History::new(conn, self.key))
+        Ok(History::new(conn, dir.join("history.sqlite"), self.key))
     }
 
     pub fn cache_db(
@@ -353,6 +356,12 @@ pub(crate) struct Found {
     pub root: RootRef,
     pub data: Option<PathBuf>,
     pub cache: Option<PathBuf>,
+    /// A database that may hold the alias could not be read: the alias is not known.
+    alias_unread: bool,
+    /// Each database that could not be read, with why.
+    unread: Vec<String>,
+    /// Every alias a database of this root records.
+    aliases: Vec<String>,
 }
 
 /// A store directory blindhunk will not enter, and why.
@@ -364,11 +373,14 @@ pub struct Unmarked {
 
 pub(crate) struct Discovered {
     pub roots: Vec<Found>,
-    /// Directories an interrupted purge left behind (no marker, only empty `roots/<id>` directories),
+    /// Directories an interrupted purge left behind (no marker, only empty `roots/<id>` and `user`),
     /// deepest first: a rerun removes them.
     pub leftovers: Vec<PathBuf>,
     /// Existing store directories that are not a real directory with a valid marker: never entered.
     pub unmarked: Vec<Unmarked>,
+    /// `roots` and `roots/<ROOT_ID>` entries of marked store directories that are not a real
+    /// directory, each with why: never entered, so what they record is not known.
+    pub hidden: Vec<String>,
 }
 
 impl Discovered {
@@ -412,10 +424,11 @@ fn unmarked_reason(dir: &Path) -> Option<&'static str> {
     }
 }
 
-/// `dir` and its empty `roots/<id>` directories when a purge was interrupted after it deleted every
-/// file, marker included; `None` when anything else is there (files, symlinks, other names). The
-/// runner's crash journal, a real `journal` directory in the data directory, is not anything else:
-/// it is never listed, and then neither is `dir`, which holds it.
+/// `dir`, its empty `roots/<id>` directories and an empty `user` when a purge was interrupted after it
+/// deleted every file, marker included; `None` when anything else is there (files, symlinks, other
+/// names). The runner's crash journal and the config directory, real `journal` and `config` directories
+/// in the data directory, are not anything else: they are never listed, and then neither is `dir`,
+/// which holds them.
 fn leftover_dirs(dir: &Path, data: bool) -> Option<Vec<PathBuf>> {
     let real = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     if !real(dir) || std::fs::symlink_metadata(dir.join(MARKER)).is_ok() {
@@ -423,11 +436,17 @@ fn leftover_dirs(dir: &Path, data: bool) -> Option<Vec<PathBuf>> {
     }
     let roots = dir.join("roots");
     let mut out = Vec::new();
-    let mut journaled = false;
+    let mut kept = false;
     for e in std::fs::read_dir(dir).ok()? {
         let name = e.ok()?.file_name();
-        if data && name == "journal" && real(&dir.join(&name)) {
-            journaled = true;
+        let path = dir.join(&name);
+        if data && (name == "journal" || name == "config") && real(&path) {
+            kept = true;
+        } else if data && name == "user" && real(&path) {
+            if std::fs::read_dir(&path).ok()?.next().is_some() {
+                return None;
+            }
+            out.push(path);
         } else if name != "roots" {
             return None;
         }
@@ -448,7 +467,7 @@ fn leftover_dirs(dir: &Path, data: bool) -> Option<Vec<PathBuf>> {
     } else if std::fs::symlink_metadata(&roots).is_ok() {
         return None;
     }
-    if !journaled {
+    if !kept {
         out.push(dir.to_path_buf());
     }
     Some(out)
@@ -460,6 +479,15 @@ pub(crate) fn marked(dir: &Path) -> bool {
 
 /// `roots/<ROOT_ID>` directories of a marked store directory; symlinks and odd names are skipped.
 fn list_roots(base: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
+    let entries = root_entries(base)?.into_iter();
+    Ok(entries
+        .filter_map(|(id, path, dir)| dir.then_some((id, path)))
+        .collect())
+}
+
+/// The `roots/<ROOT_ID>` entries of a marked store directory, each with whether it is a real
+/// directory; none while `roots` itself is not one, and odd names are skipped.
+fn root_entries(base: &Path) -> Result<Vec<(String, PathBuf, bool)>, StoreError> {
     let roots = base.join("roots");
     if !std::fs::symlink_metadata(&roots).is_ok_and(|m| m.is_dir()) {
         return Ok(Vec::new());
@@ -470,8 +498,8 @@ fn list_roots(base: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
         let Ok(id) = e.file_name().into_string() else {
             continue;
         };
-        if valid_root_id(&id) && e.file_type().is_ok_and(|t| t.is_dir()) {
-            out.push((id, e.path()));
+        if valid_root_id(&id) {
+            out.push((id, e.path(), e.file_type().is_ok_and(|t| t.is_dir())));
         }
     }
     Ok(out)
@@ -485,13 +513,60 @@ pub(crate) fn db_err(db: &Path, e: rusqlite::Error) -> StoreError {
     }
 }
 
+/// Whether the file that `conn` holds open is no longer the one at its path: renamed, replaced or
+/// unlinked. Not being able to ask counts as moved.
+fn has_moved(conn: &Connection) -> bool {
+    let mut moved: c_int = 1;
+    // SAFETY: the handle lives while `conn` is borrowed, `main` is NUL-terminated, and this file
+    // control writes one `int` through the pointer.
+    let asked = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&raw mut moved).cast(),
+        )
+    };
+    asked != ffi::SQLITE_OK || moved != 0
+}
+
+/// One write transaction on the database at `path`, refused as busy when `conn` no longer holds that
+/// file: a purge unlinks only while it holds the write lock, so nothing is written to an unlinked one.
+fn write_unmoved<T>(
+    conn: &Connection,
+    path: &Path,
+    failed: impl Fn(rusqlite::Error) -> StoreError,
+    statements: impl FnOnce(&Transaction) -> rusqlite::Result<T>,
+) -> Result<T, StoreError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(&failed)?;
+    if has_moved(conn) {
+        return Err(StoreError::Busy(format!(
+            "{} was removed by another blindhunk process; retry when it finishes",
+            path.display()
+        )));
+    }
+    let value = statements(&tx).map_err(&failed)?;
+    tx.commit().map_err(&failed)?;
+    Ok(value)
+}
+
+/// `db` below its resolved parent directory, for an open with `SQLITE_OPEN_NOFOLLOW`, which refuses
+/// a symlink anywhere in the path: a symlinked parent is followed, the database itself never.
+fn below_real_parent(db: &Path) -> std::io::Result<PathBuf> {
+    match (db.parent(), db.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+        _ => Err(ErrorKind::InvalidInput.into()),
+    }
+}
+
 /// Opens a database file read-only without following a symlink; `None` for anything but a regular file.
 pub(crate) fn open_readonly(db: &Path) -> Result<Option<Connection>, StoreError> {
     if !std::fs::symlink_metadata(db).is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
+    let real = below_real_parent(db).map_err(|e| StoreError::io(db, &e))?;
     let conn = Connection::open_with_flags(
-        db,
+        real,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -502,33 +577,48 @@ pub(crate) fn open_readonly(db: &Path) -> Result<Option<Connection>, StoreError>
     Ok(Some(conn))
 }
 
-/// `(root_alias, root_path)` from a database `meta` table; unreadable or damaged yields `None`s, busy fails.
-fn read_meta(db: &Path) -> Result<(Option<String>, Option<String>), StoreError> {
+/// The rows of the `meta` table; none for a database that was never migrated.
+fn meta_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+    if tables == 0 {
+        return Ok(Vec::new());
+    }
+    conn.prepare("SELECT key, value FROM meta")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+/// `(root_alias, root_path)`.
+type Meta = (Option<String>, Option<String>);
+
+/// From a database `meta` table, `None`s when there is no database or it holds none. The inner
+/// error names a database that cannot be examined, opened or read, and why; busy fails.
+fn read_meta(db: &Path) -> Result<Result<Meta, String>, StoreError> {
     let tolerate = |e: StoreError| match e {
         busy @ StoreError::Busy(_) => Err(busy),
-        StoreError::Store(_) => Ok((None, None)),
+        StoreError::Store(cause) => Ok(Err(cause)),
     };
+    let irregular = || Ok(Err(format!("{}: not a regular file", db.display())));
+    match std::fs::symlink_metadata(db) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Ok((None, None))),
+        Err(e) => return tolerate(StoreError::io(db, &e)),
+        Ok(_) => {}
+    }
     let conn = match open_readonly(db) {
         Ok(Some(c)) => c,
-        Ok(None) => return Ok((None, None)),
+        Ok(None) => return irregular(),
         Err(e) => return tolerate(e),
     };
-    let rows = conn
-        .prepare("SELECT key, value FROM meta")
-        .and_then(|mut s| {
-            s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        });
-    match rows {
+    match meta_rows(&conn) {
         Ok(rows) => {
             let get = |k: &str| {
                 rows.iter()
                     .find(|(key, _)| key == k)
                     .map(|(_, v)| v.clone())
             };
-            Ok((get("root_alias"), get("root_path")))
+            Ok(Ok((get("root_alias"), get("root_path"))))
         }
-        Err(e) => tolerate(e.into()),
+        Err(e) => tolerate(db_err(db, e)),
     }
 }
 
@@ -546,6 +636,7 @@ pub(crate) fn discover_in(
     let mut by_id: BTreeMap<String, Found> = BTreeMap::new();
     let mut unmarked = Vec::new();
     let mut leftovers = Vec::new();
+    let mut hidden = Vec::new();
     for (base, is_data) in [(&location.data, true), (&location.cache, false)] {
         if is_data && !data || !is_data && !cache {
             continue;
@@ -566,7 +657,20 @@ pub(crate) fn discover_in(
             });
             continue;
         }
-        for (id, dir) in list_roots(base)? {
+        let not_entered = |p: &Path| format!("`{}` is not a real directory", p.display());
+        let roots = base.join("roots");
+        match std::fs::symlink_metadata(&roots) {
+            Ok(m) if !m.is_dir() => hidden.push(not_entered(&roots)),
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(StoreError::io(&roots, &e));
+            }
+            _ => {}
+        }
+        for (id, dir, real) in root_entries(base)? {
+            if !real {
+                hidden.push(not_entered(&dir));
+                continue;
+            }
             let found = by_id.entry(id.clone()).or_insert_with(|| Found {
                 root: RootRef {
                     root_id: id,
@@ -575,6 +679,9 @@ pub(crate) fn discover_in(
                 },
                 data: None,
                 cache: None,
+                alias_unread: false,
+                unread: Vec::new(),
+                aliases: Vec::new(),
             });
             if is_data {
                 found.data = Some(dir);
@@ -589,35 +696,92 @@ pub(crate) fn discover_in(
             found.cache.as_ref().map(|d| d.join("cache.sqlite")),
         ];
         for db in dbs.into_iter().flatten() {
-            let (alias, path) = read_meta(&db)?;
-            found.root.root_alias = found.root.root_alias.take().or(alias);
-            found.root.root_path = found.root.root_path.take().or(path);
+            match read_meta(&db)? {
+                Ok((alias, path)) => {
+                    found.aliases.extend(alias.clone());
+                    found.root.root_alias = found.root.root_alias.take().or(alias);
+                    found.root.root_path = found.root.root_path.take().or(path);
+                }
+                // The history's alias stands before the cache's, which may be another one.
+                Err(cause) => {
+                    found.alias_unread |= found.root.root_alias.is_none();
+                    found.unread.push(cause);
+                }
+            }
         }
     }
     Ok(Discovered {
         roots: by_id.into_values().collect(),
         leftovers,
         unmarked,
+        hidden,
     })
 }
 
-/// Keeps the root `selector` names: an exact root ID, else a unique alias.
+/// Keeps the root `selector` names: an exact root ID, else a unique alias. While the alias of a root
+/// cannot be read, it may be that one, and no alias is selected (DEC-041). For export and the cache
+/// commands.
 pub(crate) fn select(found: Vec<Found>, selector: &str) -> Result<Vec<Found>, RootError> {
+    pick(found, selector, None)
+}
+
+/// `select` for `data purge`, which cannot be undone: an alias selects a root only when every other
+/// stored root is known to have another one. `hidden` is `Discovered::hidden` (DEC-041).
+pub(crate) fn select_for_purge(
+    found: Vec<Found>,
+    hidden: Vec<String>,
+    selector: &str,
+) -> Result<Vec<Found>, RootError> {
+    pick(found, selector, Some(hidden))
+}
+
+fn pick(
+    found: Vec<Found>,
+    selector: &str,
+    purge: Option<Vec<String>>,
+) -> Result<Vec<Found>, RootError> {
     if found.iter().any(|f| f.root.root_id == selector) {
         return Ok(found
             .into_iter()
             .filter(|f| f.root.root_id == selector)
             .collect());
     }
-    let (hit, rest): (Vec<_>, Vec<_>) = found
-        .into_iter()
-        .partition(|f| f.root.root_alias.as_deref() == Some(selector));
+    let shown = |f: &Found| f.root.root_alias.as_deref() == Some(selector);
+    let records = |f: &Found| f.aliases.iter().any(|a| a == selector);
+    let strict = purge.is_some();
+    let mut doubts = purge.unwrap_or_default();
+    for f in &found {
+        let id = &f.root.root_id;
+        // A purge also asks every database of the other roots: any may record this alias.
+        if f.alias_unread || (strict && !shown(f) && !f.unread.is_empty()) {
+            doubts.push(format!(
+                "the alias of root {id} cannot be read ({})",
+                f.unread.join("; ")
+            ));
+        } else if strict && f.aliases.is_empty() {
+            doubts.push(format!("root {id} has no recorded alias"));
+        }
+    }
+    // A root ID that no root has, and that is no alias either, is answered as before.
+    let may_be_alias = !valid_root_id(selector) || found.iter().any(records);
+    if !doubts.is_empty() && may_be_alias {
+        return Err(StoreError::Store(format!(
+            "cannot select by the alias `{}`: {}, so it may not name one root alone; pass a root ID",
+            selector.escape_debug(),
+            doubts.join("; ")
+        ))
+        .into());
+    }
     let refs = |all: &[Found]| all.iter().map(|f| f.root.clone()).collect::<Vec<_>>();
-    match hit.len() {
-        0 => Err(RootError::NoRoot {
+    if !found.iter().any(shown) {
+        return Err(RootError::NoRoot {
             selector: selector.to_owned(),
-            known: refs(&rest),
-        }),
+            known: refs(&found),
+        });
+    }
+    // Export and the cache commands read one database a root, so there this is the shown alias.
+    let hit: Vec<Found> = found.into_iter().filter(records).collect();
+    match hit.len() {
         1 => Ok(hit),
         _ => Err(RootError::Ambiguous {
             selector: selector.to_owned(),

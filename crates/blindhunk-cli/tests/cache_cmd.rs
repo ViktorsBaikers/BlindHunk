@@ -1146,3 +1146,101 @@ fn unreadable_cache_directory_is_reported_and_blocks_changes() {
         "a refused command changed the cache"
     );
 }
+
+/// A root whose cache database cannot be examined, or is no regular file, may have any alias: none is
+/// selected by one, and its ID is answered with the file that stops it.
+#[test]
+fn an_alias_is_not_selected_while_a_cache_database_cannot_be_examined() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    for (how, why) in [
+        ("directory mode", "Permission denied"),
+        ("symlink", "not a regular file"),
+        ("directory", "not a regular file"),
+    ] {
+        let w = World::new();
+        w.demo("a/app");
+        w.demo("b/app");
+        let ids = w.root_ids();
+        let (first, broken) = (&ids[0], &ids[1]);
+        w.seed(first, &[("old", 0, 10)]);
+        let dir = w.home.join("cache/roots").join(broken);
+        let db = dir.join("cache.sqlite");
+        let aside = w.tmp.path().join("aside.sqlite");
+        let mut behind = db.clone();
+        if how != "directory mode" {
+            fs::rename(&db, &aside).unwrap();
+            behind = aside.clone();
+            if how == "symlink" {
+                symlink(&aside, &db).unwrap();
+            } else {
+                fs::create_dir(&db).unwrap();
+            }
+        }
+        let kept = fs::read(&behind).unwrap();
+        let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+        if how == "directory mode" {
+            mode(0o600);
+            if fs::File::open(&db).is_ok() {
+                std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"NOT-RUN: a directory of mode 600 is still searched (root?)\n",
+                )
+                .unwrap();
+                mode(0o700);
+                continue;
+            }
+        }
+        let mut outs = Vec::new();
+        for selector in ["app", broken] {
+            for command in [&["prune", "--yes"][..], &["repair"], &["stats"], &["prune"]] {
+                let args = [&["cache"], command, &["--root", selector, "--json"]].concat();
+                outs.push((selector, w.run(&args), args.join(" ")));
+            }
+        }
+        // The other root's ID works, and without a selector the broken one is passed over.
+        let by_id = w.run(&["cache", "stats", "--root", first, "--json"]);
+        let all = w.run(&["cache", "stats", "--json"]);
+        mode(0o700);
+        for (selector, out, args) in outs {
+            assert_eq!(out.status.code(), Some(3), "{how} {args}: {out:?}");
+            let e = error_of(&out);
+            assert_eq!(e["code"], "store_error", "{how} {args}: {e}");
+            let message = e["message"].as_str().unwrap();
+            let mut needles = vec![db.to_str().unwrap(), why];
+            if selector == "app" {
+                needles.extend([broken.as_str(), "pass a root ID"]);
+            }
+            for needle in needles {
+                assert!(
+                    message.contains(needle),
+                    "{how} {args}: {needle}: {message}"
+                );
+            }
+        }
+        for out in [by_id, all] {
+            assert_eq!(out.status.code(), Some(0), "{how}: {out:?}");
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["roots"].as_array().unwrap().len(), 1, "{how}: {v}");
+            assert_eq!(v["roots"][0]["root_id"], first.as_str(), "{how}: {v}");
+        }
+        assert_eq!(entry_keys(&w.cache_db(first)), ["old"], "{how}");
+        assert_eq!(fs::read(&behind).unwrap(), kept, "{how}");
+    }
+
+    // A root that has no cache database is unknown here, and its alias stops no other.
+    let w = World::new();
+    w.demo("app");
+    w.demo("solo");
+    let solo = w.root_of("solo");
+    fs::remove_file(w.home.join("cache/roots").join(&solo).join("cache.sqlite")).unwrap();
+    let v = w.json(&["cache", "stats", "--root", "app", "--json"]);
+    assert_eq!(v["roots"].as_array().unwrap().len(), 1, "{v}");
+    for selector in ["solo", &solo] {
+        let out = w.run(&["cache", "stats", "--root", selector, "--json"]);
+        assert_eq!(
+            error_of(&out)["code"],
+            "invalid_argument",
+            "{selector}: {out:?}"
+        );
+    }
+}

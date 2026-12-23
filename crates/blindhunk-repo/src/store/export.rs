@@ -13,6 +13,7 @@ use super::{Location, RootError, StoreError, db_err, discover_in, open_readonly,
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::io::ErrorKind;
 use std::path::Path;
 
 pub const SCHEMA_VERSION: &str = "export.v1";
@@ -36,7 +37,9 @@ pub struct ExportRoot {
 /// the data directory and reads only `history.sqlite` files: the cache directory is never listed or
 /// opened, so a damaged cache cannot block an export. It creates no store files, though a read-only
 /// SQLite open may leave empty `-shm`/`-wal` side files next to a WAL database. A data directory
-/// that is a symlink or lacks the marker is a `store_error`, not an empty archive.
+/// that is a symlink or lacks the marker is a `store_error`, not an empty archive; so is a history
+/// that cannot be examined or is no regular file, and a `roots` or `roots/<ROOT_ID>` entry that is
+/// not a real directory, unless a root ID names another root.
 pub fn export(
     location: &Location,
     selector: Option<&str>,
@@ -45,6 +48,16 @@ pub fn export(
     let discovered = discover_in(location, true, false)?;
     discovered.require_marked()?;
     let mut found = discovered.roots;
+    let by_id = found
+        .iter()
+        .any(|f| selector == Some(f.root.root_id.as_str()));
+    if !by_id && !discovered.hidden.is_empty() {
+        return Err(StoreError::Store(format!(
+            "cannot export: {}, so what it holds would be left out; move it aside, or pass the ID of another root",
+            discovered.hidden.join("; ")
+        ))
+        .into());
+    }
     if let Some(selector) = selector {
         found = select(found, selector)?;
     }
@@ -68,9 +81,18 @@ pub fn export(
     })
 }
 
+/// Nothing only while there is no history: one that cannot be examined, or is no regular file,
+/// fails, so that an archive never leaves runs out without saying so.
 fn read_history(db: &Path, location: &Location) -> Result<(Vec<Value>, Vec<Value>), StoreError> {
     let Some(conn) = open_readonly(db)? else {
-        return Ok(Default::default());
+        return match std::fs::symlink_metadata(db) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(StoreError::io(db, &e)),
+            Ok(_) => Err(StoreError::Store(format!(
+                "{}: not a regular file",
+                db.display()
+            ))),
+        };
     };
     Ok((
         runs(&conn, db, location)?,

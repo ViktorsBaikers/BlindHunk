@@ -189,6 +189,12 @@ fn read_at(dir: &OwnedFd, name: &CStr) -> io::Result<ReadOutcome> {
 /// Reads `rel` (relative, `/`-separated, no `..`) below `root`; a symlink in a parent position or a
 /// missing path is an error.
 pub fn read_file(root: &Path, rel: &str) -> io::Result<ReadOutcome> {
+    let (dir, name) = open_parent(root, rel)?;
+    read_at(&dir, &name)
+}
+
+/// The verified parent directory of `rel` below `root`, and its file name.
+fn open_parent(root: &Path, rel: &str) -> io::Result<(OwnedFd, CString)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, format!("invalid path `{rel}`"));
     let parts: Vec<&str> = rel.split('/').collect();
     let Some((last, parents)) = parts.split_last() else {
@@ -205,7 +211,7 @@ pub fn read_file(root: &Path, rel: &str) -> io::Result<ReadOutcome> {
         let name = CString::new(*part).map_err(|_| invalid())?;
         dir = openat(&dir, &name, libc::O_DIRECTORY)?;
     }
-    read_at(&dir, &CString::new(*last).map_err(|_| invalid())?)
+    Ok((dir, CString::new(*last).map_err(|_| invalid())?))
 }
 
 /// Name as a string; invalid UTF-8 bytes become `\xHH`. Not injective on its own (a valid name may
@@ -226,6 +232,8 @@ fn walk(
     path: &Path,
     prefix: &str,
     depth: usize,
+    // `false`: names only, every file entry is a placeholder.
+    read: bool,
     out: &mut BTreeMap<String, ReadOutcome>,
 ) -> io::Result<()> {
     let mut names = Vec::new();
@@ -258,7 +266,11 @@ fn walk(
         let is_dir =
             lstat_at(dir, &cname).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR);
         if !is_dir {
-            let outcome = read_at(dir, &cname).unwrap_or_else(|_| ReadOutcome::unreadable());
+            let outcome = if read {
+                read_at(dir, &cname).unwrap_or_else(|_| ReadOutcome::unreadable())
+            } else {
+                ReadOutcome::unreadable()
+            };
             out.insert(rel, outcome);
             continue;
         }
@@ -278,7 +290,7 @@ fn walk(
             continue;
         }
         let child = path.join(&name);
-        if walk(&sub, &child, &format!("{rel}/"), depth + 1, out).is_err() {
+        if walk(&sub, &child, &format!("{rel}/"), depth + 1, read, out).is_err() {
             out.insert(rel, ReadOutcome::unreadable());
         }
     }
@@ -291,14 +303,100 @@ fn walk(
 pub fn read_tree(root: &Path) -> io::Result<BTreeMap<String, ReadOutcome>> {
     let dir = open_dir(root)?;
     let mut out = BTreeMap::new();
-    walk(&dir, root, "", 0, &mut out)?;
+    walk(&dir, root, "", 0, true, &mut out)?;
     Ok(out)
+}
+
+/// The bytes of one regular file below `root` and their `file_digest`, both from one no-follow
+/// open. Refuses a symlink, a special file or a directory (`InvalidInput`) and a file above
+/// `MAX_FILE_BYTES` (`FileTooLarge`).
+pub fn read_bytes(root: &Path, rel: &str) -> io::Result<(Vec<u8>, String)> {
+    let (dir, name) = open_parent(root, rel)?;
+    let refused = |kind, what| io::Error::new(kind, format!("`{rel}` {what}"));
+    let special = || refused(io::ErrorKind::InvalidInput, "is not a regular file");
+    let too_large = || refused(io::ErrorKind::FileTooLarge, "is larger than 16 MiB");
+    // lstat first: a symlink, FIFO or device is never opened.
+    if lstat_at(&dir, &name)?.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(special());
+    }
+    // O_NONBLOCK: a file swapped for a FIFO after the lstat must not block the open.
+    let file = File::from(openat(&dir, &name, libc::O_NONBLOCK)?);
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(special());
+    }
+    if opened.len() > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    let digest = file_digest(&bytes);
+    Ok((bytes, digest))
+}
+
+/// The `read_tree` keys of `root`, in the same order, without opening a file.
+pub fn list_names(root: &Path) -> io::Result<Vec<String>> {
+    let dir = open_dir(root)?;
+    let mut out = BTreeMap::new();
+    walk(&dir, root, "", 0, false, &mut out)?;
+    Ok(out.into_keys().collect())
+}
+
+/// What inotify saw, for the tests that observe which files are opened or unlinked.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod inotify {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// The `mask` events on the entries of `dirs` while `run` runs, in order: event bits and name.
+    pub(crate) fn watch(dirs: &[&Path], mask: u32, run: impl FnOnce()) -> Vec<(u32, String)> {
+        // SAFETY: takes no pointer.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `fd` is open and nothing else owns it.
+        let mut events = unsafe { File::from_raw_fd(fd) };
+        for dir in dirs {
+            let name = CString::new(dir.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `name` is NUL-terminated and `fd` is open.
+            let watch = unsafe { libc::inotify_add_watch(fd, name.as_ptr(), mask) };
+            assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+        }
+        run();
+        let (mut out, mut buf) = (Vec::new(), [0; 4096]);
+        loop {
+            let got = match events.read(&mut buf) {
+                Ok(n) => &buf[..n],
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return out,
+                Err(e) => panic!("{e}"),
+            };
+            // `struct inotify_event`: wd, mask, cookie, len (4 bytes each), then `len` bytes.
+            let mut at = 0;
+            while at < got.len() {
+                let word = |i| u32::from_ne_bytes(got[at + i..at + i + 4].try_into().unwrap());
+                let (bits, len) = (word(4), word(12) as usize);
+                assert_eq!(bits & libc::IN_Q_OVERFLOW, 0, "events were lost");
+                let name = got[at + 16..at + 16 + len]
+                    .split(|&b| b == 0)
+                    .next()
+                    .unwrap();
+                out.push((bits, String::from_utf8_lossy(name).into_owned()));
+                at += 16 + len;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
     fn tree_skips_root_git_and_stops_at_nested_repositories() {
@@ -371,5 +469,118 @@ mod tests {
         assert!(read_file(&root, "link/f").is_err());
         assert!(read_file(&root, "gone").is_err());
         assert!(read_file(&root, "../outside/f").is_err());
+    }
+
+    #[test]
+    fn read_bytes_matches_read_file_digest_and_refuses_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("f"), "secret").unwrap();
+        fs::write(root.join("sub/f"), b"a\0b\r\n").unwrap();
+        fs::write(root.join("empty"), "").unwrap();
+        for (rel, want) in [("sub/f", b"a\0b\r\n".as_slice()), ("empty", b"")] {
+            let (bytes, digest) = read_bytes(&root, rel).unwrap();
+            assert_eq!(bytes, want);
+            assert_eq!(
+                digest,
+                read_file(&root, rel).unwrap().content.unwrap().digest
+            );
+        }
+        let kind = |rel: &str| read_bytes(&root, rel).unwrap_err().kind();
+        assert_eq!(kind("gone"), io::ErrorKind::NotFound);
+        assert_eq!(kind("gone/f"), io::ErrorKind::NotFound);
+        assert_eq!(kind("sub"), io::ErrorKind::InvalidInput);
+        symlink(outside.join("f"), root.join("link")).unwrap();
+        symlink("sub/f", root.join("inside")).unwrap();
+        symlink(&outside, root.join("dirlink")).unwrap();
+        assert_eq!(kind("link"), io::ErrorKind::InvalidInput);
+        assert_eq!(kind("inside"), io::ErrorKind::InvalidInput);
+        assert!(read_bytes(&root, "dirlink/f").is_err());
+        for rel in [
+            "",
+            "../outside/f",
+            "/etc/hostname",
+            "sub/../empty",
+            "sub/f\0",
+        ] {
+            assert!(read_bytes(&root, rel).is_err(), "{rel:?}");
+        }
+        let fifo = CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(kind("fifo"), io::ErrorKind::InvalidInput);
+        let big = File::create(root.join("big")).unwrap();
+        big.set_len(MAX_FILE_BYTES).unwrap();
+        assert_eq!(
+            read_bytes(&root, "big").unwrap().0.len() as u64,
+            MAX_FILE_BYTES
+        );
+        big.set_len(MAX_FILE_BYTES + 1).unwrap();
+        assert_eq!(kind("big"), io::ErrorKind::FileTooLarge);
+    }
+
+    /// `IN_OPEN` sees every open; Linux only, so other systems rely on the code.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn list_names_opens_no_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("sub/deeper")).unwrap();
+        for file in ["top", "sub/a", "sub/deeper/b"] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+        let dirs = [root, &root.join("sub"), &root.join("sub/deeper")];
+        let opened = |run: &dyn Fn()| -> Vec<String> {
+            inotify::watch(&dirs, libc::IN_OPEN, run)
+                .into_iter()
+                .filter(|(bits, _)| bits & libc::IN_ISDIR == 0)
+                .map(|(_, name)| name)
+                .collect()
+        };
+        assert_eq!(
+            opened(&|| drop(list_names(root).unwrap())),
+            Vec::<String>::new()
+        );
+        // The watch does see a reader.
+        let mut read = opened(&|| drop(read_tree(root).unwrap()));
+        read.sort();
+        read.dedup();
+        assert_eq!(read, ["a", "b", "top"]);
+    }
+
+    #[test]
+    fn list_names_equals_read_tree_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        fs::create_dir_all(root.join("sub/.git")).unwrap();
+        fs::write(root.join("sub/a.rs"), "x").unwrap();
+        fs::create_dir_all(root.join("plain/empty")).unwrap();
+        fs::write(root.join("plain/b.rs"), "y").unwrap();
+        fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xffname")), "z").unwrap();
+        symlink("plain", root.join("link")).unwrap();
+        let fifo = CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // Listed although unreadable: no file is opened.
+        fs::write(root.join("locked"), "s").unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let names = list_names(root).unwrap();
+        let tree: Vec<String> = read_tree(root).unwrap().into_keys().collect();
+        assert_eq!(names, tree);
+        assert_eq!(
+            names,
+            [
+                "bad\\xffname",
+                "fifo",
+                "link",
+                "locked",
+                "plain/b.rs",
+                "sub"
+            ]
+        );
     }
 }

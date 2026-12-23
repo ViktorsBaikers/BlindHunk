@@ -934,6 +934,7 @@ mod tests {
 
     #[test]
     fn a_refused_result_file_is_named() {
+        crate::runtime::temp_home();
         let work = work_dir().unwrap();
         let link = "ln -s /etc/hostname junit.xml";
         let outcome = invoke(

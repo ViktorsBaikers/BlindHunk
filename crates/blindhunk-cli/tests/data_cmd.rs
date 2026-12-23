@@ -10,6 +10,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use blindhunk_repo::store::setup::{SetupScope, TxnKind};
 use blindhunk_repo::store::{Location, RunManifest, Store};
 use rusqlite::Connection;
 use serde_json::Value;
@@ -1419,6 +1420,1103 @@ fn export_rekeys_policy_and_requirements_identities() {
         assert!(
             !kept.is_empty() && !identities.iter().any(|i| i == kept),
             "{run}"
+        );
+    }
+}
+
+const SETUP_ROOT: &str = "BH-ROOT-0123456789abcdef";
+
+/// Every byte of the store: all files but the `-shm` wal-indexes and the empty `-wal` files that a
+/// preview's read-only open leaves.
+fn store_bytes(home: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut all = files(home);
+    all.retain(|k, v| !k.ends_with("-shm") && !(k.ends_with("-wal") && v.is_empty()));
+    all
+}
+
+/// `args` exits 3 `store_error` with every needle in its message, and every store byte stays.
+fn assert_refused(w: &World, args: &[&str], needles: &[&str]) -> String {
+    let before = store_bytes(&w.home);
+    let out = w.run(args);
+    assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
+    let e = error_of(&out);
+    assert_eq!(e["code"], "store_error", "{args:?}: {e}");
+    let message = e["message"].as_str().unwrap().to_owned();
+    for needle in needles {
+        assert!(message.contains(needle), "{args:?}: {needle}: {message}");
+    }
+    assert_eq!(store_bytes(&w.home), before, "{args:?} changed the store");
+    message
+}
+
+#[test]
+fn purge_removes_setup_database_and_lock() {
+    let w = World::new();
+    let id = SETUP_ROOT;
+    let store = w.store();
+    store
+        .setup(SetupScope::Project(id))
+        .unwrap()
+        .approve(".blindhunk.toml", "d")
+        .unwrap();
+    drop(store.lock(SetupScope::Project(id)).unwrap());
+    let dir = w.home.join("data/roots").join(id);
+
+    // A root that holds only the setup files.
+    let archive = w.out("only-setup.json");
+    w.json(&[
+        "data",
+        "export",
+        "--output",
+        archive.to_str().unwrap(),
+        "--json",
+    ]);
+    let archive: Value = serde_json::from_slice(&fs::read(archive).unwrap()).unwrap();
+    assert_eq!(archive["roots"][0]["root_id"], id);
+    assert_eq!(archive["roots"][0]["runs"], serde_json::json!([]));
+    let stats = w.json(&["cache", "stats", "--json"]);
+    assert_eq!(stats["roots"], serde_json::json!([]), "{stats}");
+
+    let before = files(&w.home);
+    let p = w.json(&["data", "purge", "--root", id, "--json"]);
+    assert_eq!(p["pending"], serde_json::json!([]), "{p}");
+    let size = fs::metadata(dir.join("setup.sqlite")).unwrap().len();
+    assert_eq!(p["roots"][0]["bytes"], size, "{p}");
+    assert_eq!(files(&w.home), before, "a preview changed the store");
+
+    // While an installer holds a lock nothing is deleted.
+    for (scope, args) in [
+        (
+            SetupScope::Project(id),
+            ["data", "purge", "--root", id, "--yes", "--json"].as_slice(),
+        ),
+        (
+            SetupScope::User,
+            &["data", "purge", "--all", "--yes", "--json"],
+        ),
+    ] {
+        let held = store.lock(scope).unwrap();
+        let before = files(&w.home);
+        let out = w.run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert_eq!(error_of(&out)["code"], "store_busy");
+        assert_eq!(files(&w.home), before, "{args:?} deleted while locked");
+        drop(held);
+    }
+
+    let done = w.json(&["data", "purge", "--root", id, "--yes", "--json"]);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    assert!(!dir.exists());
+
+    // `--all` also removes the user scope, and leaves a config directory inside the data dir alone.
+    let app = w.demo("app");
+    let root = w.root_of(&app);
+    store.lock(SetupScope::Project(&root)).unwrap();
+    store.setup(SetupScope::Project(&root)).unwrap();
+    store
+        .setup(SetupScope::User)
+        .unwrap()
+        .approve("p", "d")
+        .unwrap();
+    assert!(w.home.join("data/user/setup.sqlite").is_file());
+    assert!(w.home.join("data/user/install.lock").is_file());
+    let config = w.home.join("data/config");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("config.toml"), "keep").unwrap();
+    let done = w.json(&["data", "purge", "--all", "--yes", "--json"]);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    assert!(!w.home.join("data/user").exists(), "{done}");
+    assert!(!w.home.join("data/roots").exists(), "{done}");
+    assert_eq!(fs::read(config.join("config.toml")).unwrap(), b"keep");
+    let after = w.out("after.json");
+    w.json(&[
+        "data",
+        "export",
+        "--output",
+        after.to_str().unwrap(),
+        "--json",
+    ]);
+    let again = w.json(&["data", "purge", "--all", "--yes", "--json"]);
+    assert_eq!(again["root_count"], 0);
+    assert_eq!(fs::read(config.join("config.toml")).unwrap(), b"keep");
+}
+
+#[test]
+fn purge_refuses_while_an_install_is_pending() {
+    let w = World::new();
+    let pending = w.root_of(&w.demo("app"));
+    let clean = w.root_of(&w.demo("other"));
+    let store = w.store();
+    let db = store.setup(SetupScope::Project(&pending)).unwrap();
+    drop(store.lock(SetupScope::Project(&pending)).unwrap());
+    let txn = db.begin(TxnKind::Install, None, &[]).unwrap();
+    drop(db);
+    let database = w
+        .home
+        .join("data/roots")
+        .join(&pending)
+        .join("setup.sqlite");
+    let database_s = database.to_str().unwrap();
+    let scope = format!("pending in the project scope of {pending}");
+    let needles = [
+        scope.as_str(),
+        database_s,
+        "`blindhunk install repair --yes`",
+        "nothing was deleted",
+    ];
+    let one = [
+        "data",
+        "purge",
+        "--root",
+        pending.as_str(),
+        "--yes",
+        "--json",
+    ];
+    let all = ["data", "purge", "--all", "--yes", "--json"];
+    let before = store_bytes(&w.home);
+    assert_refused(&w, &one, &needles);
+    assert_refused(&w, &all, &needles);
+
+    // The preview lists it and exits 0.
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    assert_eq!(
+        p["pending"],
+        serde_json::json!([{"scope": "project", "root_id": pending, "database": database_s}]),
+    );
+    let text = w.run(&["data", "purge", "--root", &pending]);
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("pending install"), "{text}");
+    assert!(text.contains(database_s), "{text}");
+    assert!(
+        text.contains("run `blindhunk install repair --yes` in that repository first"),
+        "{text}"
+    );
+    assert!(!text.contains("--scope user"), "{text}");
+    assert!(!text.contains("rerun with --yes"), "{text}");
+    assert_eq!(store_bytes(&w.home), before);
+    let p = w.json(&["data", "purge", "--root", &clean, "--json"]);
+    assert_eq!(p["pending"], serde_json::json!([]), "{p}");
+    let text = w.run(&["data", "purge", "--root", &clean]).stdout;
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("rerun with --yes"), "{text}");
+
+    // An intent that is still only in the `-wal` of a killed installer is found, and kept there.
+    let db = store.setup(SetupScope::User).unwrap();
+    db.begin(TxnKind::Update, None, &[]).unwrap();
+    let user = w.home.join("data/user/setup.sqlite");
+    let wal = w.home.join("data/user/setup.sqlite-wal");
+    let (main_bytes, wal_bytes) = (fs::read(&user).unwrap(), fs::read(&wal).unwrap());
+    drop(db);
+    fs::write(&user, &main_bytes).unwrap();
+    fs::write(&wal, &wal_bytes).unwrap();
+    let _ = fs::remove_file(w.home.join("data/user/setup.sqlite-shm"));
+    store
+        .setup(SetupScope::Project(&pending))
+        .unwrap()
+        .abort(&txn)
+        .unwrap();
+    let needles = [
+        "pending in the user scope",
+        user.to_str().unwrap(),
+        "--scope user",
+    ];
+    let message = assert_refused(&w, &all, &needles);
+    assert!(!message.contains(&pending), "{message}");
+    assert!(!fs::read(&wal).unwrap().is_empty());
+
+    // After `abort` the same purge goes through; the clean project scope is not blocked by the user's.
+    let done = w.json(&one);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    let db = store.setup(SetupScope::User).unwrap();
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    assert_eq!(
+        p["pending"],
+        serde_json::json!([{"scope": "user", "database": user.to_str().unwrap()}]),
+    );
+    let text = String::from_utf8(w.run(&["data", "purge", "--all"]).stdout).unwrap();
+    assert!(
+        text.contains("run `blindhunk install repair --scope user --yes` first"),
+        "{text}"
+    );
+    assert!(!text.contains("in that repository"), "{text}");
+    assert!(!text.contains("rerun with --yes"), "{text}");
+    // With both scopes pending the preview names both repairs.
+    let project = store.setup(SetupScope::Project(&clean)).unwrap();
+    let also = project.begin(TxnKind::Install, None, &[]).unwrap();
+    let text = String::from_utf8(w.run(&["data", "purge", "--all"]).stdout).unwrap();
+    assert!(
+        text.contains("run `blindhunk install repair --yes` in that repository and `blindhunk install repair --scope user --yes` first"),
+        "{text}"
+    );
+    assert!(text.ends_with("\nnothing deleted\n"), "{text}");
+    project.abort(&also).unwrap();
+    drop(project);
+    let open = db.pending().unwrap().remove(0);
+    db.abort(&open.id).unwrap();
+    drop(db);
+    let done = w.json(&all);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    assert!(!w.home.join("data").exists());
+
+    // A setup database too damaged to read is purged as before; the preview says why it is unread.
+    w.store();
+    let dir = w.home.join("data/roots").join(SETUP_ROOT);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("setup.sqlite"), [b'x'; 4096]).unwrap();
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    assert_eq!(p["pending"][0]["reason"], "unreadable", "{p}");
+    let text = String::from_utf8(w.run(&["data", "purge", "--all"]).stdout).unwrap();
+    assert!(
+        text.contains("setup database not read (unreadable): project scope"),
+        "{text}"
+    );
+    assert!(!text.contains("pending install"), "{text}");
+    assert!(!text.contains("install repair"), "{text}");
+    assert!(text.contains("rerun with --yes"), "{text}");
+    let done = w.json(&all);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    assert!(!w.home.join("data").exists());
+
+    // A good header over a damaged schema page is too damaged to read as well.
+    let store = w.store();
+    drop(store.setup(SetupScope::Project(SETUP_ROOT)).unwrap());
+    let mut bytes = fs::read(dir.join("setup.sqlite")).unwrap();
+    bytes[100..4096].fill(0xa5);
+    fs::write(dir.join("setup.sqlite"), bytes).unwrap();
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    assert_eq!(p["pending"][0]["reason"], "unreadable", "{p}");
+    let done = w.json(&all);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    assert!(!w.home.join("data").exists());
+
+    // An installer killed before it migrated the new database leaves it empty: nothing is pending.
+    w.store();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("setup.sqlite"), "").unwrap();
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    assert_eq!(p["pending"], serde_json::json!([]), "{p}");
+    let done = w.json(&all);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    assert!(!w.home.join("data").exists());
+
+    // The preview names why it cannot tell.
+    let store = w.store();
+    let writer = store.setup(SetupScope::Project(SETUP_ROOT)).unwrap();
+    writer.approve("p", "d").unwrap();
+    let copy = w.home.join("data/roots").join(&pending);
+    fs::create_dir(&copy).unwrap();
+    for name in ["setup.sqlite", "setup.sqlite-wal"] {
+        fs::copy(dir.join(name), copy.join(name)).unwrap();
+    }
+    drop(writer);
+    Connection::open(dir.join("setup.sqlite"))
+        .unwrap()
+        .pragma_update(None, "user_version", 2)
+        .unwrap();
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    let reasons: BTreeMap<&str, &str> = p["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["root_id"].as_str().unwrap(),
+                s["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        BTreeMap::from([
+            (SETUP_ROOT, "newer_schema"),
+            (pending.as_str(), "wal_without_shm")
+        ]),
+        "{p}"
+    );
+}
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A setup database that cannot be examined is not an absent one: nothing is deleted.
+#[test]
+fn purge_refuses_what_it_cannot_examine() {
+    let w = World::new();
+    w.demo("app");
+    w.demo("other");
+    // The clean root sorts first, so a purge that skipped the closed one would delete it first.
+    let [clean, pending]: [String; 2] = w.root_ids().try_into().unwrap();
+    let store = w.store();
+    for root in [&clean, &pending] {
+        drop(store.setup(SetupScope::Project(root)).unwrap());
+        drop(store.lock(SetupScope::Project(root)).unwrap());
+    }
+    let db = store.setup(SetupScope::Project(&pending)).unwrap();
+    let txn = db.begin(TxnKind::Install, None, &[]).unwrap();
+    drop(db);
+    let dir = w.home.join("data/roots").join(&pending);
+    let database = dir.join("setup.sqlite");
+    let before = store_bytes(&w.home);
+    chmod(&dir, 0o600);
+    if fs::symlink_metadata(&database).is_ok() {
+        chmod(&dir, 0o700);
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"NOT-RUN: a directory without the search bit is still searched (root?)\n",
+        )
+        .unwrap();
+        return;
+    }
+    let preview = w.run(&["data", "purge", "--all", "--json"]);
+    let text = w.run(&["data", "purge", "--all"]);
+    let outs = [
+        ["data", "purge", "--all", "--yes", "--json"].as_slice(),
+        &["data", "purge", "--root", &pending, "--yes", "--json"],
+    ]
+    .map(|args| w.run(args));
+    chmod(&dir, 0o700);
+    assert_eq!(store_bytes(&w.home), before, "something was deleted");
+    for out in &outs {
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let e = error_of(out);
+        assert_eq!(e["code"], "store_error", "{e}");
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains(&pending), "{message}");
+        assert!(message.contains("Permission denied"), "{message}");
+    }
+    assert_eq!(preview.status.code(), Some(0), "{preview:?}");
+    let p: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(
+        p["pending"],
+        serde_json::json!([{"scope": "project", "root_id": pending,
+            "database": database.to_str().unwrap(), "reason": "unreadable"}]),
+    );
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(!text.contains("rerun with --yes"), "{text}");
+    // The same with nothing pending, so that only what cannot be examined stops the purge: the root
+    // that sorts second is closed, and the first one must survive.
+    store
+        .setup(SetupScope::Project(&pending))
+        .unwrap()
+        .abort(&txn)
+        .unwrap();
+    let before = store_bytes(&w.home);
+    chmod(&dir, 0o600);
+    let out = w.run(&["data", "purge", "--all", "--yes", "--json"]);
+    chmod(&dir, 0o700);
+    assert_eq!(store_bytes(&w.home), before, "something was deleted");
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e = error_of(&out);
+    let message = e["message"].as_str().unwrap();
+    assert!(message.contains("Permission denied"), "{message}");
+    assert!(before.keys().any(|k| k.contains(&clean)));
+}
+
+#[test]
+fn purge_all_reports_a_user_directory_that_stays() {
+    let w = World::new();
+    w.demo("app");
+    let store = w.store();
+    drop(store.setup(SetupScope::User).unwrap());
+    drop(store.lock(SetupScope::User).unwrap());
+    let user = w.home.join("data/user");
+    let size = w.json(&["data", "purge", "--all", "--json"])["bytes"]
+        .as_u64()
+        .unwrap();
+    fs::write(user.join("setup.sqlite.bak-v1"), [0; 1000]).unwrap();
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    assert_eq!(p["bytes"], size + 1000, "{p}");
+
+    // Names that only start like the lock file are not the store's.
+    let strays = [".DS_Store", "install.lock.my-notes"];
+    for name in strays {
+        fs::write(user.join(name), "mine").unwrap();
+    }
+    let out = w.run(&["data", "purge", "--all", "--yes", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e = error_of(&out);
+    assert_eq!(e["code"], "store_error", "{e}");
+    let user_s = user.to_str().unwrap();
+    let message = e["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!(
+            "purge incomplete: the user scope directory `{user_s}` still present ("
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains("rerun `blindhunk data purge --all --yes`"),
+        "{message}"
+    );
+    assert_eq!(e["details"]["remaining_roots"], serde_json::json!([]));
+    assert_eq!(e["details"]["remaining_user"], user_s, "{e}");
+    assert!(e["details"]["kept"].to_string().contains(user_s), "{e}");
+    for name in strays {
+        assert_eq!(fs::read(user.join(name)).unwrap(), b"mine", "{name}");
+    }
+    assert!(!user.join("setup.sqlite").exists() && !user.join("install.lock").exists());
+
+    // With the unknown files gone, what is left is an interrupted purge: a rerun finishes it.
+    for name in strays {
+        fs::remove_file(user.join(name)).unwrap();
+    }
+    let done = w.json(&["data", "purge", "--all", "--yes", "--json"]);
+    assert_eq!(done["result"].get("remaining_user"), None, "{done}");
+    assert!(!w.home.join("data").exists(), "{done}");
+
+    // A root and `user/` that both stay are both named.
+    let root = w.root_of(&w.demo("again"));
+    drop(w.store().setup(SetupScope::User).unwrap());
+    fs::write(user.join(strays[0]), "mine").unwrap();
+    fs::write(
+        w.home.join("data/roots").join(&root).join(strays[0]),
+        "mine",
+    )
+    .unwrap();
+    let out = w.run(&["data", "purge", "--all", "--yes", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e = error_of(&out);
+    let message = e["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!(
+            "purge incomplete: root(s) {root} and the user scope directory `{user_s}` still present ("
+        )),
+        "{message}"
+    );
+}
+
+/// Exit 3 `store_error` that names `root` and asks for a root ID.
+fn assert_blind_alias(out: &Output, root: &str) {
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let e = error_of(out);
+    assert_eq!(e["code"], "store_error", "{e}");
+    let message = e["message"].as_str().unwrap();
+    assert!(message.contains(root), "{message}");
+    assert!(message.contains("pass a root ID"), "{message}");
+}
+
+/// While the alias of one root cannot be read, it may be any alias: nothing is selected by one. The
+/// refusal names the file that could not be read, and why.
+#[test]
+fn an_alias_is_not_selected_while_another_cannot_be_read() {
+    for (how, why) in [
+        ("by mode", "unable to open database file"),
+        ("by directory mode", "Permission denied"),
+        ("by symlink", "not a regular file"),
+        ("by damage", "file is not a database"),
+        ("history alone", "file is not a database"),
+    ] {
+        let w = World::new();
+        let broken = w.root_of(&w.demo("a/app"));
+        let other = w.root_of(&w.demo("b/app"));
+        let both = w.run(&["data", "purge", "--root", "app", "--json"]);
+        assert_eq!(error_of(&both)["code"], "ambiguous_root", "{both:?}");
+        // A root with only setup files has no alias, which is not an unread one.
+        drop(w.store().setup(SetupScope::Project(SETUP_ROOT)).unwrap());
+        // Nor is a database that was never migrated.
+        fs::write(w.history_db(SETUP_ROOT), "").unwrap();
+        let cache = w
+            .home
+            .join("cache/roots")
+            .join(&broken)
+            .join("cache.sqlite");
+        let mut dbs = vec![w.history_db(&broken)];
+        if how != "history alone" {
+            dbs.push(cache.clone());
+        }
+        let closed: Vec<PathBuf> = match how {
+            "by mode" => dbs.clone(),
+            "by directory mode" => dbs
+                .iter()
+                .map(|db| db.parent().unwrap().to_owned())
+                .collect(),
+            _ => Vec::new(),
+        };
+        for db in &dbs {
+            match how {
+                "by damage" | "history alone" => fs::write(db, [b'x'; 4096]).unwrap(),
+                "by symlink" => {
+                    let aside = w.out(db.file_name().unwrap().to_str().unwrap());
+                    fs::rename(db, &aside).unwrap();
+                    symlink(&aside, db).unwrap();
+                }
+                _ => {}
+            }
+        }
+        let before = store_bytes(&w.home);
+        let open = if how == "by mode" { 0o600 } else { 0o700 };
+        for path in &closed {
+            chmod(path, if how == "by mode" { 0 } else { 0o600 });
+        }
+        if !closed.is_empty() && fs::File::open(&dbs[0]).is_ok() {
+            std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"NOT-RUN: a closed file or directory still opens (root?)\n",
+            )
+            .unwrap();
+            for path in &closed {
+                chmod(path, open);
+            }
+            continue;
+        }
+        let archive = w.out("alias.json");
+        let mut commands: Vec<Vec<&str>> = vec![
+            vec!["data", "purge", "--root", "app", "--yes", "--json"],
+            vec!["data", "purge", "--root", "app", "--json"],
+            // An alias that no readable root has may be the unread one's.
+            vec!["data", "purge", "--root", "nope", "--yes", "--json"],
+            vec!["data", "export", "--root", "app", "--json", "--output"],
+        ];
+        commands[3].push(archive.to_str().unwrap());
+        // The cache commands read no history.
+        if how != "history alone" {
+            commands.push(vec!["cache", "stats", "--root", "app", "--json"]);
+            commands.push(vec!["cache", "prune", "--root", "app", "--yes", "--json"]);
+            commands.push(vec!["cache", "repair", "--root", "app", "--json"]);
+        }
+        let outs: Vec<Output> = commands.iter().map(|args| w.run(args)).collect();
+        // A root ID that names nothing is no alias: it is answered as before.
+        let unknown = w.run(&[
+            "data",
+            "purge",
+            "--root",
+            "BH-ROOT-0000000000000000",
+            "--json",
+        ]);
+        for path in &closed {
+            chmod(path, open);
+        }
+        assert_eq!(store_bytes(&w.home), before, "{how}: something changed");
+        for (args, out) in commands.iter().zip(&outs) {
+            assert_blind_alias(out, &broken);
+            let message = error_of(out)["message"].as_str().unwrap().to_owned();
+            assert!(message.contains(why), "{how} {args:?}: {message}");
+            let named: &[PathBuf] = match (args[0], args[1]) {
+                ("cache", _) => std::slice::from_ref(&cache),
+                (_, "export") => &dbs[..1],
+                _ => &dbs,
+            };
+            for db in named {
+                assert!(
+                    message.contains(db.to_str().unwrap()),
+                    "{how} {args:?}: {message}"
+                );
+            }
+            // Only a purge asks for the alias of every root.
+            assert_eq!(
+                message.contains(SETUP_ROOT),
+                args[1] == "purge",
+                "{how} {args:?}: {message}"
+            );
+        }
+        assert!(!archive.exists(), "{how}");
+        assert_eq!(
+            error_of(&unknown)["code"],
+            "invalid_argument",
+            "{unknown:?}"
+        );
+        // A root ID works as before, for the readable root and for the unread one.
+        let done = w.json(&["data", "purge", "--root", &other, "--yes", "--json"]);
+        assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+        let done = w.json(&["data", "purge", "--root", &broken, "--yes", "--json"]);
+        assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    }
+}
+
+fn cache_db(w: &World, root: &str) -> PathBuf {
+    w.home.join("cache/roots").join(root).join("cache.sqlite")
+}
+
+fn set_alias(db: &Path, alias: &str) {
+    Connection::open(db)
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'root_alias'",
+            [alias],
+        )
+        .unwrap();
+}
+
+/// `data purge --root <alias>`, previewed and with `--yes`, is refused and every store byte stays.
+fn assert_no_purge_by(w: &World, alias: &str, needles: &[&str]) {
+    let preview = ["data", "purge", "--root", alias, "--json"];
+    let yes = ["data", "purge", "--root", alias, "--yes", "--json"];
+    for args in [&preview[..], &yes] {
+        assert_refused(w, args, needles);
+    }
+}
+
+/// A purge cannot be undone: an alias selects a root only when every other stored root is known to
+/// have another one.
+#[test]
+fn purge_by_alias_needs_every_other_alias_to_be_known() {
+    // The history of the other root records another alias, its cache this one.
+    let w = World::new();
+    let first = w.root_of(&w.demo("a/app"));
+    let second = w.root_of(&w.demo("b/app"));
+    set_alias(&w.history_db(&second), "old");
+    let before = store_bytes(&w.home);
+    for yes in [&["--yes"][..], &[]] {
+        let out = w.run(&[&["data", "purge", "--root", "app", "--json"][..], yes].concat());
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let e = error_of(&out);
+        assert_eq!(e["code"], "ambiguous_root", "{e}");
+        let mut both = [first.clone(), second.clone()];
+        both.sort();
+        assert_eq!(e["details"]["root_ids"], serde_json::json!(both), "{e}");
+    }
+    assert_eq!(store_bytes(&w.home), before);
+    // It is selected and shown by the history's alias, and an export reads no cache.
+    let p = w.json(&["data", "purge", "--root", &second, "--json"]);
+    assert_eq!(p["roots"][0]["root_alias"], "old", "{p}");
+    let archive = w.out("a.json");
+    let export = w.json(&[
+        "data",
+        "export",
+        "--root",
+        "app",
+        "--json",
+        "--output",
+        archive.to_str().unwrap(),
+    ]);
+    assert_eq!(export["roots"], 1, "{export}");
+
+    // The other root has only setup files.
+    let w = World::new();
+    w.demo("a/app");
+    drop(w.store().setup(SetupScope::Project(SETUP_ROOT)).unwrap());
+    assert_no_purge_by(
+        &w,
+        "app",
+        &[SETUP_ROOT, "no recorded alias", "pass a root ID"],
+    );
+
+    // The history of the other root is empty, and it has no cache.
+    let w = World::new();
+    w.demo("a/app");
+    let second = w.root_of(&w.demo("b/app"));
+    fs::write(w.history_db(&second), "").unwrap();
+    fs::remove_file(cache_db(&w, &second)).unwrap();
+    assert_no_purge_by(&w, "app", &[&second, "no recorded alias"]);
+
+    // The other root's directories, or one of them, are symlinks, or its entry is a file.
+    for bases in [&["data", "cache"][..], &["data"], &["cache"]] {
+        let w = World::new();
+        w.demo("a/app");
+        let second = w.root_of(&w.demo("b/app"));
+        set_alias(&w.history_db(&second), "other");
+        set_alias(&cache_db(&w, &second), "other");
+        for base in bases {
+            let dir = w.home.join(base).join("roots").join(&second);
+            let aside = w.out(&format!("aside-{base}"));
+            fs::rename(&dir, &aside).unwrap();
+            symlink(&aside, &dir).unwrap();
+        }
+        let dir = w.home.join(bases[0]).join("roots").join(&second);
+        assert_no_purge_by(
+            &w,
+            "app",
+            &[dir.to_str().unwrap(), "is not a real directory"],
+        );
+    }
+    let w = World::new();
+    w.demo("a/app");
+    let entry = w.home.join("data/roots").join(SETUP_ROOT);
+    fs::write(&entry, "a file").unwrap();
+    assert_no_purge_by(
+        &w,
+        "app",
+        &[entry.to_str().unwrap(), "is not a real directory"],
+    );
+
+    // `roots/` itself hides every root below it.
+    let w = World::new();
+    w.demo("a/app");
+    let roots = w.home.join("data/roots");
+    fs::rename(&roots, w.out("aside")).unwrap();
+    symlink(w.out("aside"), &roots).unwrap();
+    assert_no_purge_by(
+        &w,
+        "app",
+        &[roots.to_str().unwrap(), "is not a real directory"],
+    );
+
+    // A purge of the other root stopped after its first unlink: its cache still records the alias,
+    // and without one nothing does.
+    let w = World::new();
+    w.demo("a/app");
+    let second = w.root_of(&w.demo("b/app"));
+    drop(w.store().setup(SetupScope::Project(&second)).unwrap());
+    fs::remove_file(w.history_db(&second)).unwrap();
+    let before = store_bytes(&w.home);
+    let out = w.run(&["data", "purge", "--root", "app", "--yes", "--json"]);
+    assert_eq!(error_of(&out)["code"], "ambiguous_root", "{out:?}");
+    assert_eq!(store_bytes(&w.home), before);
+    fs::remove_file(cache_db(&w, &second)).unwrap();
+    assert_no_purge_by(&w, "app", &[&second, "no recorded alias"]);
+
+    // The rerun of a stopped purge by its alias: a root ID finishes it.
+    let w = World::new();
+    let root = w.root_of(&w.demo("solo"));
+    drop(w.store().setup(SetupScope::Project(&root)).unwrap());
+    fs::remove_file(w.history_db(&root)).unwrap();
+    fs::remove_file(cache_db(&w, &root)).unwrap();
+    assert_no_purge_by(&w, "solo", &[&root, "no recorded alias", "pass a root ID"]);
+    let done = w.json(&["data", "purge", "--root", &root, "--yes", "--json"]);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    assert!(!w.home.join("data/roots").join(&root).exists());
+}
+
+/// An unread cache behind a history that gives the alias: an export reads no cache, and the root
+/// itself still goes by its alias. Another root's unread cache may record any alias.
+#[test]
+fn a_cache_alone_unread_behind_a_known_alias() {
+    let w = World::new();
+    let first = w.root_of(&w.demo("app"));
+    let second = w.root_of(&w.demo("solo"));
+    fs::write(cache_db(&w, &second), [b'x'; 4096]).unwrap();
+    let archive = w.out("a.json");
+    for alias in ["app", "solo"] {
+        let _ = fs::remove_file(&archive);
+        let export = w.json(&[
+            "data",
+            "export",
+            "--root",
+            alias,
+            "--json",
+            "--output",
+            archive.to_str().unwrap(),
+        ]);
+        assert_eq!(export["roots"], 1, "{export}");
+    }
+    let cache = cache_db(&w, &second);
+    assert_no_purge_by(&w, "app", &[&second, cache.to_str().unwrap()]);
+    let done = w.json(&["data", "purge", "--root", "solo", "--yes", "--json"]);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    assert!(!w.home.join("data/roots").join(&second).exists());
+    assert!(w.history_db(&first).is_file());
+}
+
+/// A directory named like a root ID gives its root such an alias.
+#[test]
+fn an_alias_like_a_root_id_is_not_selected_while_another_cannot_be_read() {
+    const ALIAS: &str = "BH-ROOT-1111111111111111";
+    let w = World::new();
+    w.demo(ALIAS);
+    let second = w.root_of(&w.demo("app"));
+    fs::write(w.history_db(&second), [b'x'; 4096]).unwrap();
+    fs::write(cache_db(&w, &second), [b'x'; 4096]).unwrap();
+    assert_no_purge_by(&w, ALIAS, &[&second, "pass a root ID"]);
+    let archive = w.out("a.json");
+    assert_refused(
+        &w,
+        &[
+            "data",
+            "export",
+            "--root",
+            ALIAS,
+            "--json",
+            "--output",
+            archive.to_str().unwrap(),
+        ],
+        &[&second, "pass a root ID"],
+    );
+}
+
+/// An archive never leaves a root's runs out without saying so: only an absent history is none.
+#[test]
+fn export_refuses_a_history_it_cannot_read() {
+    let w = World::new();
+    let first = w.root_of(&w.demo("app"));
+    let second = w.root_of(&w.demo("solo"));
+    drop(w.store().setup(SetupScope::Project(SETUP_ROOT)).unwrap());
+    let archive = w.out("a.json");
+    let output = archive.to_str().unwrap();
+    let export = ["data", "export", "--json", "--output", output];
+    w.json(&export);
+    let all: Value = serde_json::from_slice(&fs::read(&archive).unwrap()).unwrap();
+    let setup = all["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["root_id"] == SETUP_ROOT)
+        .unwrap();
+    assert_eq!(setup["runs"], serde_json::json!([]), "{all}");
+    fs::remove_file(&archive).unwrap();
+    // Nothing named like the archive, a temporary file included.
+    let none_left = |what: &str| {
+        let left: Vec<String> = fs::read_dir(archive.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("a.json"))
+            .collect();
+        assert_eq!(left, Vec::<String>::new(), "{what}");
+    };
+
+    let history = w.history_db(&first);
+    let dir = history.parent().unwrap();
+    let before = store_bytes(&w.home);
+    chmod(dir, 0o600);
+    if fs::File::open(&history).is_ok() {
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"NOT-RUN: a directory of mode 600 is still searched (root?)\n",
+        )
+        .unwrap();
+        chmod(dir, 0o700);
+    } else {
+        let outs = [
+            w.run(&export),
+            w.run(&[&export[..], &["--root", &first]].concat()),
+        ];
+        chmod(dir, 0o700);
+        for out in &outs {
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
+            let e = error_of(out);
+            assert_eq!(e["code"], "store_error", "{e}");
+            let message = e["message"].as_str().unwrap();
+            assert!(message.contains(history.to_str().unwrap()), "{message}");
+        }
+        assert_eq!(store_bytes(&w.home), before);
+        none_left("by mode");
+    }
+
+    let aside = w.out("aside.sqlite");
+    fs::rename(&history, &aside).unwrap();
+    symlink(&aside, &history).unwrap();
+    let needles = [history.to_str().unwrap(), "not a regular file"];
+    assert_refused(&w, &export, &needles);
+    assert_refused(&w, &[&export[..], &["--root", &first]].concat(), &needles);
+    none_left("by symlink");
+    let one = w.json(&[&export[..], &["--root", &second]].concat());
+    assert_eq!(one["roots"], 1, "{one}");
+}
+
+/// A `roots` entry that is not a real directory is never entered: an archive of every root, or of one
+/// by its alias, would leave what it holds out. Only the ID of a real root names one without it.
+#[test]
+fn export_refuses_a_roots_entry_that_is_not_a_real_directory() {
+    for how in ["a symlinked root", "a file", "symlinked roots"] {
+        let w = World::new();
+        let first = w.root_of(&w.demo("app"));
+        let second = w.root_of(&w.demo("solo"));
+        let roots = w.home.join("data/roots");
+        let entry = match how {
+            "a file" => roots.join(SETUP_ROOT),
+            "a symlinked root" => roots.join(&second),
+            _ => roots.clone(),
+        };
+        if how == "a file" {
+            fs::write(&entry, "a file").unwrap();
+        } else {
+            fs::rename(&entry, w.out("aside")).unwrap();
+            symlink(w.out("aside"), &entry).unwrap();
+        }
+        let archive = w.out("a.json");
+        let output = archive.to_str().unwrap();
+        let export = ["data", "export", "--json", "--output", output];
+        let needles = [entry.to_str().unwrap(), "is not a real directory"];
+        let mut selectors = vec![None, Some("app"), Some("nope")];
+        match how {
+            "a symlinked root" => selectors.push(Some(&second)),
+            "symlinked roots" => selectors.push(Some(&first)),
+            _ => {}
+        }
+        for selector in selectors {
+            let root = selector.map(|s| ["--root", s]);
+            let args = [&export[..], root.as_ref().map_or(&[][..], |r| &r[..])].concat();
+            assert_refused(&w, &args, &needles);
+            assert!(!archive.exists(), "{how} {selector:?}");
+        }
+        if how != "symlinked roots" {
+            let one = w.json(&[&export[..], &["--root", &first]].concat());
+            assert_eq!(
+                (&one["roots"], &one["runs"]),
+                (&1.into(), &1.into()),
+                "{one}"
+            );
+        }
+    }
+}
+
+/// What lies behind a link is never entered: a purge of that one root would leave it there and report
+/// the root gone.
+#[test]
+fn a_root_purge_refuses_while_its_own_directory_is_not_a_real_one() {
+    for (how, halves) in [
+        ("the data half", &["data"][..]),
+        ("the cache half", &["cache"][..]),
+        ("both halves", &["data", "cache"][..]),
+        ("a file", &["data"][..]),
+        ("linked roots", &["data"][..]),
+    ] {
+        let w = World::new();
+        let root = w.root_of(&w.demo("app"));
+        let other = w.root_of(&w.demo("solo"));
+        let aside = w.out("aside");
+        fs::create_dir(&aside).unwrap();
+        let mut named = Vec::new();
+        for half in halves {
+            let mut entry = w.home.join(half).join("roots");
+            if how != "linked roots" {
+                entry.push(&root);
+            }
+            let behind = aside.join(half);
+            fs::rename(&entry, &behind).unwrap();
+            if how == "a file" {
+                fs::write(&entry, "a file").unwrap();
+            } else {
+                symlink(&behind, &entry).unwrap();
+            }
+            named.push(entry);
+        }
+        let kept = files(&aside);
+        let needles = [named[0].to_str().unwrap(), "is not a real directory"];
+        let purge = ["data", "purge", "--json", "--root"];
+        let mut refused = vec![root.as_str()];
+        // A linked `roots` would hold any root.
+        if how == "linked roots" {
+            refused.push(&other);
+        }
+        for id in refused {
+            for yes in [&[][..], &["--yes"]] {
+                assert_refused(&w, &[&purge[..], &[id], yes].concat(), &needles);
+            }
+        }
+        if how != "linked roots" {
+            let out = w.json(&[&purge[..], &[&other, "--yes"]].concat());
+            assert_eq!(out["applied"], true, "{how}: {out}");
+        }
+        assert_eq!(files(&aside), kept, "{how}");
+        for entry in named {
+            assert!(fs::symlink_metadata(&entry).is_ok(), "{how}: {entry:?}");
+        }
+    }
+}
+
+/// The store lies below a symlinked directory: it reads and purges like any other.
+#[test]
+fn purge_follows_a_symlinked_parent_of_the_store() {
+    let mut w = World::new();
+    let real = w.out("real");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, w.out("link")).unwrap();
+    w.home = w.out("link").join("home");
+    let root = w.root_of(&w.demo("app"));
+    drop(w.store().setup(SetupScope::Project(&root)).unwrap());
+    let p = w.json(&["data", "purge", "--root", "app", "--json"]);
+    assert_eq!(p["roots"][0]["runs"], 1, "{p}");
+    assert_eq!(p["roots"][0]["root_alias"], "app", "{p}");
+    assert!(p["roots"][0]["cache_entries"].as_u64().unwrap() > 0, "{p}");
+    assert_eq!(p["pending"], serde_json::json!([]), "{p}");
+    let archive = w.out("linked.json");
+    w.json(&[
+        "data",
+        "export",
+        "--output",
+        archive.to_str().unwrap(),
+        "--json",
+    ]);
+    let archive: Value = serde_json::from_slice(&fs::read(archive).unwrap()).unwrap();
+    assert_eq!(archive["roots"][0]["runs"].as_array().unwrap().len(), 1);
+    let done = w.json(&["data", "purge", "--root", "app", "--yes", "--json"]);
+    assert_eq!(done["result"]["remaining_roots"], serde_json::json!([]));
+    assert!(!real.join("home/data/roots").join(&root).exists());
+}
+
+/// A database that may not be read, or not written, stops `--yes`: SQLite would open a read-only one
+/// without a write lock. So does a lock file, and the preview offers no deletion of either; those of
+/// the user scope stop only `--all`.
+#[test]
+fn the_preview_offers_no_deletion_while_a_database_or_lock_file_is_not_permitted() {
+    for (name, damaged, mode) in [
+        ("setup.sqlite", false, 0),
+        ("setup.sqlite", true, 0),
+        ("setup.sqlite", false, 0o400),
+        ("setup.sqlite", true, 0o400),
+        ("history.sqlite", false, 0o400),
+        ("history.sqlite", true, 0o400),
+        ("history.sqlite", false, 0),
+        ("cache.sqlite", false, 0o400),
+        ("cache.sqlite", true, 0o400),
+        ("cache.sqlite", false, 0),
+        ("install.lock", false, 0o400),
+        ("history.sqlite", false, 0o200),
+        ("user/setup.sqlite", false, 0),
+        ("user/install.lock", false, 0o400),
+    ] {
+        let case = format!("{name} damaged={damaged} mode={mode:o}");
+        let w = World::new();
+        let root = w.root_of(&w.demo("app"));
+        let other = w.root_of(&w.demo("other"));
+        drop(w.store().setup(SetupScope::Project(&root)).unwrap());
+        drop(w.store().lock(SetupScope::Project(&root)).unwrap());
+        drop(w.store().setup(SetupScope::User).unwrap());
+        drop(w.store().lock(SetupScope::User).unwrap());
+        let user = name.starts_with("user/");
+        let database = match name {
+            _ if user => w.home.join("data").join(name),
+            "cache.sqlite" => w.home.join("cache/roots").join(&root).join(name),
+            _ => w.home.join("data/roots").join(&root).join(name),
+        };
+        if damaged {
+            fs::write(&database, [b'x'; 4096]).unwrap();
+        }
+        let before = store_bytes(&w.home);
+        chmod(&database, mode);
+        if fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&database)
+            .is_ok()
+        {
+            std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"NOT-RUN: a file without read and write permission still opens (root?)\n",
+            )
+            .unwrap();
+            return;
+        }
+        let preview = w.run(&["data", "purge", "--all"]);
+        let one = w.run(&["data", "purge", "--root", &root]);
+        // A root that is not selected keeps its offer.
+        let elsewhere = w.run(&["data", "purge", "--root", &other]);
+        let out = w.run(&["data", "purge", "--all", "--yes", "--json"]);
+        if database.exists() {
+            chmod(&database, 0o600);
+        }
+        assert_eq!(out.status.code(), Some(3), "{case}: {out:?}");
+        let e = error_of(&out);
+        assert_eq!(e["code"], "store_error", "{case}: {e}");
+        let message = e["message"].as_str().unwrap();
+        assert!(
+            message.contains(database.to_str().unwrap()),
+            "{case}: {message}"
+        );
+        assert_eq!(
+            store_bytes(&w.home),
+            before,
+            "{case}: something was deleted"
+        );
+        assert_eq!(preview.status.code(), Some(0), "{case}: {preview:?}");
+        let text = String::from_utf8(preview.stdout).unwrap();
+        if name.ends_with("setup.sqlite") && (damaged || mode == 0) {
+            assert!(
+                text.contains("setup database not read (unreadable)"),
+                "{case}: {text}"
+            );
+        }
+        let one = String::from_utf8(one.stdout).unwrap();
+        assert!(!text.contains("rerun with --yes"), "{case}: {text}");
+        assert!(text.ends_with("\nnothing deleted\n"), "{case}: {text}");
+        assert_eq!(one.contains("rerun with --yes"), user, "{case}: {one}");
+        let elsewhere = String::from_utf8(elsewhere.stdout).unwrap();
+        assert!(
+            elsewhere.contains("rerun with --yes"),
+            "{case}: {elsewhere}"
         );
     }
 }

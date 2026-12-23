@@ -1,0 +1,582 @@
+//! The read-only store open (REQ-023, DEC-014): it never creates, chmods, migrates or deletes
+//! anything, also when a writer comes or goes while it reads.
+
+use super::setup::{DB, LOCK, SetupScope, SetupView, USER_DIR};
+use super::{
+    Location, MARKER, StoreError, Unmarked, below_real_parent, leftover_dirs, list_roots, marked,
+    unmarked_reason,
+};
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
+use std::ffi::{CStr, OsStr, c_char, c_int};
+use std::fmt::Write as _;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::time::Duration;
+
+const VFS_NAME: &str = "blindhunk-readonly";
+const VFS_CNAME: &CStr = c"blindhunk-readonly";
+
+/// What reading one database without changing it gave. `Open` holds what was read, never a
+/// connection: nothing is queried after the last check.
+#[derive(Debug)]
+pub enum DbState<T = ()> {
+    Absent,
+    Newer {
+        found: u32,
+        latest: u32,
+    },
+    /// `wal_without_shm`, `store_changed` or `unreadable`.
+    Unverified {
+        reason: &'static str,
+    },
+    Open(T),
+}
+
+/// One path `ReadOnlyStore::files` lists, with its permission bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreFile {
+    pub path: PathBuf,
+    pub mode: u32,
+    pub dir: bool,
+}
+
+#[derive(Debug)]
+pub struct ReadOnlyStore {
+    location: Location,
+}
+
+impl ReadOnlyStore {
+    /// An absent location reads as empty; one that cannot be examined is an error.
+    pub fn open(location: &Location) -> Result<Self, StoreError> {
+        for dir in [&location.data, &location.cache] {
+            match std::fs::symlink_metadata(dir) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(StoreError::io(dir, &e)),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            location: location.clone(),
+        })
+    }
+
+    /// Whether the data or the cache directory is a marked store.
+    pub fn exists(&self) -> bool {
+        marked(&self.location.data) || marked(&self.location.cache)
+    }
+
+    /// The store directories that are never entered, and why. What a purge leaves behind, or holds
+    /// only the journal and a config directory, is not one of them.
+    pub fn unmarked(&self) -> Vec<Unmarked> {
+        [(&self.location.data, true), (&self.location.cache, false)]
+            .into_iter()
+            .filter(|(dir, _)| {
+                !matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == ErrorKind::NotFound)
+            })
+            .filter_map(|(dir, data)| {
+                let reason = unmarked_reason(dir)?;
+                leftover_dirs(dir, data).is_none().then(|| Unmarked {
+                    path: dir.to_string_lossy().into_owned(),
+                    reason,
+                })
+            })
+            .collect()
+    }
+
+    /// The store's own directories and files (DEC-024): never a symlink, never anything below
+    /// `<cache>/deps` or `<data>/journal`, nothing of an unmarked store directory.
+    pub fn files(&self) -> Result<Vec<StoreFile>, StoreError> {
+        let mut out = Vec::new();
+        let data: &[&str] = &["history.sqlite", DB, LOCK];
+        for (base, names, is_data) in [
+            (&self.location.data, data, true),
+            (&self.location.cache, &["cache.sqlite"][..], false),
+        ] {
+            if !marked(base) {
+                continue;
+            }
+            push(&mut out, base, true)?;
+            push(&mut out, &base.join(MARKER), false)?;
+            if push(&mut out, &base.join("roots"), true)? {
+                for (_, dir) in list_roots(base)? {
+                    push(&mut out, &dir, true)?;
+                    push_named(&mut out, &dir, names)?;
+                }
+            }
+            if is_data {
+                push(&mut out, &base.join("key"), false)?;
+                let user = base.join(USER_DIR);
+                if push(&mut out, &user, true)? {
+                    push_named(&mut out, &user, &[DB, LOCK])?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs `query` on the database at `path`, whose newest known schema is `latest`, opened by the
+    /// DEC-014 rule. Its value is given only when the sidecars and the file are still the ones it
+    /// was read from, else `store_changed`; a query that fails reads `unreadable`, and may have run
+    /// again before that.
+    pub fn db<T>(
+        &self,
+        path: &Path,
+        latest: u32,
+        mut query: impl FnMut(&Connection) -> rusqlite::Result<T>,
+    ) -> DbState<T> {
+        probe(path, latest, || (), |conn, _| query(conn)).state
+    }
+
+    /// `None` while the scope has no setup database in a marked store.
+    pub fn setup(&self, scope: SetupScope<'_>) -> Option<SetupView> {
+        if !marked(&self.location.data) {
+            return None;
+        }
+        let dir = scope.dir(&self.location.data)?;
+        let path = dir.join(DB);
+        for (p, must_be_dir) in [(dir.parent()?, true), (&dir, true), (&path, false)] {
+            match std::fs::symlink_metadata(p) {
+                Ok(m) if !must_be_dir || m.is_dir() => {}
+                Ok(_) => return None,
+                Err(e) if e.kind() == ErrorKind::NotFound => return None,
+                // Not examined is not absent: every query of the view says why it fails.
+                Err(_) => break,
+            }
+        }
+        Some(SetupView { path })
+    }
+}
+
+/// Adds `path` when it is a directory (`dir`) or a regular file, and says whether it was.
+fn push(out: &mut Vec<StoreFile>, path: &Path, dir: bool) -> Result<bool, StoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if (dir && m.is_dir()) || (!dir && m.is_file()) => {
+            out.push(StoreFile {
+                path: path.to_owned(),
+                mode: m.mode() & 0o7777,
+                dir,
+            });
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StoreError::io(path, &e)),
+    }
+}
+
+/// Whether `name` is the store file `known`: a database with its sidecars and backups, or the lock
+/// file alone.
+pub(super) fn is_store_name(name: &OsStr, known: &str) -> bool {
+    if known == LOCK {
+        name == known
+    } else {
+        name.as_bytes().starts_with(known.as_bytes())
+    }
+}
+
+/// The regular files of `dir` that are one of the store files `known`.
+fn push_named(out: &mut Vec<StoreFile>, dir: &Path, known: &[&str]) -> Result<(), StoreError> {
+    let failed = |e| StoreError::io(dir, &e);
+    for entry in std::fs::read_dir(dir).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        if known.iter().any(|k| is_store_name(&name, k)) {
+            push(out, &entry.path(), false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Which file a database was, and which were its sidecars.
+#[derive(PartialEq, Eq)]
+struct Files {
+    wal: Option<(u64, u64)>,
+    shm: Option<(u64, u64)>,
+    main: (u64, u64),
+    /// Length and modification time, when nothing may write the file while it is read.
+    content: Option<(u64, i64, i64)>,
+}
+
+/// `None` when there is no database. The error says why the database or a sidecar is not a regular
+/// file that can be examined.
+fn examine(path: &Path) -> Result<Option<Files>, String> {
+    let lstat = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_file() => Ok(Some(m)),
+        Ok(_) => Err(format!("{} is not a regular file", p.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    };
+    let sidecar = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        lstat(Path::new(&name)).map(|m| m.map(|m| (m.dev(), m.ino())))
+    };
+    let Some(main) = lstat(path)? else {
+        return Ok(None);
+    };
+    let (wal, shm) = (sidecar("-wal")?, sidecar("-shm")?);
+    Ok(Some(Files {
+        wal,
+        shm,
+        main: (main.dev(), main.ino()),
+        // With both sidecars a writer may checkpoint into the file under the reader's snapshot.
+        content: (wal.is_none() || shm.is_none())
+            .then(|| (main.len(), main.mtime(), main.mtime_nsec())),
+    }))
+}
+
+pub(super) struct Probe<T> {
+    pub state: DbState<T>,
+    /// What failed, when `state` is `unreadable`.
+    pub cause: Option<StoreError>,
+    /// SQLite gives this failure also while another process opens or closes the database.
+    pub passing: bool,
+}
+
+/// How often a database is looked at while its failure may be a passing one.
+const LOOKS: u32 = 3;
+
+struct Failed {
+    cause: StoreError,
+    passing: bool,
+}
+
+impl From<rusqlite::Error> for Failed {
+    fn from(e: rusqlite::Error) -> Self {
+        Self {
+            passing: matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::ReadOnly | ErrorCode::CannotOpen)
+            ),
+            cause: e.into(),
+        }
+    }
+}
+
+impl From<StoreError> for Failed {
+    fn from(cause: StoreError) -> Self {
+        Self {
+            cause,
+            passing: false,
+        }
+    }
+}
+
+/// Reads the database: `query` gets the connection and the `user_version`. `before_open` runs once,
+/// between the look and the open, for tests. A passing failure is looked at again, `LOOKS` times in
+/// all.
+pub(super) fn probe<T>(
+    path: &Path,
+    latest: u32,
+    before_open: impl FnOnce(),
+    mut query: impl FnMut(&Connection, u32) -> rusqlite::Result<T>,
+) -> Probe<T> {
+    let mut before_open = Some(before_open);
+    let mut looks = 1;
+    loop {
+        let once = || {
+            if let Some(run) = before_open.take() {
+                run();
+            }
+        };
+        let seen = probe_once(path, latest, once, &mut query);
+        if !seen.passing || looks == LOOKS {
+            return seen;
+        }
+        looks += 1;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn probe_once<T>(
+    path: &Path,
+    latest: u32,
+    before_open: impl FnOnce(),
+    query: &mut impl FnMut(&Connection, u32) -> rusqlite::Result<T>,
+) -> Probe<T> {
+    let done = |state| Probe {
+        state,
+        cause: None,
+        passing: false,
+    };
+    let unverified = |reason| done(DbState::Unverified { reason });
+    let unreadable = |failed: Failed| Probe {
+        state: DbState::Unverified {
+            reason: "unreadable",
+        },
+        cause: Some(failed.cause),
+        passing: failed.passing,
+    };
+    let seen = match examine(path) {
+        Ok(Some(seen)) => seen,
+        Ok(None) => return done(DbState::Absent),
+        Err(cause) => return unreadable(StoreError::Store(cause).into()),
+    };
+    if seen.wal.is_some() && seen.shm.is_none() {
+        return unverified("wal_without_shm");
+    }
+    before_open();
+    // The connection stays open until the check: no writer can remove a sidecar it holds.
+    let read = connect(path, seen.wal.is_some()).and_then(|(conn, found)| {
+        let state = if found > latest {
+            DbState::Newer { found, latest }
+        } else {
+            DbState::Open(query(&conn, found)?)
+        };
+        Ok((state, conn))
+    });
+    if !matches!(examine(path), Ok(Some(now)) if now == seen) {
+        return unverified("store_changed");
+    }
+    match read {
+        Ok((state, _conn)) => done(state),
+        Err(failed) => unreadable(failed),
+    }
+}
+
+/// `live`: both sidecars are there, so the `-wal` is read (`mode=ro`); else the file alone, as it is
+/// (`immutable=1`). `readonly_shm=1` and the VFS keep SQLite from creating a `-wal` or `-shm` that a
+/// closing writer has just removed.
+fn connect(path: &Path, live: bool) -> Result<(Connection, u32), Failed> {
+    static REGISTERED: OnceLock<c_int> = OnceLock::new();
+    let failed = |what: &str| StoreError::Store(what.to_owned());
+    if *REGISTERED.get_or_init(register_vfs) != ffi::SQLITE_OK {
+        return Err(failed("cannot register the read-only VFS").into());
+    }
+    let path = below_real_parent(path).map_err(|e| failed(&e.to_string()))?;
+    let mut uri = String::from("file:");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) {
+            uri.push(char::from(b));
+        } else {
+            // Writing into a `String` cannot fail.
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri.push_str(if live {
+        "?mode=ro&readonly_shm=1"
+    } else {
+        "?immutable=1"
+    });
+    let conn = Connection::open_with_flags_and_vfs(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        VFS_NAME,
+    )?;
+    let version = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // Parses the schema, so a damaged one is reported now.
+    conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+        r.get::<_, i64>(0)
+    })?;
+    Ok((conn, version))
+}
+
+static BASE_VFS: AtomicPtr<ffi::sqlite3_vfs> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Registers the default VFS again under `VFS_NAME`, unable to create or delete a named file.
+fn register_vfs() -> c_int {
+    // SAFETY: a null name asks for the default VFS; the call initializes SQLite itself.
+    let base = unsafe { ffi::sqlite3_vfs_find(std::ptr::null()) };
+    if base.is_null() {
+        return ffi::SQLITE_ERROR;
+    }
+    BASE_VFS.store(base, Ordering::Release);
+    // SAFETY: `base` is a registered VFS, which SQLite never frees; the copy is a plain struct.
+    let mut vfs = unsafe { std::ptr::read(base) };
+    vfs.zName = VFS_CNAME.as_ptr();
+    vfs.pNext = std::ptr::null_mut();
+    vfs.xOpen = Some(open_existing);
+    vfs.xDelete = Some(refuse_delete);
+    // SAFETY: the VFS is leaked, so it outlives every connection; 0 keeps the default VFS.
+    unsafe { ffi::sqlite3_vfs_register(Box::leak(Box::new(vfs)), 0) }
+}
+
+/// `xOpen` of the base VFS without `SQLITE_OPEN_CREATE`, except for unnamed temporary files.
+unsafe extern "C" fn open_existing(
+    _vfs: *mut ffi::sqlite3_vfs,
+    name: ffi::sqlite3_filename,
+    file: *mut ffi::sqlite3_file,
+    mut flags: c_int,
+    out_flags: *mut c_int,
+) -> c_int {
+    if !name.is_null() {
+        flags &= !ffi::SQLITE_OPEN_CREATE;
+    }
+    let base = BASE_VFS.load(Ordering::Acquire);
+    // SAFETY: `register_vfs` stored the registered base VFS before this function could be called.
+    match unsafe { (*base).xOpen } {
+        // SAFETY: the arguments are SQLite's own, and `file` has the base VFS's `szOsFile` bytes.
+        Some(open) => unsafe { open(base, name, file, flags, out_flags) },
+        None => ffi::SQLITE_CANTOPEN,
+    }
+}
+
+/// SQLite deletes the `-wal` of an empty database even on a read-only connection.
+unsafe extern "C" fn refuse_delete(
+    _vfs: *mut ffi::sqlite3_vfs,
+    _name: *const c_char,
+    _sync_dir: c_int,
+) -> c_int {
+    ffi::SQLITE_IOERR_DELETE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut all: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn look(path: &Path, before_open: impl FnOnce()) -> Probe<()> {
+        probe(path, 1, before_open, |_, _| Ok(()))
+    }
+
+    fn writer(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS t (x)")
+            .unwrap();
+        conn
+    }
+
+    fn changed<T: std::fmt::Debug>(state: DbState<T>) {
+        assert!(
+            matches!(
+                state,
+                DbState::Unverified {
+                    reason: "store_changed"
+                }
+            ),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn a_value_read_while_a_writer_came_is_not_given_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.sqlite");
+        drop(writer(&db));
+        let read = ReadOnlyStore::open(&Location {
+            data: dir.path().join("data"),
+            cache: dir.path().join("cache"),
+        })
+        .unwrap();
+        let count = |c: &Connection| c.query_row("SELECT count(*) FROM t", [], |r| r.get(0));
+        assert!(matches!(read.db(&db, 1, count), DbState::Open(0_i64)));
+        let failed = read.db(&db, 1, |c| c.execute_batch("SELECT * FROM none"));
+        assert!(
+            matches!(
+                failed,
+                DbState::Unverified {
+                    reason: "unreadable"
+                }
+            ),
+            "{failed:?}"
+        );
+        let mut late = None;
+        changed(read.db(&db, 1, |c| {
+            let old: i64 = count(c)?;
+            let conn = writer(&db);
+            conn.execute("INSERT INTO t VALUES (1)", [])?;
+            late = Some(conn);
+            Ok(old)
+        }));
+    }
+
+    #[test]
+    fn a_shm_removed_before_the_open_is_not_created_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, orphan) = (dir.path().join("a.sqlite"), dir.path().join("b.sqlite"));
+        let open = writer(&db);
+        for suffix in ["", "-wal", "-shm"] {
+            let from = dir.path().join(format!("a.sqlite{suffix}"));
+            std::fs::copy(from, dir.path().join(format!("b.sqlite{suffix}"))).unwrap();
+        }
+        drop(open);
+        let shm = dir.path().join("b.sqlite-shm");
+        changed(look(&orphan, || std::fs::remove_file(&shm).unwrap()).state);
+        assert_eq!(names(dir.path()), ["a.sqlite", "b.sqlite", "b.sqlite-wal"]);
+    }
+
+    #[test]
+    fn a_writer_that_comes_and_goes_before_the_open_is_store_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.sqlite");
+        drop(writer(&db));
+        // A new table is a new page, so the file grows.
+        let grow = || writer(&db).execute_batch("CREATE TABLE u (x)").unwrap();
+        changed(look(&db, grow).state);
+        assert_eq!(names(dir.path()), ["a.sqlite"]);
+    }
+
+    #[test]
+    fn a_writer_that_comes_or_goes_before_the_open_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.sqlite");
+        // Both sidecars seen, and gone at the open: `mode=ro` alone would create them again.
+        let open = writer(&db);
+        assert_eq!(names(dir.path()).len(), 3);
+        changed(look(&db, || drop(open)).state);
+        assert_eq!(names(dir.path()), ["a.sqlite"]);
+
+        // Both sidecars stay, and the file between them is another one.
+        let live = writer(&db);
+        changed(
+            look(&db, || {
+                let other = dir.path().join("other");
+                std::fs::write(&other, std::fs::read(&db).unwrap()).unwrap();
+                std::fs::rename(other, &db).unwrap();
+            })
+            .state,
+        );
+        drop(live);
+        std::fs::remove_file(&db).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.path().join(format!("a.sqlite{suffix}")));
+        }
+        drop(writer(&db));
+
+        // Neither seen, and a writer arrives.
+        let mut late = None;
+        changed(look(&db, || late = Some(writer(&db))).state);
+        assert_eq!(names(dir.path()).len(), 3);
+    }
+
+    #[test]
+    fn a_sidecar_replaced_before_the_open_is_store_changed() {
+        for suffix in ["-wal", "-shm"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("a.sqlite");
+            let live = writer(&db);
+            let sidecar = dir.path().join(format!("a.sqlite{suffix}"));
+            changed(
+                look(&db, || {
+                    let other = dir.path().join("other");
+                    std::fs::copy(&sidecar, &other).unwrap();
+                    std::fs::rename(&other, &sidecar).unwrap();
+                })
+                .state,
+            );
+            drop(live);
+        }
+    }
+
+    /// `probe` reads an error of `examine` as `unreadable`: the file is then said to be damaged.
+    #[test]
+    fn a_database_that_is_gone_is_not_a_damaged_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = examine(&dir.path().join("gone"));
+        assert!(gone.is_ok(), "{:?}", gone.err());
+    }
+}

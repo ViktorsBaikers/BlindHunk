@@ -116,6 +116,41 @@ fn purge_text(r: &PurgeReport) -> String {
             u.reason
         );
     }
+    for s in &p.pending {
+        let what = match s.reason {
+            None => "pending install".into(),
+            Some(reason) => format!("setup database not read ({reason})"),
+        };
+        let _ = writeln!(
+            out,
+            "{what}: {} scope {} {}",
+            s.scope,
+            s.root_id.as_deref().map_or_else(|| "-".into(), cell),
+            cell(&s.database)
+        );
+    }
+    let waiting = |scope| {
+        p.pending
+            .iter()
+            .any(|s| s.reason.is_none() && s.scope == scope)
+    };
+    let repairs: Vec<&str> = [
+        (
+            "project",
+            "`blindhunk install repair --yes` in that repository",
+        ),
+        ("user", "`blindhunk install repair --scope user --yes`"),
+    ]
+    .into_iter()
+    .filter_map(|(scope, repair)| waiting(scope).then_some(repair))
+    .collect();
+    if !repairs.is_empty() {
+        let _ = writeln!(
+            out,
+            "`--yes` deletes nothing while an install is pending; run {} first",
+            repairs.join(" and ")
+        );
+    }
     let _ = writeln!(out, "export hint: {}", p.export_hint);
     match r.result {
         Some(done) => {
@@ -127,7 +162,10 @@ fn purge_text(r: &PurgeReport) -> String {
                 let _ = writeln!(out, "still present: {}", cell(id));
             }
         }
-        None => out.push_str("nothing deleted; rerun with --yes to delete these roots\n"),
+        None if repairs.is_empty() && !p.denied => {
+            out.push_str("nothing deleted; rerun with --yes to delete these roots\n");
+        }
+        None => out.push_str("nothing deleted\n"),
     }
     out
 }
@@ -144,17 +182,27 @@ fn purge_cmd(args: &PurgeArgs, format: Format) -> Result<String, CliError> {
     } else {
         None
     };
-    if let Some(done) = result.as_ref().filter(|d| !d.remaining_roots.is_empty()) {
-        // Everything deletable is gone, but a root is still there: a rerun must be told.
+    if let Some(done) = result
+        .as_ref()
+        .filter(|d| !d.remaining_roots.is_empty() || d.remaining_user.is_some())
+    {
+        // Everything deletable is gone, but a root or `user/` is still there: a rerun must be told.
         let again = match scope {
             PurgeScope::Root(_) => format!("--root {}", done.remaining_roots.join(", ")),
             PurgeScope::All => "--all".into(),
         };
+        let mut left = Vec::new();
+        if !done.remaining_roots.is_empty() {
+            left.push(format!("root(s) {}", done.remaining_roots.join(", ")));
+        }
+        if let Some(user) = &done.remaining_user {
+            left.push(format!("the user scope directory `{user}`"));
+        }
         let mut e = CliError::new(
             ErrorCode::StoreError,
             format!(
-                "purge incomplete: root(s) {} still present ({} files deleted); kept: {}; remove the unknown files, then rerun `blindhunk data purge {again} --yes`",
-                done.remaining_roots.join(", "),
+                "purge incomplete: {} still present ({} files deleted); kept: {}; remove the unknown files, then rerun `blindhunk data purge {again} --yes`",
+                left.join(" and "),
                 done.files_removed,
                 if done.kept.is_empty() {
                     "-".into()
@@ -163,11 +211,15 @@ fn purge_cmd(args: &PurgeArgs, format: Format) -> Result<String, CliError> {
                 }
             ),
         );
-        e.details = Some(serde_json::json!({
+        let mut details = serde_json::json!({
             "remaining_roots": done.remaining_roots,
             "kept": done.kept,
             "files_removed": done.files_removed,
-        }));
+        });
+        if let Some(user) = &done.remaining_user {
+            details["remaining_user"] = serde_json::json!(user);
+        }
+        e.details = Some(details);
         return Err(e);
     }
     let report = PurgeReport {

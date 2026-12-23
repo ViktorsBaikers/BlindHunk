@@ -1,9 +1,10 @@
 use super::fingerprint::{EnvHash, env_fingerprint};
 use super::redact::{redact_argv, redact_json, redact_url};
-use super::{StoreError, random_hex};
+use super::{StoreError, random_hex, write_unmoved};
 use crate::classify::Class;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Raw run input: argv and env are redacted/hashed inside `History::record_run` before any write.
 #[derive(Clone, Debug)]
@@ -59,22 +60,21 @@ pub struct TaskStart {
 
 pub struct History {
     conn: Connection,
+    path: PathBuf,
     key: [u8; 32],
 }
 
 impl History {
-    pub(super) fn new(conn: Connection, key: [u8; 32]) -> Self {
-        Self { conn, key }
+    pub(super) fn new(conn: Connection, path: PathBuf, key: [u8; 32]) -> Self {
+        Self { conn, path, key }
     }
 
+    /// One write transaction, refused as busy once the database was purged or moved since the open.
     fn write<T>(
         &self,
         f: impl FnOnce(&Transaction) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let value = f(&tx)?;
-        tx.commit()?;
-        Ok(value)
+        write_unmoved(&self.conn, &self.path, StoreError::from, f)
     }
 
     pub fn record_run(&self, mut m: RunManifest) -> Result<(), StoreError> {
