@@ -791,7 +791,7 @@ fn rename_new(
     if seen == 0 {
         return Err(io::Error::from_raw_os_error(libc::EEXIST));
     }
-    // SAFETY: as above.
+    // SAFETY: both names are NUL-terminated and both directories are open.
     if unsafe { libc::renameat(from_dir, from.as_ptr(), to_dir, to.as_ptr()) } == 0 {
         Ok(())
     } else {

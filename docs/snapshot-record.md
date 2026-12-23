@@ -146,10 +146,10 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
 - A `.git` that is unreadable, or holds something that is no repository, refuses the plain directories below it.
 - A bare repository inside a work tree is seen as part of that work tree.
 - A URL login is redacted only in the [texts listed here](execution.md#redaction-and-untrusted-data), and only as
-  `scheme://user[:password]@` with no raw `/` or space before the `@` (in a URL such characters have to be
-  percent-encoded). Any other form stays as it is, for example `//user@host`, escaped slashes (`https:\/\/user@host`)
-  and a login whose `://` or `@` was cut off. The cache check also recognises `//user@host`, escaped slashes and marked
-  cuts (`...`, `…`, `[N chars]`), and then does not store the result.
+  `user[:password]@` right after `://`, with no raw `/` or whitespace before the `@` (in a URL such characters have to
+  be percent-encoded). Any other form stays as it is, for example `//user@host`, escaped slashes
+  (`https:\/\/user@host`) and a login whose `://` or `@` was cut off. The cache check also recognises `//user@host`,
+  escaped slashes and marked cuts (`...`, `…`, `[N chars]`), and then does not store the result.
 - `:/text` does not resolve; use `^{/text}`.
 - Git resolves a revision by its own rules (`git help revisions`) and often says nothing when another commit may be
   meant; only a full commit ID always names the same commit. The record and the text output show the commits compared,

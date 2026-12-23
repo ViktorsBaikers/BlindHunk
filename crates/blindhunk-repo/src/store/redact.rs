@@ -24,7 +24,20 @@ fn redact_header(arg: &str) -> Option<(String, bool)> {
             .map(|(flag, _)| flag.len() + 1)?
     };
     let end = start + AUTHORIZATION.len();
-    if arg[end..].trim().is_empty() {
+    let next = arg[end..].trim().is_empty();
+    // Inside a URL authority the name may be part of a login that ends in the value or in the next
+    // argument, so nothing of the argument is shown.
+    if let Some(i) = arg[..start].rfind("://") {
+        let authority = arg[i + 3..]
+            .split(|c: char| c == '/' || c.is_whitespace())
+            .next()
+            .unwrap_or_default();
+        let login_reaches = authority.rfind('@').map_or(next, |at| i + 3 + at >= end);
+        if i + 3 + authority.len() >= start && login_reaches {
+            return Some((REDACTED.to_owned(), next));
+        }
+    }
+    if next {
         return Some((redact_url(arg), true));
     }
     Some((format!("{} {REDACTED}", redact_url(&arg[..end])), false))
@@ -43,7 +56,10 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
         } else if is_secret_flag(arg) {
             value_next = true;
             out.push(arg.clone());
-        } else if let Some((header, next)) = redact_header(arg) {
+        } else if let Some((header, next)) =
+            // A login may hold the first `=`, which redacting it takes away.
+            redact_header(arg).or_else(|| redact_header(&redact_url(arg)))
+        {
             value_next = next;
             out.push(header);
         } else {
@@ -63,9 +79,13 @@ pub fn redact_url(s: &str) -> String {
     while let Some(i) = rest.find("://") {
         let (head, tail) = rest.split_at(i + 3);
         out.push_str(head);
-        let end = tail
+        let mut end = tail
             .find(|c: char| c == '/' || c.is_whitespace())
             .unwrap_or(tail.len());
+        // A last `:` before `//` begins the next `://`.
+        if tail[..end].ends_with(':') && tail[end..].starts_with("//") {
+            end -= 1;
+        }
         let (authority, after) = tail.split_at(end);
         match authority.rfind('@') {
             Some(at) => {
@@ -188,9 +208,42 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// The rule of docs/snapshot-record.md: a login is what stands between a `://` and the last `@`
+    /// before the next `/` or whitespace.
+    fn by_rule(s: &str) -> String {
+        let (mut out, mut seen) = (String::new(), 0);
+        for piece in s.split_inclusive(|c: char| c == '/' || c.is_whitespace()) {
+            match piece.rfind('@') {
+                Some(at) if s[..seen].ends_with("://") => {
+                    out.push_str(REDACTED);
+                    out.push_str(&piece[at..]);
+                }
+                _ => out.push_str(piece),
+            }
+            seen += piece.len();
+        }
+        out
+    }
+
+    #[test]
+    fn redact_url_keeps_the_rule_on_every_short_combination() {
+        // With the empty part, every sequence of up to six of the others.
+        const PARTS: [&str; 11] = [
+            "", "https://", "u:pw@", "h", "/", " ", ",", ":", "//", "?x=", "@",
+        ];
+        for n in 0..PARTS.len().pow(6) {
+            let text: String = (0..6)
+                .map(|i| PARTS[n / PARTS.len().pow(i) % PARTS.len()])
+                .collect();
+            let want = by_rule(&text);
+            assert_eq!(redact_url(&text), want, "{text:?}");
+            assert_eq!(redact_url(&want), want, "again: {text:?}");
+        }
+    }
+
     #[test]
     fn dec006_rules_table() {
-        let cases: [(&[&str], &[&str]); 24] = [
+        let cases: [(&[&str], &[&str]); 28] = [
             (
                 &["--token", "--password", "x"],
                 &["--token", "[REDACTED]", "[REDACTED]"],
@@ -251,9 +304,20 @@ mod tests {
                 &["https://u:p@h/?x=Authorization:", "y"],
                 &["https://[REDACTED]@h/?x=Authorization:", "[REDACTED]"],
             ),
+            (&["https://u:pw=Authorization:zz@h/r1"], &["[REDACTED]"]),
+            (&["https://h?x=Authorization:tok@z/rest"], &["[REDACTED]"]),
+            (
+                &["https://u:pw=Authorization:", "zz@h/r1"],
+                &["[REDACTED]", "[REDACTED]"],
+            ),
+            (
+                &["https://a=b@h/?x=Authorization:y"],
+                &["https://[REDACTED]@h/?x=Authorization: [REDACTED]"],
+            ),
         ];
         for (input, want) in cases {
             assert_eq!(redact_argv(&argv(input)), argv(want), "{input:?}");
+            assert_eq!(redact_argv(&argv(want)), argv(want), "again: {input:?}");
         }
         let urls = [
             ("https://h/p?q=a@b", "https://h/p?q=a@b"),
@@ -264,6 +328,22 @@ mod tests {
             ),
             ("no url here", "no url here"),
             ("https://h see a@b", "https://h see a@b"),
+            (
+                "https://a.example,https://userB:pwB@h2",
+                "https://a.example,https://[REDACTED]@h2",
+            ),
+            (
+                "https://q.example?u=https://userQ:pwQ@h3",
+                "https://q.example?u=https://[REDACTED]@h3",
+            ),
+            (
+                "https://https://userE:pwE@h6",
+                "https://https://[REDACTED]@h6",
+            ),
+            (
+                "https://u:p@h1,https://v:q@h2",
+                "https://[REDACTED]@h1,https://[REDACTED]@h2",
+            ),
         ];
         for (input, want) in urls {
             assert_eq!(redact_url(input), want, "{input}");

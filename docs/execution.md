@@ -248,13 +248,15 @@ code breaks too is not listed: it cannot be told from a test that the change mad
 
 Redacted: in recorded `argv`, the values of `--password`, `--token`, `--secret`, `--api-key` and `-p`, and
 `Authorization:` header values. The attached form `-pSECRET` is not redacted, and flags other than these are not
-recognised. Environment values are stored only as keyed hashes.
+recognised. A header is recognised only at the start of an argument or after its first `=`, as typed or once URL logins
+are redacted: `-HAuthorization: …` and a header after a later `=` stay as they are. Environment values are stored only
+as keyed hashes.
 
 A URL login is redacted, [in one form only](snapshot-record.md#accepted-limits), in the texts of this list and in no
 others:
 
 - recorded `argv`: in a report, that of python and typescript runs; in the history database and in a `data export`
-  archive, that of every run;
+  archive, that of every run they hold;
 - every string of the run and task-start records in a `data export` archive, and the component records of a run in the
   history database;
 - in a report, the refusals (remedy and diagnostics), the capability check details and the residual risks, which
@@ -266,8 +268,9 @@ others:
 - the error that `demo prepare --apply` ends with when preparing fails.
 
 Every other text shows a login as it is, whatever it quotes. For example: an error message that quotes an argument or
-a file, a contract ID in a remedy, a test name, a failure message, a probe value, and a revision as typed in a snapshot
-record. `--replay` prints the file's content as it is, so treat a report as sensitive as the code that produced it.
+a file, a contract ID in a remedy, a test name, a failure message, a probe value, a revision as typed in a snapshot
+record, and the program's own path as it was called, which the text form of a remedy repeats. `--replay` prints the
+file's content as it is, so treat a report as sensitive as the code that produced it.
 
 Text output escapes control and bidi characters, and no replayed or runner text can start a line that looks like a
 `reproduce:` line. JSON keeps the data as it is.

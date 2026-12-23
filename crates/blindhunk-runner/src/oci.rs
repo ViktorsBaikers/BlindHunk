@@ -282,9 +282,13 @@ pub(crate) fn redact_url(s: &str) -> String {
     while let Some(i) = rest.find("://") {
         let (head, tail) = rest.split_at(i + 3);
         out.push_str(head);
-        let end = tail
+        let mut end = tail
             .find(|c: char| c == '/' || c.is_whitespace())
             .unwrap_or(tail.len());
+        // A last `:` before `//` begins the next `://`.
+        if tail[..end].ends_with(':') && tail[end..].starts_with("//") {
+            end -= 1;
+        }
         let (authority, after) = tail.split_at(end);
         match authority.rfind('@') {
             Some(at) => {
@@ -1816,6 +1820,22 @@ mod tests {
             ("https://u:p@h tail", "https://[REDACTED]@h tail"),
             ("--url=https://u:p@h/x", "--url=https://[REDACTED]@h/x"),
             ("https://u:p@h", "https://[REDACTED]@h"),
+            (
+                "https://a.example,https://userB:pwB@h2",
+                "https://a.example,https://[REDACTED]@h2",
+            ),
+            (
+                "https://q.example?u=https://userQ:pwQ@h3",
+                "https://q.example?u=https://[REDACTED]@h3",
+            ),
+            (
+                "https://https://userE:pwE@h6",
+                "https://https://[REDACTED]@h6",
+            ),
+            (
+                "https://u:p@h1,https://v:q@h2",
+                "https://[REDACTED]@h1,https://[REDACTED]@h2",
+            ),
         ] {
             assert_eq!(redact_url(input), want, "{input}");
         }
