@@ -11,6 +11,7 @@ pub mod prepare;
 pub mod render;
 pub mod replay;
 pub mod runtime;
+pub mod setup;
 pub mod snapshot_cmd;
 
 use std::ffi::{OsStr, OsString};
@@ -25,8 +26,8 @@ use blindhunk_runner::outcome::ISOLATED_NOTE;
 use clap::Parser;
 
 use cli::{
-    Cli, CliError, Command, DemoArgs, DemoCommand, EXIT_INVALID, ErrorCode, Format, PrepareArgs,
-    RuntimeArg, TierArg,
+    Cli, CliError, Command, ConfigAction, DemoArgs, DemoCommand, EXIT_INVALID, ErrorCode, Format,
+    PrepareArgs, RuntimeArg, TierArg,
 };
 use fixture::FixtureSource;
 use render::write_report;
@@ -304,6 +305,35 @@ pub fn execute(args: &DemoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Res
     delivered
 }
 
+/// Gives `e` the command unless it names its own, as a `prepare` error does.
+fn named(e: CliError, command: &'static str) -> CliError {
+    if e.command.is_some() {
+        e
+    } else {
+        e.in_command(command)
+    }
+}
+
+/// The setup command of a line that clap refused.
+fn setup_command(argv: &[OsString]) -> Option<&'static str> {
+    let word = |i: usize| argv.get(i).and_then(|a| a.to_str()).unwrap_or_default();
+    // The subcommand may follow flags (`install --host x update`).
+    let action = cli::action_at(argv).map_or("", word);
+    Some(match (word(1), action) {
+        ("doctor", _) => "doctor",
+        ("init", _) => "init",
+        ("install", "update") => "install update",
+        ("install", "rollback") => "install rollback",
+        ("install", "repair") => "install repair",
+        ("install", "uninstall") => "install uninstall",
+        ("install", _) => "install",
+        ("config", "explain") => "config explain",
+        ("config", "approve") => "config approve",
+        ("config", _) => "config",
+        _ => return None,
+    })
+}
+
 pub fn run() -> ExitCode {
     let argv: Vec<OsString> = std::env::args_os().collect();
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
@@ -325,10 +355,17 @@ pub fn run() -> ExitCode {
             {
                 error = error.in_command("prepare");
             }
+            if let Some(command) = setup_command(&argv) {
+                error = error.in_command(command);
+            }
             error.print(cli::wants_json(&argv), &mut err);
             return ExitCode::from(EXIT_INVALID);
         }
     };
+    if let Some(error) = cli.command.overridden_flag(&argv) {
+        error.print(cli::wants_json(&argv), &mut err);
+        return ExitCode::from(error.code.exit_code());
+    }
     let (result, format) = match &cli.command {
         Command::Demo(args) => {
             // Only the demo polls the flag; elsewhere a signal must end the process at once.
@@ -352,6 +389,36 @@ pub fn run() -> ExitCode {
             data_cmd::execute(args, &mut out).map_err(|e| e.in_command("data")),
             args.format(),
         ),
+        Command::Doctor(args) => (
+            setup::doctor::execute(args, &mut out, &mut err).map_err(|e| named(e, "doctor")),
+            args.format(),
+        ),
+        Command::Init(args) => (
+            setup::init::execute(args, &mut out, &mut err).map_err(|e| named(e, "init")),
+            args.format(),
+        ),
+        Command::Install(args) => {
+            let result = match args.action {
+                None => setup::install::execute(args, &mut out, &mut err),
+                Some(_) => setup::lifecycle::execute(args, &mut out, &mut err),
+            };
+            (
+                result.map_err(|e| named(e, args.command_name())),
+                args.format(),
+            )
+        }
+        Command::Config(args) => {
+            let result = match args.action {
+                ConfigAction::Explain { .. } => {
+                    setup::config_cmd::explain(args, &mut out, &mut err)
+                }
+                ConfigAction::Approve => setup::config_cmd::approve(args, &mut out, &mut err),
+            };
+            (
+                result.map_err(|e| named(e, args.command_name())),
+                args.format(),
+            )
+        }
     };
     ExitCode::from(result.unwrap_or_else(|e| {
         e.print(format == Format::Json, &mut err);
@@ -416,6 +483,14 @@ mod tests {
         );
         assert!(render::json(&report).contains("run blindhunk demo prepare"));
         assert_eq!(printed(Format::Json), "");
+    }
+
+    #[test]
+    fn named_keeps_a_command_and_fills_a_missing_one() {
+        let error = || CliError::new(ErrorCode::IoError, "x");
+        let prepare = named(error().in_command("prepare"), "doctor");
+        assert_eq!(prepare.command, Some("prepare"));
+        assert_eq!(named(error(), "doctor").command, Some("doctor"));
     }
 
     #[test]

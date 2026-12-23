@@ -1,0 +1,19 @@
+# fixturehost settings, edited by hand. Keep the order and the comments.
+model   = "fixture-small"   # the model in use
+trusted_projects = ["/home/fixture-user/other-project"]
+
+[editor]
+tab_width = 4
+theme     = "dark"
+
+# audit every tool call before it runs
+[[hooks]]
+event   = "pre_tool"
+command = "~/bin/audit-pre.sh"
+
+[[hooks]]
+event   = "post_tool"
+command = "~/bin/notify-post.sh"   # desktop notification
+
+[history]
+keep_days = 30

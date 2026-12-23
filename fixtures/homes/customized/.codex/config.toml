@@ -1,0 +1,6 @@
+# codex settings
+model = "example-model"
+
+# >>> blindhunk:codex:core v1 blake3=0000000000000000000000000000000000000000000000000000000000000000 >>>
+blindhunk_mcp = true
+# <<< blindhunk:codex:core <<<

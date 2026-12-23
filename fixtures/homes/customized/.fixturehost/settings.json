@@ -1,0 +1,8 @@
+{
+    "theme": "dark",
+  "hooks": [
+        { "event": "pre_tool",   "command": "~/bin/audit-pre.sh" },
+   {"event":"post_tool","command":"~/bin/notify-post.sh"}
+  ],
+      "editor": {"tabWidth": 4}
+}

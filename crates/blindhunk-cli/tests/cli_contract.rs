@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use blindhunk_cli::cli::ErrorCode;
+use blindhunk_cli::cli::{CliError, ErrorCode};
 use blindhunk_cli::native;
 use clap::Parser;
 use serde_json::Value;
@@ -262,6 +262,60 @@ fn every_error_code_has_its_exact_remedy() {
             "fix the `git` failure named in the message; if it names none, check that `git --version` reports 2.44 or newer; then rerun, and see `blindhunk snapshot --help`"
         );
         assert_eq!(e["retryable"], false);
+    }
+    // The nine setup codes; no handler raises them yet, so they are printed as a handler would.
+    let setup = [
+        (
+            ErrorCode::AdapterUnsupported,
+            "drop the hosts listed in `details.unsupported` (each names its owner workspace), then rerun `blindhunk install`",
+        ),
+        (
+            ErrorCode::ConfigInvalid,
+            "fix the key named in the message, then rerun `blindhunk install`",
+        ),
+        (
+            ErrorCode::ConfigForbidden,
+            "remove the forbidden `ai.*` or `core.telemetry` value named in the message, then rerun `blindhunk install`",
+        ),
+        (
+            ErrorCode::ConfigRelaxationRefused,
+            "edit the offending layer named in the message so it only tightens the bounding layer, then rerun `blindhunk install`",
+        ),
+        (
+            ErrorCode::ConcurrentEdit,
+            "a target changed during `blindhunk install`; rerun it to plan again",
+        ),
+        (
+            ErrorCode::RecoveryPending,
+            "an interrupted install is pending (`details.txn_id`, `details.paths`); `blindhunk install repair` previews returning every file to the last committed state and `blindhunk install repair --yes` applies it (or `blindhunk doctor --fix --yes`), then rerun `blindhunk install`",
+        ),
+        (
+            ErrorCode::RollbackUnavailable,
+            "nothing to roll back: the latest change was a rollback or an uninstall; run `blindhunk install` or `blindhunk install update` first, then `blindhunk install`",
+        ),
+        (
+            ErrorCode::UserModified,
+            "the files in `details.files` were kept unchanged and every other file was processed; restore each kept block to its installed text or delete the whole block with both marker lines, then rerun `blindhunk install`",
+        ),
+        (
+            ErrorCode::UnsafePath,
+            "replace the path named in the message (a symlink, a hard link or a file with an ACL) with a plain regular file inside the scope root, then rerun `blindhunk install`",
+        ),
+    ];
+    for (code, remedy) in setup {
+        let mut err = Vec::new();
+        CliError::new(code, "m")
+            .in_command("install")
+            .print(true, &mut err);
+        let v: Value = serde_json::from_slice(&err).unwrap();
+        assert_eq!(
+            (
+                v["error"]["remedy"].as_str(),
+                v["error"]["exit_code"].as_u64()
+            ),
+            (Some(remedy), Some(3)),
+            "{code:?}"
+        );
     }
     let out = bh(&[]);
     assert_eq!(

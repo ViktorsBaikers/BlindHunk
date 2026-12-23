@@ -94,8 +94,8 @@ stderr, and 256 MiB and 10000 files in each of `/tmp` and `/dev/shm`.
 It reports `prepare: step <n>/<total>: <step>` on stderr. The result is `<cache>/deps/<runtime>/<key>`, mounted
 read-only into runs; `<key>` changes with the image or the lockfile. `.blindhunk-prepared` is written last, so a
 failed or interrupted preparation is never used. A second preparation of the same runtime waits for the first. A
-failure names its step, says what to do, ends with the command to run again and exits 2; SIGINT exits 130. `--offline` allows the preview only: with `--apply` it exits 3
-`conflicting_arguments`.
+failure names its step, says what to do, ends with the command to run again and exits 2; SIGINT exits 130. `--offline`
+allows the preview only: with `--apply` it exits 3 `conflicting_arguments`.
 
 A prepared directory is trusted by its stamp: its contents are not verified again. To rebuild it, delete
 `<cache>/deps/<runtime>/<key>` and run `--apply`.
@@ -248,9 +248,10 @@ code breaks too is not listed: it cannot be told from a test that the change mad
 
 Redacted: in recorded `argv`, the values of `--password`, `--token`, `--secret`, `--api-key` and `-p`, and
 `Authorization:` header values. The attached form `-pSECRET` is not redacted, and flags other than these are not
-recognised. A header is recognised only at the start of an argument or after its first `=`, as typed or once URL logins
-are redacted: `-HAuthorization: …` and a header after a later `=` stay as they are. Environment values are stored only
-as keyed hashes.
+recognised, nor are other credential headers such as `Proxy-Authorization:`, `Cookie:` and `X-Api-Key:`. A header is
+recognised only at the start of an argument or after its first `=`, as typed or once URL logins are redacted:
+`-HAuthorization: …` and a header after a later `=` stay as they are. A header name inside the host part of a URL can
+hide the whole argument. Environment values are stored only as keyed hashes.
 
 A URL login is redacted, [in one form only](snapshot-record.md#accepted-limits), in the texts of this list and in no
 others:
@@ -269,8 +270,9 @@ others:
 
 Every other text shows a login as it is, whatever it quotes. For example: an error message that quotes an argument or
 a file, a contract ID in a remedy, a test name, a failure message, a probe value, a revision as typed in a snapshot
-record, and the program's own path as it was called, which the text form of a remedy repeats. `--replay` prints the
-file's content as it is, so treat a report as sensitive as the code that produced it.
+record, and the program's own path as it was called, which remedies and suggested commands repeat: the `remedy` of a
+`demo prepare` error in both formats, the `refused:` lines and the commands that `demo prepare` prints. `--replay`
+prints the file's content as it is, so treat a report as sensitive as the code that produced it.
 
 Text output escapes control and bidi characters, and no replayed or runner text can start a line that looks like a
 `reproduce:` line. JSON keeps the data as it is.
@@ -287,23 +289,29 @@ lies consistently can still pass.
 ## Recovery
 
 A run that was killed with its BlindHunk process can leave processes, containers and `bh-work-*` directories. The next
-`demo --runtime python|typescript` or `demo prepare --apply` cleans them up first. By hand stay an entry of another
-machine or Docker daemon, as its warning says below, and a process that survived. `snapshot`, native `demo`,
-`--replay` and the preparation preview never do. The number of recovered runs is in `run.execution.recovered_runs`, or
-on stderr when the report has no execution record. Each run is journaled in `<data>/journal` before it can start
-(`<data>` is `$BLINDHUNK_HOME/data` or the XDG data directory); if the journal cannot be written, nothing runs, and
-the remedy names the directory. No argument, environment name or value, or output is recorded. A cleanup that fails
-never fails the command.
+`demo --runtime python|typescript`, `demo prepare --apply` or `doctor --fix prepare-python|prepare-typescript --yes`
+cleans them up first. By hand stay, as the warnings below say: a journal directory that is not a directory only this
+user can write; a journal file that is left alone (of an unknown version, not this user's alone to write, from another or
+an unreadable pid namespace or an unknown boot, naming another run, too large or without a readable start record); an
+entry of a machine or Docker daemon that you will not get back; a container or directory that cannot be removed until
+Docker or the permissions are fixed; and a process that survived.
+`snapshot`, native `demo`, `--replay` and the preparation preview never clean up. The number of recovered runs is in
+`run.execution.recovered_runs`, or on stderr when the report has no execution record. Each run is journaled in
+`<data>/journal` before it can start (`<data>` is `$BLINDHUNK_HOME/data` or the XDG data directory); if the journal
+cannot be written, nothing runs, and the remedy names the directory. No argument, environment name or value, or output
+is recorded. A cleanup that fails never fails the command.
 
 What a warning on stderr or an entry in `run.execution.residual_risks` asks of you:
 
-- a container or a directory that cannot be removed: start Docker or fix the permissions, then run any of the two
+- a container or a directory that cannot be removed: start Docker or fix the permissions, then run any of these
   commands again, or remove it yourself. The journal entry stays until then. A timeout, cancel, cap or unmeasured cap
   keeps its cause; a run that would have ended `Exited` or `Signaled` ends in an error instead, and when a container
   cannot be removed, a refused run becomes `internal` too;
+- `journal not recovered: …; fix or delete that directory`: the journal directory cannot be read, or is not a directory
+  only this user can write. Nothing is recovered until it is fixed or deleted;
 - a journal file of an unknown version, or one that is not this user's alone to write, is left alone: inspect it and
   delete it yourself;
-- `written on another machine, which has to recover it; left alone`: run one of the two commands on that machine. A
+- `written on another machine, which has to recover it; left alone`: run one of these commands on that machine. A
   machine whose `/etc/machine-id` changes at each boot keeps its old entries with this warning. If you will never get
   the machine that wrote an entry back, delete the journal file and the directories that the warning names;
 - `its container is on the Docker daemon "…", not on this one ("…"); point DOCKER_HOST or the docker context at it and
@@ -326,7 +334,9 @@ Limits:
 - a run is counted once; when that cannot be recorded, a later start counts it again;
 - after a cancel, a wall-time kill or a cap breach, also one found only after the program ended (memory, processes,
   artifacts), the calls that remove the containers and the reading of their output have 4 seconds together, so the run
-  ends within 5 seconds; a process in uninterruptible kernel sleep is the exception, and on a `hidepid` host an unreadable process can take up to 5 s more.
+  ends within 5 seconds; a process in uninterruptible kernel sleep is the exception, and on a `hidepid` host an
+  unreadable process can take up to 5 s more. An artifact cap is found only after up to 5 s of measuring and 30 s of
+  collecting, and the 4 seconds start after them.
   Copying the inputs before a container exists and removing the scratch directory are local file work outside those
   4 seconds; they take as long as the files are large.
   After a cap that could not be measured (`budget_unobservable`), or a scratch cap found after the program ended, the
@@ -334,9 +344,10 @@ Limits:
   When `docker create` was started, gave no container id and no container was seen, the run says that one may still land
   and keeps its entry if its client was killed (a cancel, the 30 s limit of a call) or ended with a status above 128,
   or if the run is cancelled by the time the watch for a late container ends. A client
-  that loses its connection and exits by itself in a run that is not cancelled is not told of; the entry is kept and a
-  later start removes the container. A second SIGINT or SIGTERM ends BlindHunk during cleanup, and recovery at a later
-  start does the rest;
+  that loses its connection and exits by itself in a run that is not cancelled is not told of when Docker answers the
+  cleanup; the entry is kept and a later start removes the container. While Docker is still down, the run says that it
+  cannot remove the container, and keeps the entry;
+- a second SIGINT or SIGTERM ends BlindHunk during cleanup, and recovery at a later start does the rest;
 - the mount guard and recovery are Linux only. On macOS the entries of crashed runs stay in the journal, with their
   processes, containers, scratch and staging directories;
 - on Linux no removal of a scratch directory, at the end of a run or in recovery, and no removal of a staging
