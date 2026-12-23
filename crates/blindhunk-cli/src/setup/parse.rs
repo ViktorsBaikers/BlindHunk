@@ -6,9 +6,56 @@ use crate::cli::{CliError, ErrorCode};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::fmt;
 use std::ops::Range;
+use std::{fmt, io, panic, thread};
 use toml::de::{DeTable, DeValue};
+
+/// The most levels of keys, tables and arrays that a TOML file may nest.
+pub(crate) const MAX_DEPTH: usize = 80;
+/// The parser limits a dotted key and the nesting of values to 80 each, not both together, and
+/// drops what it has read by recursion: some 6,500 levels, under 1 KiB each in a debug build.
+const PARSER_STACK: usize = 16 << 20;
+
+/// Runs `work`, which parses TOML of any shape, on a stack that holds the parser's recursion.
+pub(crate) fn on_parser_stack<T: Send>(work: impl FnOnce() -> T + Send) -> io::Result<T> {
+    thread::scope(|scope| {
+        let thread = thread::Builder::new().stack_size(PARSER_STACK);
+        let worker = thread.spawn_scoped(scope, work)?;
+        Ok(worker
+            .join()
+            .unwrap_or_else(|why| panic::resume_unwind(why)))
+    })
+}
+
+/// Whether `text` holds more than [`MAX_DEPTH`] levels, which must then not be converted to
+/// values: that recurses a few KiB deep per level. `false` for a file that does not parse, which
+/// is never converted. For [`on_parser_stack`] only.
+pub(crate) fn too_deep(text: &str) -> bool {
+    let Ok(table) = DeTable::parse(text) else {
+        return false;
+    };
+    let top = table.get_ref().values();
+    let mut open: Vec<(usize, &DeValue<'_>)> = top.map(|v| (1, v.get_ref())).collect();
+    while let Some((depth, value)) = open.pop() {
+        if depth > MAX_DEPTH {
+            return true;
+        }
+        match value {
+            DeValue::Table(table) => {
+                open.extend(table.values().map(|v| (depth + 1, v.get_ref())));
+            }
+            DeValue::Array(array) => {
+                open.extend(array.into_iter().map(|v| (depth + 1, v.get_ref())));
+            }
+            DeValue::String(_)
+            | DeValue::Integer(_)
+            | DeValue::Float(_)
+            | DeValue::Boolean(_)
+            | DeValue::Datetime(_) => {}
+        }
+    }
+    false
+}
 
 fn invalid(message: impl Into<String>) -> CliError {
     CliError::new(ErrorCode::ConfigInvalid, message)
@@ -20,13 +67,23 @@ pub fn check_would_be(bytes: &[u8], format: Format) -> Result<(), CliError> {
     match format {
         Format::Json => json_without_duplicates(bytes).map(drop),
         Format::Markdown => markers(bytes, format).map(drop).map_err(invalid),
-        Format::Toml => check_toml(bytes, &markers(bytes, format).map_err(invalid)?),
+        Format::Toml => {
+            let regions = markers(bytes, format).map_err(invalid)?;
+            on_parser_stack(|| check_toml(bytes, &regions)).map_err(|e| {
+                CliError::new(ErrorCode::IoError, format!("cannot check the file: {e}"))
+            })?
+        }
     }
 }
 
 fn check_toml(bytes: &[u8], regions: &[Region]) -> Result<(), CliError> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("the file is not valid UTF-8"))?;
     let body = |region: &Region| &text[region.body.clone()];
+    if too_deep(text) {
+        return Err(invalid(format!(
+            "the file nests more than {MAX_DEPTH} levels of keys, tables and arrays"
+        )));
+    }
     match toml::from_str::<toml::Table>(text) {
         // It parses, but a table header above a block moves the block's keys into that table.
         Ok(_) => {

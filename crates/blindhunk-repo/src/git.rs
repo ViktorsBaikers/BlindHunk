@@ -393,7 +393,7 @@ struct Checked {
 }
 
 /// Whether `dir` has a `.git` entry that Git stops at: anything but an empty directory.
-fn holds_dot_git(dir: &Path) -> bool {
+pub fn holds_dot_git(dir: &Path) -> bool {
     let dot_git = dir.join(".git");
     match dot_git.symlink_metadata() {
         Err(e) => !matches!(

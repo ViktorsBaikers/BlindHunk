@@ -538,6 +538,11 @@ fn removal_keeps_the_line_end_of_the_user() {
     assert_eq!(removed(&turned, &added, Format::Markdown), "a\r\n");
     let got = removed(&format!("{turned}\nlater\n"), &added, Format::Markdown);
     assert_eq!(got, "a\r\n\nlater\n");
+    // CRLF above the block and an empty line after the turned separator.
+    let added = add(b"x\r\na", Format::Markdown, "main", TEXT);
+    let doubled = text(&added.bytes).replacen("a\r\n", "a\r\n\r\n", 1);
+    let got = removed(&doubled, &added, Format::Markdown);
+    assert_eq!(got, "x\r\na\r\n\r\n");
     // The user writes a line above the block and text below it.
     for (original, first, tail, expected) in [
         ("a", "", "\nz\n", "a\nb\n\nz\n"),
@@ -1251,6 +1256,8 @@ fn would_be_check_places_lists_and_inline_tables() {
         ("a.x = 1\n[t]\n", "a.b = 1\n", "", "", "a.b"),
         ("x = [2]\n[t]\n", "x = [1]\n", "", "", "x"),
         ("", "p = 1\n", "[t]\n", "q = 1\n", "q"),
+        // The key of the body is defined again after the block, at a later position.
+        ("[t]\n", "p = 1\n", "[p]\nk = 1\n", "", "p"),
         // The user's table repeats the start of the body's dotted key.
         ("[b]\n", "b.b = []\n", "", "", "b.b"),
         ("[b]\n", "b.b = { a = 1 }\n", "", "", "b.b"),
@@ -1579,4 +1586,45 @@ fn generated_originals_round_trip() {
     assert_truncations(&markdown, Format::Markdown, "main");
     let toml = add(b"a = 1\n[t]\n", Format::Toml, "core", KEYS);
     assert_truncations(&toml, Format::Toml, "core");
+}
+
+/// Runs `work` on a 2 MiB stack, the one of a spawned thread.
+fn on_small_stack(work: impl FnOnce() + Send + 'static) {
+    let thread = std::thread::Builder::new().stack_size(2 << 20);
+    thread.spawn(work).unwrap().join().unwrap();
+}
+
+/// A host file may nest 80 levels; deeper ones are refused before anything recurses into them.
+#[test]
+fn would_be_check_refuses_deep_nesting_on_a_small_stack() {
+    on_small_stack(|| {
+        let key = |n: usize| vec!["a"; n].join(".");
+        let block = |body: &str| block::render(Format::Toml, "fixture-toml", "core", 1, body, "\n");
+        let fits = format!("{} = [{{ b = 1 }}]\n", key(78));
+        assert_parses(fits.as_bytes());
+        let over = format!("{} = [{{ b.c = 1 }}]\n", key(78));
+        assert!(refused(over.as_bytes(), Format::Toml).contains("80 levels"));
+        // 80 inline tables, each under 80 dotted keys: the most the parser takes.
+        let open = format!("{{{}=", key(80)).repeat(80);
+        let deep = format!("{open}1{}", "}".repeat(80));
+        for file in [
+            format!("x = {deep}\n").into_bytes(),
+            format!("x = {deep}\nx = {deep}\n").into_bytes(),
+            format!("x = {deep}\ny = \n").into_bytes(),
+            // The shared key is sought in a deep file and in a deep block body.
+            [
+                format!("k = 1\nx = {deep}\n").into_bytes(),
+                block("k = 2\n"),
+            ]
+            .concat(),
+            [
+                b"k = 1\n".to_vec(),
+                block(&format!("k = 2\ny = {deep}\ny = {deep}\n")),
+            ]
+            .concat(),
+        ] {
+            refused(&file, Format::Toml);
+        }
+        refused("[".repeat(100_000).as_bytes(), Format::Json);
+    });
 }
