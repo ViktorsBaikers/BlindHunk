@@ -609,30 +609,27 @@ fn selection_modes_leave_repo_byte_identical() {
     let fx = fixture();
     let armed = armed_dirty_repo();
     let home = fx.home.path().join("h");
-    let modes: &[&[&str]] = &[
-        &[],
-        &["--staged"],
-        &["--include-untracked"],
-        &["--paths", "src"],
-        &["--base", "HEAD"],
-        &["--base", "HEAD", "--head", "HEAD"],
-        &["--base", "HEAD", "--head", "HEAD", "--merge-base"],
-        &["--commit", "HEAD"],
-        &["--staged", "--base", "HEAD"],
-        &["--capture-task-start"],
-        &["--base", "no-such-rev"],
-        &["--staged", "--head", "HEAD"],
+    let modes: &[(&[&str], i32)] = &[
+        (&[], 0),
+        (&["--staged"], 0),
+        (&["--include-untracked"], 0),
+        (&["--paths", "src"], 0),
+        (&["--base", "HEAD"], 0),
+        (&["--base", "HEAD", "--head", "HEAD"], 0),
+        (&["--base", "HEAD", "--head", "HEAD", "--merge-base"], 0),
+        (&["--commit", "HEAD"], 0),
+        (&["--staged", "--base", "HEAD"], 0),
+        (&["--capture-task-start"], 0),
+        (&["--base", "no-such-rev"], 3),
+        (&["--staged", "--head", "HEAD"], 3),
     ];
     for repo in [&fx.repo, &armed] {
         let before = tree_manifest(&repo.dir);
-        for args in modes {
+        for &(args, exit) in modes {
             let mut full = vec!["snapshot", "--format", "json"];
             full.extend_from_slice(args);
             let out = run(&full, &repo.dir, &home);
-            assert!(
-                matches!(out.status.code(), Some(0 | 3)),
-                "{args:?}: {out:?}"
-            );
+            assert_eq!(out.status.code(), Some(exit), "{args:?}: {out:?}");
             assert_eq!(
                 tree_manifest(&repo.dir),
                 before,

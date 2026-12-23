@@ -169,6 +169,13 @@ pub fn script(path: &Path, body: &str) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+/// Past libtest's capture: a pass by a further attempt or a tolerated outcome must not look like
+/// any other. One write of one line, so parallel tests do not mix.
+pub fn tolerated(what: &str) {
+    let line = format!("TOLERATED: {what}\n");
+    io::Write::write_all(&mut io::stderr(), line.as_bytes()).unwrap();
+}
+
 /// The docker gate (DEC-014): false only when docker is absent and `BLINDHUNK_REQUIRE_DOCKER` is
 /// unset; with it set, absence fails the test.
 pub fn docker_gate() -> bool {

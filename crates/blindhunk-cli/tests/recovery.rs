@@ -459,9 +459,10 @@ fn sigkill_mid_run_isolated_recovers_on_next_start() {
         }
         assert!(docker_stalled(&stderr), "nothing recovered: {stderr}");
         // Past libtest's capture: a pass that needed a retry must not look like a first one.
+        let said = stderr.trim_end().replace('\n', "\\n");
         std::io::stderr()
             .write_all(
-                format!("tolerated Docker stall on next start {start}: {stderr}\n").as_bytes(),
+                format!("TOLERATED: Docker stall on next start {start}: {said}\n").as_bytes(),
             )
             .unwrap();
     }

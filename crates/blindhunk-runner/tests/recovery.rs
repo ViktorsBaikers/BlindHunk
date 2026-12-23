@@ -22,7 +22,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use support::{Labelled, docker, docker_gate, remove_container, script, sh, watchdog};
+use support::{Labelled, docker, docker_gate, remove_container, script, sh, tolerated, watchdog};
 
 fn temp() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
@@ -707,6 +707,13 @@ fn in_namespace(name: &str, says: &str) -> bool {
             out.status.success() && said.contains("1 passed") && said.contains(says),
             "{kernel}: {said}"
         );
+        // The child's output is kept here, so its own lines of this kind are passed on.
+        for line in said.lines() {
+            if line.starts_with("TOLERATED: ") || line.starts_with("NOT-RUN: ") {
+                let line = format!("{line}\n");
+                io::Write::write_all(&mut io::stderr(), line.as_bytes()).unwrap();
+            }
+        }
     }
     false
 }
@@ -874,6 +881,11 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
         );
         let name = format!("container bh-{run}:");
         assert!(!told("container") || told(&name), "run {number}: {risks:?}");
+        if !*stuck && overran {
+            tolerated(&format!(
+                "cleanup of {run} (run {number}) overran, left its container and said so: {risks:?}"
+            ));
+        }
         let path = journal.join(format!("{run}.jsonl"));
         assert!(path.exists(), "the entry of a leftover is gone");
         let target = observer.mounted.lock().unwrap().clone().unwrap();
@@ -905,6 +917,12 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
             .warnings
             .iter()
             .any(|w| w.contains("cannot remove its containers"));
+        if named {
+            tolerated(&format!(
+                "recovery of {run} (run {number}) left its containers to the next start and said so: {:?}",
+                report.warnings
+            ));
+        }
         if plan.tier == Tier::Isolated && !named {
             assert_eq!(
                 labelled.ids(),

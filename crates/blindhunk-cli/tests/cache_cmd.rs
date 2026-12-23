@@ -584,8 +584,14 @@ fn repair_recreates_a_damaged_database_keeping_root_meta() {
         "{moved} {kept:?}"
     );
     assert!(Path::new(moved).is_file());
-    if let Ok(wal) = fs::read(format!("{moved}-wal")) {
-        assert_eq!(wal, b"stale wal bytes");
+    match fs::read(format!("{moved}-wal")) {
+        Ok(wal) => assert_eq!(wal, b"stale wal bytes"),
+        Err(e) => std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!("TOLERATED: cache repair kept no WAL with {moved}, SQLite may have removed it: {e}\n")
+                .as_bytes(),
+        )
+        .unwrap(),
     }
     let fresh_wal = fs::read(dir.join("cache.sqlite-wal")).unwrap_or_default();
     assert_ne!(

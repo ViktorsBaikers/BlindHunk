@@ -29,7 +29,7 @@ use support::{
     AWS_SENTINEL, GITHUB_SENTINEL, SOCK_SENTINEL, docker_gate, script, sentinel_env, survivors,
     watchdog,
 };
-use support::{Labelled, docker};
+use support::{Labelled, docker, tolerated};
 
 const REMEDY: &str = "blindhunk demo prepare --runtime python --apply";
 
@@ -140,6 +140,9 @@ fn gone_or_told(r: &RunResult, id: &str) {
     let told = |r: &String| r.starts_with(&named) && late.iter().any(|why| r.contains(why));
     let risks = &r.execution.residual_risks;
     assert!(risks.iter().any(told), "container left: {risks:?}");
+    tolerated(&format!(
+        "cleanup of bh-{id} overran, left its container and said so: {risks:?}"
+    ));
 }
 
 fn empty_dir(path: &Path) -> bool {

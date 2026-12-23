@@ -593,16 +593,19 @@ fn report_proof(p: &DependencyProof) -> CacheProof {
     }
 }
 
-/// Creates `dir/signal`, then blocks up to 10 s until `dir/<signal>.resume` exists.
+/// Creates `dir/signal`, then blocks until `dir/<signal>.resume` exists. A run that was not held
+/// where its test meant to hold it must fail that test, so giving up ends the process.
 #[cfg(feature = "test-hooks")]
 fn pause_in(dir: &std::path::Path, signal: &str) {
     use std::time::{Duration, Instant};
     let resume = dir.join(format!("{signal}.resume"));
-    if std::fs::write(dir.join(signal), b"").is_err() {
-        return;
-    }
+    std::fs::write(dir.join(signal), b"").expect("test hook: cannot write the pause signal");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !resume.exists() && Instant::now() < deadline {
+    while !resume.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "test hook: no `{signal}.resume` within 10 s"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }

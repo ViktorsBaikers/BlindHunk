@@ -16,7 +16,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::{Labelled, docker, docker_gate, remove_container, watchdog};
+use support::{Labelled, docker, docker_gate, remove_container, tolerated, watchdog};
 
 /// The wall cap of a run that is meant to reach it.
 const WALL: Duration = Duration::from_secs(3);
@@ -144,6 +144,9 @@ fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration) {
                 && LATE.iter().any(|why| r.contains(why))
         };
         assert!(risks.iter().any(told), "container left: {risks:?}");
+        tolerated(&format!(
+            "cleanup of {name} overran, left its container and said so: {risks:?}"
+        ));
         for id in left.lines() {
             remove_container(id);
         }
@@ -880,7 +883,7 @@ fn a_working_docker_cleans_up_a_capped_run_in_the_default_time() {
     }
     let _watchdog = watchdog();
     let mut env = Env::new("default");
-    let clean = (0..3).any(|_| {
+    let clean = (1..=3).any(|attempt| {
         let mut plan = iso("while :; do echo xxxxxxxx; done");
         plan.caps.stdout = 1000;
         let ctx = env.ctx();
@@ -890,9 +893,21 @@ fn a_working_docker_cleans_up_a_capped_run_in_the_default_time() {
         assert_eq!(r.termination, cap, "{}", text(&r));
         let risks = &r.execution.residual_risks;
         println!("{}: {risks:?}", ctx.run_id);
-        left.ids().is_empty()
-            && std::fs::read_dir(&ctx.temp_root).unwrap().next().is_none()
-            && !risks.iter().any(|r| r.starts_with("left behind: "))
+        let containers = left.ids();
+        let scratch: Vec<_> = std::fs::read_dir(&ctx.temp_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let clean = containers.is_empty()
+            && scratch.is_empty()
+            && !risks.iter().any(|r| r.starts_with("left behind: "));
+        if !clean {
+            tolerated(&format!(
+                "attempt {attempt} of 3, run {}, was not clean: containers {containers:?}, scratch {scratch:?}, risks {risks:?}",
+                ctx.run_id
+            ));
+        }
+        clean
     });
     assert!(clean, "no run of three was cleaned up in 4 s");
 }

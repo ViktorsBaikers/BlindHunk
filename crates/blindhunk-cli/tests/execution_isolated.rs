@@ -1201,7 +1201,14 @@ fn sigint_isolated_exits_130_and_removes_containers() {
                 && l.contains("bh-")
                 && late.iter().any(|why| l.contains(why))
         };
-        assert!(err.lines().any(told), "{left:?}: {err}");
+        let named: Vec<&str> = err.lines().filter(|l| told(l)).collect();
+        assert!(!named.is_empty(), "{left:?}: {err}");
+        io::stderr()
+            .write_all(
+                format!("TOLERATED: sigint_isolated_exits_130_and_removes_containers: cleanup overran, left {left:?} and said so: {named:?}\n")
+                    .as_bytes(),
+            )
+            .unwrap();
         // The daemon may still be at the cancelled run's `rm`, which no start can repeat.
         let removing = || {
             let filter = ["--filter", "status=removing", "--no-trunc"];

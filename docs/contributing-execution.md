@@ -13,7 +13,9 @@ argv, the input files, an environment allowlist, caps and the result files to co
 ## Tests that need the host
 
 Set `BLINDHUNK_REQUIRE_DOCKER=1` for the Docker-backed tests, so a missing daemon fails them instead of being
-reported as `NOT-RUN`. `BLINDHUNK_REQUIRE_USERNS=1` likewise makes the mount tests fail instead of skipping.
+reported as `NOT-RUN`. `BLINDHUNK_REQUIRE_USERNS=1` likewise makes the mount tests and the `unshare` no-network test
+fail instead of skipping. In a test log `NOT-RUN` and `SKIPPED` mark a check that did not run, and `TOLERATED` a pass
+that needed a further attempt or took an accepted second outcome.
 `crates/blindhunk-cli/tests/execution_isolated.rs` also needs both runtimes prepared with
 `BLINDHUNK_HOME=$PWD/target/bh-isolated-home` set, from the checkout root.
 

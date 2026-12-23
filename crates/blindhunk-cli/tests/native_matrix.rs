@@ -185,7 +185,7 @@ fn unshare_no_network_exit_zero() {
     else {
         assert!(
             std::env::var_os("BLINDHUNK_REQUIRE_USERNS").is_none(),
-            "user namespaces are required but unavailable"
+            "user namespaces are required but unavailable ({probe:?})"
         );
         std::io::stderr()
             .write_all(

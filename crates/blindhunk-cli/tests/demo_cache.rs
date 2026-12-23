@@ -984,39 +984,16 @@ fn runner_build_change_reexecutes_all_cells() {
     );
 }
 
-/// Writes an executable script under a temporary name, syncs and closes it, then renames it into
-/// place, so no spawn ever sees a half-written file.
+/// `cp` writes the file that runs: a write descriptor held here would be inherited by another
+/// test's fork and make the script "text file busy".
 #[cfg(unix)]
 fn script(path: &Path, body: &str) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("tmp-script");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o755)
-        .open(&tmp)
-        .unwrap();
-    file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
-        .unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    fs::rename(&tmp, path).unwrap();
-}
-
-/// Runs a spawn that must succeed again while it fails: another test thread forking while a script
-/// is being written leaves the file briefly "text file busy" (os error 26), which passes in a moment.
-#[cfg(unix)]
-fn until_spawned<T>(mut spawn: impl FnMut() -> Option<T>) -> Option<T> {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while std::time::Instant::now() < end {
-        if let Some(done) = spawn() {
-            return Some(done);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    spawn()
+    use std::os::unix::fs::PermissionsExt;
+    let draft = path.with_extension("draft");
+    fs::write(&draft, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
+    let copy = Command::new("cp").arg("-p").args([&draft, path]).status();
+    assert!(copy.unwrap().success());
 }
 
 #[cfg(unix)]
@@ -1039,7 +1016,8 @@ fn runner_identity_tracks_interpreter_node_and_versions() {
                 site.display()
             ),
         );
-        until_spawned(|| Python::with_runner(path.clone(), t).identity())
+        Python::with_runner(path, t)
+            .identity()
             .expect("fake interpreter is usable")
     };
     let base = py("python-a", "8.1", "");
@@ -1088,16 +1066,15 @@ fn runner_identity_tracks_interpreter_node_and_versions() {
         script(&path, &format!("echo {node} # {comment}"));
         Typescript::with_runner(path, &vitest, t).identity()
     };
-    let spawned = |name: &str, node: &str, comment: &str| {
-        until_spawned(|| ts(name, node, comment)).expect("fake node is usable")
-    };
     package("3.0.0");
     assert!(
         ts("node-a", "v22.18.0", "").is_none(),
         "no lock state: never cached"
     );
     fs::write(&lock, "{\"packages\":{}}").unwrap();
-    let ts = spawned;
+    let ts = |name: &str, node: &str, comment: &str| {
+        ts(name, node, comment).expect("fake node is usable")
+    };
     let base = ts("node-a", "v22.18.0", "");
     assert_eq!(base, ts("node-a", "v22.18.0", ""));
     assert_ne!(
@@ -1154,7 +1131,8 @@ fn python_identity_tracks_the_interpreter_version() {
     let identity = |v: &str| {
         fs::write(&version, v).unwrap();
         let timeout = std::time::Duration::from_secs(60);
-        until_spawned(|| Python::with_runner(fake.clone(), timeout).identity())
+        Python::with_runner(fake.clone(), timeout)
+            .identity()
             .expect("the interpreter is usable")
     };
     let base = identity("3.12.1");

@@ -49,11 +49,11 @@ mod tests {
     const CASE: &str = "BH_CANCEL_CASE";
 
     /// Runs `name` in a child test process, so the global flag never latches in this one.
-    fn in_child(name: &str) -> std::process::ExitStatus {
+    fn in_child(name: &str) -> std::process::Output {
         Command::new(std::env::current_exe().unwrap())
             .args([name, "--exact", "--nocapture"])
             .env(CASE, "1")
-            .status()
+            .output()
             .unwrap()
     }
 
@@ -71,7 +71,9 @@ mod tests {
             assert!(requested());
             return;
         }
-        assert!(in_child("cancel::tests::sigterm_sets_flag").success());
+        let out = in_child("cancel::tests::sigterm_sets_flag");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{out:?}");
     }
 
     #[test]
@@ -83,7 +85,7 @@ mod tests {
             raise(libc::SIGINT);
             unreachable!("the second SIGINT must end the process");
         }
-        let status = in_child("cancel::tests::second_signal_restores_the_default_action");
-        assert_eq!(status.signal(), Some(libc::SIGINT));
+        let out = in_child("cancel::tests::second_signal_restores_the_default_action");
+        assert_eq!(out.status.signal(), Some(libc::SIGINT));
     }
 }

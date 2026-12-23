@@ -380,6 +380,8 @@ mod hooks {
         ) else {
             return;
         };
+        let ready = Path::new(&home).join(format!("ready-{}", std::process::id()));
+        std::fs::write(ready, b"1").unwrap();
         while !Path::new(&go).exists() {}
         let (id, path) = root("m");
         let store = Store::open_with(
@@ -427,7 +429,18 @@ mod hooks {
                     })
                     .collect(),
             );
-            std::thread::sleep(Duration::from_millis(200));
+            let end = Instant::now() + Duration::from_secs(20);
+            for c in &kids.0 {
+                let ready = home.path().join(format!("ready-{}", c.id()));
+                while !ready.exists() {
+                    assert!(
+                        Instant::now() < end,
+                        "round {round}: a helper never got ready"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            // Released together, so the opens likely overlap; that the migrations did is not proven.
             std::fs::write(&go, b"1").unwrap();
             for c in &mut kids.0 {
                 assert!(c.wait().unwrap().success(), "round {round}");

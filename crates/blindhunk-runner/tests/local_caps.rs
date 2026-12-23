@@ -443,6 +443,11 @@ mod linux {
             while !until() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(1));
             }
+            if !until() {
+                support::tolerated(
+                    "a_breach_seen_at_a_poll_survives_the_root_exiting went on after 60 s without the state it waited for",
+                );
+            }
         }
     }
 

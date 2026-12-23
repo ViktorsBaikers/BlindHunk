@@ -107,7 +107,7 @@ ID); only a full ID alone is never questioned. A short hex name that is also the
 (`HEAD@{99}^`, `HEAD@{99}~1`) is `git_failed`, in a shallow clone too. Git takes a ref before an abbreviated ID or
 `git describe` output and does not always warn: where others can push tags, give a full commit ID. The record's
 `selection.base.commit` and `selection.head.commit` show what was compared (with `--merge-base` the base is the merge
-base, not the commit named); other cases git answers without a word are under
+base, not the commit named); examples of what git answers without a word are under
 [Accepted limits](docs/snapshot-record.md#accepted-limits). To search history, use
 `<revision>^{/text}`, with `.` for a `{` or `}` of the text.
 `@{push}` and short IDs follow the repository's configuration, with `core.disambiguate=committish`, never the user's
@@ -220,7 +220,8 @@ task start, per root; `--root ID|ALIAS` limits it to one root. The archive holds
 variable names with keyed hashes of their values, and task-start file digests re-keyed under the store key
 (`BLAKE3-keyed(key, "task-start\0" || stored digest)`, so a plain BLAKE3 of a guessable file such as `.env` cannot be confirmed). Every file digest in a run's component proofs, and the component keys
 derived from them, are re-keyed the same way. It never holds the hash key, cache payloads,
-the roots' stored canonical paths, secret values or file contents; recorded argv keeps whatever paths the user typed.
+the roots' stored canonical paths, secret values or file contents; recorded argv keeps whatever paths the user typed, and
+a URL login that is [not recognised](docs/snapshot-record.md#accepted-limits) is kept as it is.
 The archive is written to a 0600 temporary file and linked to PATH only when complete, so PATH never holds a partial
 archive, and the command never overwrites: an existing PATH (a symlink too, dangling or not) exits 3 `output_exists`
 and the existing file stays unchanged. Symlinked parent directories of PATH are allowed. On a filesystem without hard
