@@ -1755,8 +1755,8 @@ fn recovery_forgets_a_pid_that_another_user_reused() {
     let proc_root = fake_proc(&tmp, "proc");
     // Root owns `/proc`, and its `stat` is no process record.
     symlink("/proc", proc_root.join("4000000")).unwrap();
-    // SAFETY: no arguments and no failure mode.
     assert_ne!(
+        // SAFETY: no arguments and no failure mode.
         unsafe { libc::geteuid() },
         0,
         "run this test as an ordinary user"
@@ -1775,8 +1775,8 @@ fn recovery_forgets_a_pid_that_another_user_reused() {
 #[test]
 fn recovery_judges_an_unreadable_owner_by_its_uid() {
     let _watchdog = watchdog();
-    // SAFETY: no arguments and no failure mode.
     assert_ne!(
+        // SAFETY: no arguments and no failure mode.
         unsafe { libc::geteuid() },
         0,
         "run this test as an ordinary user"
@@ -1806,8 +1806,8 @@ fn recovery_judges_an_unreadable_owner_by_its_uid() {
 #[test]
 fn recovery_names_what_an_undeletable_entry_held() {
     let _watchdog = watchdog();
-    // SAFETY: no arguments and no failure mode.
     assert_ne!(
+        // SAFETY: no arguments and no failure mode.
         unsafe { libc::geteuid() },
         0,
         "run this test as an ordinary user"

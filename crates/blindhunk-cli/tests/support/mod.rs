@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 //! Shared fixtures for tests that drive `blindhunk` against real Git repositories (built with the
 //! `git` CLI at test time, never checked in). Frozen after the git-snapshot slice.
 

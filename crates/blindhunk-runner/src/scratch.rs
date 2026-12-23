@@ -784,8 +784,9 @@ fn rename_new(
             return Err(e);
         }
     }
-    // SAFETY: `st` is written before it is read; the names are NUL-terminated.
+    // SAFETY: `stat` is plain data, for which all zeroes is a valid value.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the name is NUL-terminated and `st` outlives the call.
     let seen = unsafe { libc::fstatat(to_dir, to.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
     if seen == 0 {
         return Err(io::Error::from_raw_os_error(libc::EEXIST));

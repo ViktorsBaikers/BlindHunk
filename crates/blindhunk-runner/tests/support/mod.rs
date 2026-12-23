@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 //! Shared test helpers: injected contexts, plan and probe builders, a recording observer.
 
 use blindhunk_runner::outcome::{RunObserver, RunResult, Start};

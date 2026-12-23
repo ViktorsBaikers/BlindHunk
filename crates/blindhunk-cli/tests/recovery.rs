@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
-#![cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+#![cfg_attr(
+    not(feature = "test-hooks"),
+    allow(dead_code, reason = "some helpers serve only the `test-hooks` tests")
+)]
 //! Crash recovery through the binary. Every store is a temp `BLINDHUNK_HOME` and every scratch a
 //! temp `TMPDIR`; the isolated test reads the prepared dependencies through a link.
 

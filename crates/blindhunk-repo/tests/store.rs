@@ -574,7 +574,10 @@ fn concurrent_process_open_waits_and_never_corrupts() {
 }
 
 #[test]
-#[allow(clippy::needless_update)]
+#[allow(
+    clippy::needless_update,
+    reason = "the update keeps this building when `StoreOptions` gains a field"
+)]
 fn busy_past_timeout_is_store_busy() {
     let home = tempfile::tempdir().unwrap();
     let (id, path) = populate(home.path());

@@ -119,8 +119,10 @@ fn read_link_at(dir: &OwnedFd, name: &CStr) -> io::Result<Vec<u8>> {
     }
 }
 
-// `st_dev`/`st_ino` widths differ by platform; the casts are no-ops on Linux only.
-#[allow(clippy::unnecessary_cast)]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "`st_dev`/`st_ino` widths differ by platform; the casts are no-ops on Linux only"
+)]
 fn read_regular(dir: &OwnedFd, name: &CStr, st: &libc::stat) -> ReadOutcome {
     let mode = if st.st_mode & 0o100 != 0 {
         Mode::Executable

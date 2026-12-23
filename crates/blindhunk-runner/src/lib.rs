@@ -1,6 +1,8 @@
 //! The only place a project process or container starts: typed plans, refusals before any spawn,
 //! and the backends that execute what remains.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod audit;
 pub mod cancel;
 mod drain;

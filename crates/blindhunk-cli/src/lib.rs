@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod cache_cmd;
 pub mod cli;
 pub mod data_cmd;
