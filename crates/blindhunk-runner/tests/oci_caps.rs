@@ -63,11 +63,13 @@ impl Env {
         let dir = self.tmp.path().join(name);
         std::fs::create_dir(&dir).unwrap();
         let (program, log) = (dir.join("docker"), dir.join("log"));
-        // `plan` is touched as the run's own program is started.
+        // `plan` is touched as the run's own program is started, `found` as each call that can find
+        // a cap after its end is: `df` and the collection's `tar`.
         let body = format!(
-            "echo \"$*\" >> '{}'\ncase \"$*\" in *'/env -i '*) : > '{}';; esac\n{before}\nexec docker \"$@\"",
+            "echo \"$*\" >> '{}'\ncase \"$*\" in *'/env -i '*) : > '{}';; *'/bin/df '*|*'/bin/tar '*) : > '{}';; esac\n{before}\nexec docker \"$@\"",
             log.display(),
-            dir.join("plan").display()
+            dir.join("plan").display(),
+            dir.join("found").display()
         );
         support::script(&program, &body);
         (program, log)
@@ -76,10 +78,10 @@ impl Env {
 
 /// Runs the plan and checks what every run must leave: no scratch, and no container unless the
 /// run says its cleanup deadline cut the removal. A run that a cap or a cancel stopped, or whose
-/// budget could not be read, also ends within its wall cap plus 5 s (AC-008); one that exits is
-/// not timed.
+/// budget could not be read, also ends within its wall cap plus 5 s of the program's start
+/// (AC-008); one that exits is not timed.
 fn run(plan: &Plan, ctx: &Context) -> RunResult {
-    let (r, took) = timed(plan, ctx);
+    let (r, took, _) = timed(plan, ctx);
     let wall = if plan.caps.wall_time == HANG {
         WALL
     } else {
@@ -101,15 +103,20 @@ fn run(plan: &Plan, ctx: &Context) -> RunResult {
     r
 }
 
-/// `run` without the wall bound. The time is from the program's start, where the caps begin, so
-/// a slow container setup does not count.
-fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration) {
+/// `run` without the wall bound. The first time is from the program's start, where the caps begin,
+/// so a slow container setup does not count. The second is from the start of the last `df` or `tar`
+/// call, and `None` without one.
+fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration, Option<Duration>) {
     let started = Instant::now();
     let r = execute(plan, ctx);
     let elapsed = started.elapsed();
-    let took = std::fs::metadata(ctx.docker.program.with_file_name("plan"))
-        .and_then(|m| m.modified())
-        .map_or(elapsed, |at| at.elapsed().unwrap_or_default());
+    let since = |mark| {
+        std::fs::metadata(ctx.docker.program.with_file_name(mark))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+    };
+    let (took, found) = (since("plan").unwrap_or(elapsed), since("found"));
     println!(
         "{}: ended in {} ms as {:?}",
         ctx.run_id,
@@ -136,7 +143,7 @@ fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration) {
         std::fs::read_dir(&ctx.temp_root).unwrap().next().is_none(),
         "scratch left"
     );
-    (r, took)
+    (r, took, found)
 }
 
 fn text(r: &RunResult) -> String {
@@ -262,8 +269,11 @@ fn isolated_each_cap_ends_run_inconclusive() {
     for (script, tweak, cap) in cases {
         let mut plan = iso(script);
         tweak(&mut plan);
-        let (r, took) = timed(&plan, &env.ctx());
-        // Each of these caps trips at once, so AC-008's 5 s count from the program's start.
+        let (r, took, found) = timed(&plan, &env.ctx());
+        // AC-008's 5 s. A cap that `df` or the collection finds after the program's end starts the
+        // cleanup there (DEC-050). Without such a call they count from the program's start, which
+        // is earlier: a cap that stops the program, or one the cgroup shows.
+        let took = found.unwrap_or(took);
         assert!(took <= Duration::from_secs(5), "{script}: {took:?}");
         assert_eq!(
             r.termination,
@@ -564,7 +574,7 @@ fn the_df_calls_share_one_deadline() {
         .wrapper("slow", "case \"$*\" in *'/bin/df '*) sleep 3;; esac")
         .0;
     // The product names the shared limit, which neither call alone would reach.
-    let (r, took) = timed(&iso("true"), &ctx);
+    let (r, took, _) = timed(&iso("true"), &ctx);
     // Its own allowance: the 5 s the `df` calls share, and AC-008's 5 s for the rest.
     assert!(took <= Duration::from_secs(10), "{took:?}");
     let shared = "the df calls ran past their shared 5 s";
