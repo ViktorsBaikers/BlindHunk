@@ -1719,10 +1719,7 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
         assert!(risks.iter().any(told), "{tag}: {risks:?}");
         // The reason shows that the deadline, not the hung call's own end, stopped the cleanup,
         // and one deadline starts no second call.
-        let cut = |r: &String| {
-            r.contains("the cleanup deadline of a stopped run passed")
-                || r.contains("the output of docker ps was not read to its end in time")
-        };
+        let cut = |r: &String| LATE.iter().any(|why| r.contains(why));
         assert!(risks.iter().any(cut), "{tag}: {risks:?}");
         let made = std::fs::read_to_string(&calls).map_or(0, |c| c.lines().count());
         // A listing that was not read whole fails before the deadline, so it is made again.

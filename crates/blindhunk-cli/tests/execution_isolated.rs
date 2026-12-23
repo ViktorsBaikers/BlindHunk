@@ -1235,6 +1235,22 @@ fn sigint_isolated_exits_130_and_removes_containers() {
             .output()
             .unwrap();
         let next = finished(next);
+        // A cut recovery leaves nothing to see either, when the daemon finishes the `rm` itself.
+        let said = text(&next.stderr);
+        let stalls = [
+            "cannot remove its containers: ",
+            "(docker info ran past ",
+            "Docker did not answer in time",
+        ];
+        let cut_recovery: Vec<&str> = said
+            .lines()
+            .filter(|l| l.starts_with("warning: recovery: journal "))
+            .filter(|l| stalls.iter().any(|s| l.contains(s)))
+            .collect();
+        if !cut_recovery.is_empty() {
+            let line = format!("TOLERATED: the next start's recovery was cut: {cut_recovery:?}\n");
+            io::stderr().write_all(line.as_bytes()).unwrap();
+        }
         let still: Vec<String> = owned_by(pid)
             .into_iter()
             .filter(|line| line.ends_with(&owner))

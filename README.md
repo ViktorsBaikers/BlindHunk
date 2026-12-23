@@ -203,13 +203,13 @@ bytes of that file and `.git/index` stay the same.)
 
 `demo --fixture-dir` stores each executed cell that passed or failed and reuses it while its inputs are unchanged; the
 text report says how many cells were reused and executed, and when the cache was unavailable. A cell whose result
-holds what the cache check takes for a URL login (`//user@host`, with or without a scheme or escaped slashes, or a cut
-mark `...`, `…`, `\u2026` or `[N chars]` in the host part, or before an `@` in the same word) is not stored: it runs
-again each time, with reason `url_userinfo`. The check still misses a raw `/` or space before the `@` and a cut without
-a mark, and it is wider than the [redaction](docs/snapshot-record.md#accepted-limits) of URL logins in argv, messages
-and exports. From the command line only native runs use the cache. For pytest and Vitest the cache identity lists
-installed packages by name and version (Vitest: the lock file), so a package edited without a version change is not
-noticed.
+holds what the cache check takes for a URL login (`//user@host`, with or without a scheme, also with escaped slashes
+`\/`, or a cut mark `...`, `…`, `\u2026` or `[N chars]` in the host part, or before an `@` in the same word) is not
+stored: it runs again each time, with reason `url_userinfo`. The check misses, for example, a raw `/` or space before
+the `@` and an unmarked cut that took the `@`. It is wider than the [redaction](docs/snapshot-record.md#accepted-limits)
+of URL logins in recorded argv and exports. From the command line only native runs use the cache. For pytest and Vitest
+the cache identity lists installed packages by name and version (Vitest: the lock file), so a package edited without a
+version change is not noticed.
 
 `blindhunk cache stats` prints the data and cache directories and, for each root with a cache database, its entries,
 bytes and oldest and newest use (text times are RFC 3339 UTC). `cache prune` lists the entries unused for more than
@@ -223,9 +223,8 @@ variable names with keyed hashes of their values, and task-start file digests re
 (`BLAKE3-keyed(key, "task-start\0" || stored digest)`, so a plain BLAKE3 of a guessable file such as `.env` cannot be confirmed). Every file digest in a run's component proofs, and the component keys
 derived from them, are re-keyed the same way. It never holds the hash key, cache payloads,
 the roots' stored canonical paths, environment values or file contents; recorded argv keeps whatever paths the user
-typed. An archive can still hold a URL login: only the form `scheme://user[:password]@`, with no raw `/` or space before
-the `@`, is redacted, and any other, for example a cut login, `//user@host` or one with escaped slashes,
-[stays as it is](docs/snapshot-record.md#accepted-limits).
+typed. An archive can still hold a URL login, for example `//user@host`: only
+[one form is redacted](docs/snapshot-record.md#accepted-limits).
 The archive is written to a 0600 temporary file and linked to PATH only when complete, so PATH never holds a partial
 archive, and the command never overwrites: an existing PATH (a symlink too, dangling or not) exits 3 `output_exists`
 and the existing file stays unchanged. Symlinked parent directories of PATH are allowed. On a filesystem without hard

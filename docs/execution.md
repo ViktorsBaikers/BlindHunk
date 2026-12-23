@@ -246,16 +246,15 @@ code breaks too is not listed: it cannot be told from a test that the change mad
 
 ## Redaction and untrusted data
 
-Redacted: in recorded `argv`, the values of `--password`, `--token`, `--secret`, `--api-key` and `-p`,
-`Authorization:` header values and URL logins; in remedies, refusal diagnostics, capability check details, leftover
-notes and `prepare` errors, URL logins. A URL login is recognised only as `scheme://user[:password]@` with no raw `/` or
-space before the `@`; any other form, for example a cut login, `//user@host` or escaped slashes,
-[stays as it is](snapshot-record.md#accepted-limits). The attached form
-`-pSECRET` is not redacted. Environment values are stored only as keyed hashes.
+Redacted: in recorded `argv`, the values of `--password`, `--token`, `--secret`, `--api-key` and `-p`, and
+`Authorization:` header values. URL logins are redacted in recorded `argv`, exports, remedies, refusal diagnostics,
+capability check details, leftover notes, recovery warnings and `prepare` errors,
+[in one form only](snapshot-record.md#accepted-limits). The attached form `-pSECRET` is not redacted. Environment values
+are stored only as keyed hashes.
 
-Not redacted: failure messages, test names, probe values and runner versions are kept verbatim. Flags outside the
-list above are not recognised. `--replay` prints the file's content as it is, so treat a report as sensitive as the
-code that produced it.
+Not redacted: error messages that quote an argument, a finding's `reproduce` command, failure messages, test names,
+probe values and runner versions are kept verbatim. Flags outside the list above are not recognised. `--replay` prints
+the file's content as it is, so treat a report as sensitive as the code that produced it.
 
 Text output escapes control and bidi characters, and no replayed or runner text can start a line that looks like a
 `reproduce:` line. JSON keeps the data as it is.

@@ -145,11 +145,12 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
 - A bare hub (`.git` naming a bare repository) is refused at the hub and works in its worktrees.
 - A `.git` that is unreadable, or holds something that is no repository, refuses the plain directories below it.
 - A bare repository inside a work tree is seen as part of that work tree.
-- Recorded argv, messages such as remedies and diagnostics, and exports recognise a URL login only as
+- A URL login is redacted only in the [texts listed here](execution.md#redaction-and-untrusted-data), and only as
   `scheme://user[:password]@` with no raw `/` or space before the `@` (in a URL such characters have to be
-  percent-encoded). Everything else stays as it is, for example a cut login (with or without a mark), `//user@host`,
-  escaped slashes (`https:\/\/user@host`). The cache check also recognises the last two and marked cuts (`...`, `…`,
-  `[N chars]`), and then does not store the result.
+  percent-encoded). Any other form stays as it is, for example `//user@host`, escaped slashes (`https:\/\/user@host`)
+  and a login whose `://` or `@` was cut off. Error messages that quote an argument, and failure messages, show a login
+  as it is. The cache check also recognises `//user@host`, escaped slashes and marked cuts (`...`, `…`, `[N chars]`),
+  and then does not store the result.
 - `:/text` does not resolve; use `^{/text}`.
 - Git resolves a revision by its own rules (`git help revisions`) and often says nothing when another commit may be
   meant; only a full commit ID always names the same commit. The record and the text output show the commits compared,
