@@ -25,9 +25,9 @@ fn redact_header(arg: &str) -> Option<(String, bool)> {
     };
     let end = start + AUTHORIZATION.len();
     if arg[end..].trim().is_empty() {
-        return Some((arg.to_owned(), true));
+        return Some((redact_url(arg), true));
     }
-    Some((format!("{} {REDACTED}", &arg[..end]), false))
+    Some((format!("{} {REDACTED}", redact_url(&arg[..end])), false))
 }
 
 /// DEC-006: values of `--password|--token|--secret|--api-key|-p` (separate and `=` forms),
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn dec006_rules_table() {
-        let cases: [(&[&str], &[&str]); 22] = [
+        let cases: [(&[&str], &[&str]); 24] = [
             (
                 &["--token", "--password", "x"],
                 &["--token", "[REDACTED]", "[REDACTED]"],
@@ -242,6 +242,14 @@ mod tests {
             (
                 &["--note=Authorization: x"],
                 &["--note=Authorization: [REDACTED]"],
+            ),
+            (
+                &["https://u:p@h/?x=Authorization:y"],
+                &["https://[REDACTED]@h/?x=Authorization: [REDACTED]"],
+            ),
+            (
+                &["https://u:p@h/?x=Authorization:", "y"],
+                &["https://[REDACTED]@h/?x=Authorization:", "[REDACTED]"],
             ),
         ];
         for (input, want) in cases {
