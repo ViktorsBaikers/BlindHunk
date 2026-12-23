@@ -558,6 +558,30 @@ mod tests {
     }
 
     #[test]
+    fn move_aside_never_overwrites_an_earlier_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.sqlite");
+        std::fs::write(&db, "new").unwrap();
+        // Taken for this second and the next ones, however late the move reads the clock.
+        let at = now();
+        let earlier: Vec<PathBuf> = (at..at + 60)
+            .map(|t| dir.path().join(format!("cache.sqlite.corrupt-{t}")))
+            .collect();
+        for path in &earlier {
+            std::fs::write(path, "earlier").unwrap();
+        }
+        let kept = move_aside(&db).unwrap();
+        assert!(kept.to_str().unwrap().ends_with("-1"), "{kept:?}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"new");
+        assert!(!db.exists());
+        assert!(
+            earlier
+                .iter()
+                .all(|p| std::fs::read(p).unwrap() == b"earlier")
+        );
+    }
+
+    #[test]
     fn choose_orders_by_age_then_key_then_root() {
         let all = vec![
             cand("r2", "b", 100, 10),

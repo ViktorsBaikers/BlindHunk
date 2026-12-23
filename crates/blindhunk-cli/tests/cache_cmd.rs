@@ -551,6 +551,47 @@ fn files_named(dir: &Path, prefix: &str) -> Vec<String> {
     names
 }
 
+/// A process that still has the database open keeps its WAL and SHM on disk: both move with it, so
+/// the replacement cannot replay them.
+#[test]
+fn repair_moves_a_held_wal_and_shm_with_the_damaged_database() {
+    let w = World::new();
+    w.demo("one");
+    let a = w.root_of("one");
+    let dir = w.home.join("cache/roots").join(&a);
+    let rows: Vec<(String, i64, usize)> = (0..6)
+        .map(|i| (format!("k{i}"), now() - 10, 6000))
+        .collect();
+    let rows: Vec<(&str, i64, usize)> = rows.iter().map(|(k, t, n)| (k.as_str(), *t, *n)).collect();
+    w.seed(&a, &rows);
+    // Damaged before the database is held: closing any descriptor of it would drop SQLite's locks.
+    let db_path = dir.join("cache.sqlite");
+    let mut damaged = fs::read(&db_path).unwrap();
+    let from = damaged.len() - 4096;
+    damaged[from..].fill(0xff);
+    fs::write(&db_path, &damaged).unwrap();
+    let held = w.cache_db(&a);
+    held.execute("INSERT INTO meta (key, value) VALUES ('held', 'x')", [])
+        .unwrap();
+    let wal = fs::read(dir.join("cache.sqlite-wal")).unwrap();
+
+    let report = w.json(&["cache", "repair", "--json"]);
+    let moved = report["roots"][0]["database_moved_to"].as_str().unwrap();
+    assert_eq!(fs::read(moved).unwrap(), damaged);
+    assert_eq!(fs::read(format!("{moved}-wal")).unwrap(), wal);
+    let name = Path::new(moved).file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        files_named(&dir, "cache.sqlite"),
+        [
+            "cache.sqlite".to_owned(),
+            name.to_owned(),
+            format!("{name}-shm"),
+            format!("{name}-wal")
+        ]
+    );
+    drop(held);
+}
+
 #[test]
 fn repair_recreates_a_damaged_database_keeping_root_meta() {
     let w = World::new();
@@ -564,7 +605,7 @@ fn repair_recreates_a_damaged_database_keeping_root_meta() {
     w.seed(&a, &rows);
     let meta = meta_of(&w.cache_db(&a));
     assert!(meta.iter().any(|(k, _)| k == "root_path"), "{meta:?}");
-    // Damage the last page, and leave stale WAL and SHM files for the move to deal with.
+    // Damage the last page, and leave stale WAL and SHM files behind.
     let db_path = dir.join("cache.sqlite");
     let mut bytes = fs::read(&db_path).unwrap();
     let from = bytes.len() - 4096;
@@ -572,27 +613,17 @@ fn repair_recreates_a_damaged_database_keeping_root_meta() {
     fs::write(&db_path, bytes).unwrap();
     fs::write(dir.join("cache.sqlite-wal"), b"stale wal bytes").unwrap();
     fs::write(dir.join("cache.sqlite-shm"), b"stale shm bytes").unwrap();
+    let damaged = fs::read(&db_path).unwrap();
 
     let report = w.json(&["cache", "repair", "--json"]);
     assert_eq!(report["databases_recreated"], 1, "{report}");
     let moved = report["roots"][0]["database_moved_to"].as_str().unwrap();
     let kept = files_named(&dir, "cache.sqlite.corrupt-");
-    // SQLite may already have removed a WAL it found invalid; whatever is left is kept with the database.
-    assert!(!kept.is_empty() && kept.len() <= 3, "{kept:?}");
-    assert!(
-        moved.ends_with(&kept[0]) && !moved.ends_with("-wal"),
-        "{moved} {kept:?}"
-    );
-    assert!(Path::new(moved).is_file());
-    match fs::read(format!("{moved}-wal")) {
-        Ok(wal) => assert_eq!(wal, b"stale wal bytes"),
-        Err(e) => std::io::Write::write_all(
-            &mut std::io::stderr(),
-            format!("TOLERATED: cache repair kept no WAL with {moved}, SQLite may have removed it: {e}\n")
-                .as_bytes(),
-        )
-        .unwrap(),
-    }
+    // SQLite removes files that are no WAL and SHM as repair closes the database: only the
+    // database is left to move.
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(moved.ends_with(&kept[0]), "{moved} {kept:?}");
+    assert_eq!(fs::read(moved).unwrap(), damaged);
     let fresh_wal = fs::read(dir.join("cache.sqlite-wal")).unwrap_or_default();
     assert_ne!(
         fresh_wal, b"stale wal bytes",
