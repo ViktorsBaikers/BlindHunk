@@ -93,6 +93,9 @@ impl From<SnapshotError> for CliError {
     }
 }
 
+/// Git refuses a checkout of another user; the setup commands give the same remedy.
+pub(crate) const DUBIOUS_OWNERSHIP_REMEDY: &str = "run blindhunk as the owner of the checkout, or give the checkout to the user who runs it; blindhunk does not read `safe.directory`";
+
 /// The remedy of a Git failure with a cause of its own; a missing or old git, and any other
 /// failure, takes the general one.
 fn git_remedy(e: &GitError) -> Option<&'static str> {
@@ -122,9 +125,9 @@ fn git_remedy(e: &GitError) -> Option<&'static str> {
             "unset `core.worktree` (`git config --unset core.worktree`) in that repository, then rerun `blindhunk snapshot`",
         ),
         // Only Git's own message tells this cause.
-        GitError::Failed { stderr, .. } if stderr.contains("detected dubious ownership") => Some(
-            "run blindhunk as the owner of the checkout, or give the checkout to the user who runs it; blindhunk does not read `safe.directory`",
-        ),
+        GitError::Failed { stderr, .. } if stderr.contains("detected dubious ownership") => {
+            Some(DUBIOUS_OWNERSHIP_REMEDY)
+        }
         _ => None,
     }
 }

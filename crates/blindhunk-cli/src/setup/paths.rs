@@ -9,6 +9,9 @@ use blindhunk_repo::record::RootKind;
 use blindhunk_repo::store::StoreError;
 
 use super::registry::Scope;
+use crate::cli::{CliError, ErrorCode};
+use crate::render::cell;
+use crate::snapshot_cmd::DUBIOUS_OWNERSHIP_REMEDY;
 
 /// Why a directory root may be the wrong root; commands that write refuse it (DEC-033).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +29,45 @@ pub struct RepoRoot {
     pub path: PathBuf,
     pub kind: RootKind,
     pub root_unsure: Option<RootUnsure>,
+}
+
+/// Text of git may quote the repository: bounded and escaped for a message.
+fn bounded(text: &str) -> String {
+    const MAX: usize = 500;
+    let mut out = cell(&text.chars().take(MAX).collect::<String>());
+    if text.chars().nth(MAX).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// The error of a Git failure in a setup command.
+pub(super) fn git_failed(e: &GitError) -> CliError {
+    let mut error = CliError::new(ErrorCode::GitFailed, bounded(&e.to_string()));
+    if let GitError::Failed { stderr, .. } = e
+        && stderr.contains("detected dubious ownership")
+    {
+        error.remedy = Some(DUBIOUS_OWNERSHIP_REMEDY);
+    }
+    error
+}
+
+/// Refuses a root that is only a guess (DEC-033), as `git_failed`.
+pub(super) fn refuse_unsure_root(root: &RepoRoot) -> Result<(), CliError> {
+    let shown = |path: &Path| cell(&path.display().to_string());
+    let message = match &root.root_unsure {
+        None => return Ok(()),
+        Some(RootUnsure::GitUnavailable { dot_git }) => format!(
+            "`{}` is there but PATH has no usable git (2.44 or newer), so the repository root is unknown",
+            shown(dot_git)
+        ),
+        Some(RootUnsure::NotAWorkTree { dot_git, why }) => format!(
+            "git finds no work tree at `{}`: {}",
+            shown(dot_git),
+            bounded(why)
+        ),
+    };
+    Err(CliError::new(ErrorCode::GitFailed, message))
 }
 
 /// The directory of `config.toml` and `runners.toml`, found as the store finds its own.
@@ -124,12 +166,18 @@ fn dot_git_of(path: &Path, given: &Path) -> Option<PathBuf> {
 }
 
 /// The root ID as `snapshot` computes it: of the common Git directory, else of the directory.
+/// A `root` that Git no longer names as its work tree is an error, never the ID of another one.
 pub fn root_id(root: &RepoRoot) -> Result<String, GitError> {
     if root.kind == RootKind::Directory {
         return Ok(identity::root_id(&root.path));
     }
     let git = Git::new(&root.path)?;
-    git.toplevel()?;
+    if git.toplevel()?.as_ref() != Some(&root.path) {
+        return Err(GitError::Repository(format!(
+            "git's work tree is no longer `{}`",
+            root.path.display()
+        )));
+    }
     let common = git.common_dir()?.canonicalize().map_err(GitError::Io)?;
     Ok(identity::root_id(&common))
 }
