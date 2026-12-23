@@ -311,7 +311,7 @@ mod linux {
             if tick == 1 {
                 std::fs::write(&self.go, "").unwrap();
                 let root = self.root.load(Ordering::SeqCst);
-                Handoff::wait(|| {
+                Handoff::wait("the root to exit", || {
                     read_stat(Path::new("/proc"), root).is_none_or(|s| s.state == 'Z')
                 });
             }
@@ -438,15 +438,12 @@ mod linux {
     }
 
     impl Handoff {
-        fn wait(until: impl Fn() -> bool) {
+        /// A poll runs on the test's own thread, so the panic fails the test.
+        fn wait(what: &str, until: impl Fn() -> bool) {
             let end = Instant::now() + Duration::from_secs(60);
-            while !until() && Instant::now() < end {
+            while !until() {
+                assert!(Instant::now() < end, "waited 60 s for {what}");
                 std::thread::sleep(Duration::from_millis(1));
-            }
-            if !until() {
-                support::tolerated(
-                    "a_breach_seen_at_a_poll_survives_the_root_exiting went on after 60 s without the state it waited for",
-                );
             }
         }
     }
@@ -474,11 +471,13 @@ mod linux {
             let proc = Path::new("/proc");
             std::fs::write(self.marks.join("go"), "").unwrap();
             // Resident for good: the string is built (growing it peaks far above its final size).
-            Self::wait(|| self.marks.join("grown").exists());
+            Self::wait("the grower to grow", || self.marks.join("grown").exists());
             assert!(rss_bytes(proc, pid).is_some_and(|rss| rss >= self.cap));
             std::fs::write(self.marks.join("exit"), "").unwrap();
             let root = self.root.load(Ordering::SeqCst);
-            Self::wait(|| read_stat(proc, root).is_none_or(|s| s.state == 'Z'));
+            Self::wait("the root to exit", || {
+                read_stat(proc, root).is_none_or(|s| s.state == 'Z')
+            });
         }
     }
 

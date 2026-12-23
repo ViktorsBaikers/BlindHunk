@@ -706,10 +706,11 @@ fn the_search_for_dot_git_stops_at_another_file_system() {
             .arg(&keep)
             .output()
     };
-    if !in_mount("mnt", "true").is_ok_and(|out| out.status.success()) {
+    let probe = in_mount("mnt", "true");
+    if !probe.as_ref().is_ok_and(|out| out.status.success()) {
         assert!(
             std::env::var_os("BLINDHUNK_REQUIRE_USERNS").is_none(),
-            "user namespaces are required but unavailable"
+            "user namespaces are required but unavailable: {probe:?}"
         );
         skipped("no unprivileged mount namespace: the file system boundary is not tested");
         return;

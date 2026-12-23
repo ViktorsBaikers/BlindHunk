@@ -398,7 +398,10 @@ fn sigkill_mid_run_isolated_recovers_on_next_start() {
         .output()
         .is_ok_and(|o| o.status.success());
     if !up {
-        assert!(std::env::var_os("BLINDHUNK_REQUIRE_DOCKER").is_none());
+        assert!(
+            std::env::var_os("BLINDHUNK_REQUIRE_DOCKER").is_none(),
+            "docker is required but unavailable"
+        );
         std::io::stderr()
             .write_all(b"NOT-RUN: docker unavailable\n")
             .unwrap();
@@ -545,7 +548,10 @@ fn a_cancel_on_the_last_check_with_a_stuck_container_exits_130() {
         .output()
         .is_ok_and(|o| o.status.success());
     if !up {
-        assert!(std::env::var_os("BLINDHUNK_REQUIRE_DOCKER").is_none());
+        assert!(
+            std::env::var_os("BLINDHUNK_REQUIRE_DOCKER").is_none(),
+            "docker is required but unavailable"
+        );
         std::io::stderr()
             .write_all(b"NOT-RUN: docker unavailable\n")
             .unwrap();

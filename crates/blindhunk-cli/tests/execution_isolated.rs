@@ -73,6 +73,29 @@ fn docker_gate() -> bool {
     up
 }
 
+/// What a run names when its cleanup calls, under load, overran their shared deadline.
+const LATE: [&str; 2] = [
+    "the cleanup deadline of a stopped run passed",
+    "the output of docker ps was not read to its end in time",
+];
+
+fn cut(line: &str) -> bool {
+    line.starts_with("warning: left behind: cannot remove ")
+        && LATE.iter().any(|why| line.contains(why))
+}
+
+/// A run that says its deadline cut a removal passed by a tolerated outcome, even when the daemon
+/// finished the removal before the test looks: told from its stderr, past libtest's capture.
+fn finished(out: Output) -> Output {
+    let err = text(&out.stderr);
+    let late: Vec<&str> = err.lines().filter(|l| cut(l)).collect();
+    if !late.is_empty() {
+        let line = format!("TOLERATED: a cleanup overran and the run said so: {late:?}\n");
+        io::stderr().write_all(line.as_bytes()).unwrap();
+    }
+    out
+}
+
 fn blindhunk(tmp: &Path, home: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.args(args)
@@ -82,9 +105,8 @@ fn blindhunk(tmp: &Path, home: &Path, args: &[&str]) -> Command {
 }
 
 fn run(tmp: &Path, home: &Path, args: &[&str]) -> Output {
-    blindhunk(tmp, home, args)
-        .output()
-        .expect("spawn blindhunk")
+    let out = blindhunk(tmp, home, args).output();
+    finished(out.expect("spawn blindhunk"))
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -143,7 +165,7 @@ fn clean(tmp: &Path, command: &mut Command) -> Output {
         .spawn()
         .unwrap();
     let pid = child.id();
-    let out = child.wait_with_output().unwrap();
+    let out = finished(child.wait_with_output().unwrap());
     assert_eq!(owned_by(pid), Vec::<String>::new(), "{}", text(&out.stderr));
     assert_eq!(bh_work(tmp), Vec::<String>::new());
     out
@@ -852,7 +874,7 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
     drop(held);
     let both = children.map(|child| {
         let pid = child.id();
-        let out = child.wait_with_output().unwrap();
+        let out = finished(child.wait_with_output().unwrap());
         assert_eq!(owned_by(pid), Vec::<String>::new(), "{}", text(&out.stderr));
         out
     });
@@ -1175,7 +1197,7 @@ fn sigint_isolated_exits_130_and_removes_containers() {
         .status()
         .unwrap();
     assert!(kill.success());
-    let out = child.wait_with_output().unwrap();
+    let out = finished(child.wait_with_output().unwrap());
     assert!(
         sent.elapsed() < Duration::from_secs(5),
         "{:?}",
@@ -1191,24 +1213,9 @@ fn sigint_isolated_exits_130_and_removes_containers() {
     if !left.is_empty() {
         // Only a run that says its deadline cut the cleanup may leave its container, and the
         // next start must remove it.
-        let late = [
-            "the cleanup deadline of a stopped run passed",
-            "the output of docker ps was not read to its end in time",
-        ];
         let err = text(&out.stderr);
-        let told = |l: &str| {
-            l.starts_with("warning: left behind: ")
-                && l.contains("bh-")
-                && late.iter().any(|why| l.contains(why))
-        };
-        let named: Vec<&str> = err.lines().filter(|l| told(l)).collect();
-        assert!(!named.is_empty(), "{left:?}: {err}");
-        io::stderr()
-            .write_all(
-                format!("TOLERATED: sigint_isolated_exits_130_and_removes_containers: cleanup overran, left {left:?} and said so: {named:?}\n")
-                    .as_bytes(),
-            )
-            .unwrap();
+        let told = |l: &str| cut(l) && l.contains("bh-");
+        assert!(err.lines().any(told), "{left:?}: {err}");
         // The daemon may still be at the cancelled run's `rm`, which no start can repeat.
         let removing = || {
             let filter = ["--filter", "status=removing", "--no-trunc"];
@@ -1227,6 +1234,7 @@ fn sigint_isolated_exits_130_and_removes_containers() {
             .current_dir(&checkout.dir)
             .output()
             .unwrap();
+        let next = finished(next);
         let still: Vec<String> = owned_by(pid)
             .into_iter()
             .filter(|line| line.ends_with(&owner))

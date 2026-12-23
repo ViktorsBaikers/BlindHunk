@@ -145,18 +145,22 @@ stays on disk and remains exportable and purgeable under that ID. Moving only a 
 - A bare hub (`.git` naming a bare repository) is refused at the hub and works in its worktrees.
 - A `.git` that is unreadable, or holds something that is no repository, refuses the plain directories below it.
 - A bare repository inside a work tree is seen as part of that work tree.
-- A URL whose user name or password holds a raw `/` or space, or that was cut without a mark (`...`, `…`, `[N chars]`),
-  is not recognised as holding userinfo, so it is stored, printed and exported as it is; in a URL such characters have
-  to be percent-encoded.
+- Recorded argv, messages such as remedies and diagnostics, and exports recognise a URL login only as
+  `scheme://user[:password]@` with no raw `/` or space before the `@` (in a URL such characters have to be
+  percent-encoded). Everything else stays as it is, for example a cut login (with or without a mark), `//user@host`,
+  escaped slashes (`https:\/\/user@host`). The cache check also recognises the last two and marked cuts (`...`, `…`,
+  `[N chars]`), and then does not store the result.
 - `:/text` does not resolve; use `^{/text}`.
 - Git resolves a revision by its own rules (`git help revisions`) and often says nothing when another commit may be
   meant; only a full commit ID always names the same commit. The record and the text output show the commits compared,
   with `--merge-base` the merge base instead of the commit named as base. Examples: an abbreviated ID in a clone that
   lacks the meant commit, a shallow one above all (there a name can also be a branch although the full clone has a tag
-  of that name too); a pushed tag that looks like an abbreviated ID or `git describe` output; `<ref>@{<date>}` without a
-  time (the current time of day is used), with slashes (month or day first depends on the date) or only partly readable
-  (`main@{2026-12-32}`), so write `main@{2026-12-20 23:59}`; `@{-1}`; `FETCH_HEAD` after a fetch of several refs; the
-  first of several best merge bases; `^{/text}`, whoever wrote the matching message.
+  of that name too); a pushed tag that looks like an abbreviated ID or `git describe` output; `<text>-g<hex>` (read as
+  that ID whatever the text names); `<ref>@{<date>}` without a time (the current time of day is used), with slashes
+  (month or day first depends on the date) or only partly readable (`main@{2026-12-32}`), so write
+  `main@{2026-12-20 23:59}`; `@{-1}` (what the last checkout left: a branch name as it is now, or the commit of a
+  detached HEAD); `FETCH_HEAD` after a fetch of several refs; the first of several best merge bases; `^{/text}` (the
+  youngest match, whoever wrote it).
 - A relative `LOCPATH`, `LOCALE_ARCHIVE` or `TZDIR` is looked up from the top of the work tree, not from the caller's
   directory.
 - A `blindhunk` that is killed outright does not end a git it started; that git ends by itself unless a file of the

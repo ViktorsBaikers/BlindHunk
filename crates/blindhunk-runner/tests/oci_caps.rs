@@ -4,19 +4,18 @@
 
 mod support;
 
-use blindhunk_runner::execute;
 use blindhunk_runner::oci::images::{BUSYBOX, PYTHON};
 use blindhunk_runner::outcome::{
     Cap, CapRecord, CapStatus, RunObserver, RunResult, Start, Termination,
 };
 use blindhunk_runner::plan::{Arg, Context, ImageRef, Plan, Tier};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::{Labelled, docker, docker_gate, remove_container, tolerated, watchdog};
+use support::{
+    LATE, Labelled, docker, docker_gate, execute, remove_container, tolerated, watchdog,
+};
 
 /// The wall cap of a run that is meant to reach it.
 const WALL: Duration = Duration::from_secs(3);
@@ -66,29 +65,14 @@ impl Env {
         let (program, log) = (dir.join("docker"), dir.join("log"));
         // `plan` is touched as the run's own program is started.
         let body = format!(
-            "#!/bin/sh\n[ \"$1\" = probe ] && exit\necho \"$*\" >> '{}'\ncase \"$*\" in *'/env -i '*) : > '{}';; esac\n{before}\nexec docker \"$@\"\n",
+            "echo \"$*\" >> '{}'\ncase \"$*\" in *'/env -i '*) : > '{}';; esac\n{before}\nexec docker \"$@\"",
             log.display(),
             dir.join("plan").display()
         );
-        std::fs::write(&program, body).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Another test's fork can hold the script open for writing until it execs.
-        while Command::new(&program)
-            .arg("probe")
-            .status()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy)
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        support::script(&program, &body);
         (program, log)
     }
 }
-
-/// What a run names when its cleanup calls, under load, overran their shared deadline.
-const LATE: [&str; 2] = [
-    "the cleanup deadline of a stopped run passed",
-    "the output of docker ps was not read to its end in time",
-];
 
 /// Runs the plan and checks what every run must leave: no scratch, and no container unless the
 /// run says its cleanup deadline cut the removal. A run that a cap or a cancel stopped, or whose
@@ -144,9 +128,6 @@ fn timed(plan: &Plan, ctx: &Context) -> (RunResult, Duration) {
                 && LATE.iter().any(|why| r.contains(why))
         };
         assert!(risks.iter().any(told), "container left: {risks:?}");
-        tolerated(&format!(
-            "cleanup of {name} overran, left its container and said so: {risks:?}"
-        ));
         for id in left.lines() {
             remove_container(id);
         }
@@ -898,9 +879,20 @@ fn a_working_docker_cleans_up_a_capped_run_in_the_default_time() {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        let clean = containers.is_empty()
-            && scratch.is_empty()
-            && !risks.iter().any(|r| r.starts_with("left behind: "));
+        // Only a leftover that the run lays to its deadline is forgiven.
+        let told: Vec<&String> = risks
+            .iter()
+            .filter(|r| r.starts_with("left behind: "))
+            .collect();
+        let late = |r: &&String| LATE.iter().any(|why| r.contains(why));
+        let named = |what: &str| told.iter().any(|r| r.contains(what));
+        assert!(
+            told.iter().all(late)
+                && (containers.is_empty() || named(&format!("bh-{}", ctx.run_id)))
+                && scratch.iter().all(|s| named(&s.to_string_lossy())),
+            "containers {containers:?}, scratch {scratch:?}, risks {risks:?}"
+        );
+        let clean = containers.is_empty() && scratch.is_empty() && told.is_empty();
         if !clean {
             tolerated(&format!(
                 "attempt {attempt} of 3, run {}, was not clean: containers {containers:?}, scratch {scratch:?}, risks {risks:?}",

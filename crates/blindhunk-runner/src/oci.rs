@@ -1859,19 +1859,14 @@ mod tests {
     }
 
     fn fake_docker(dir: &Path, body: &str) -> PathBuf {
-        let fake = dir.join("docker");
-        let text = format!("#!/bin/sh\n[ \"$1\" = probe ] && exit\n{body}");
-        std::fs::write(&fake, text).unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        let (draft, fake) = (dir.join("docker.draft"), dir.join("docker"));
+        std::fs::write(&draft, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&draft, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        // Another test's fork can hold the script open for writing until it execs.
-        while Command::new(&fake)
-            .arg("probe")
-            .status()
-            .is_err_and(|e| e.kind() == io::ErrorKind::ExecutableFileBusy)
-        {
-            std::thread::sleep(SLICE);
-        }
+        // `cp` writes the file that runs: a write descriptor held here would be inherited by
+        // another test's fork and make the script "Text file busy".
+        let copy = Command::new("cp").arg("-p").args([&draft, &fake]).status();
+        assert!(copy.unwrap().success());
         fake
     }
 

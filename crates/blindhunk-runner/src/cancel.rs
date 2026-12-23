@@ -86,6 +86,6 @@ mod tests {
             unreachable!("the second SIGINT must end the process");
         }
         let out = in_child("cancel::tests::second_signal_restores_the_default_action");
-        assert_eq!(out.status.signal(), Some(libc::SIGINT));
+        assert_eq!(out.status.signal(), Some(libc::SIGINT), "{out:?}");
     }
 }

@@ -5,7 +5,6 @@
 
 mod support;
 
-use blindhunk_runner::execute;
 use blindhunk_runner::oci::images::{BUSYBOX, Image, NODE, PYTHON};
 use blindhunk_runner::outcome::{
     Backend, Cap, CapStatus, ISOLATED_NOTE, ISOLATED_RISKS, Refusal, RefusalCode, RunObserver,
@@ -29,7 +28,7 @@ use support::{
     AWS_SENTINEL, GITHUB_SENTINEL, SOCK_SENTINEL, docker_gate, script, sentinel_env, survivors,
     watchdog,
 };
-use support::{Labelled, docker, tolerated};
+use support::{LATE, Labelled, docker, execute};
 
 const REMEDY: &str = "blindhunk demo prepare --runtime python --apply";
 
@@ -133,16 +132,9 @@ fn gone_or_told(r: &RunResult, id: &str) {
         return;
     }
     let named = format!("left behind: cannot remove the container bh-{id}:");
-    let late = [
-        "the cleanup deadline of a stopped run passed",
-        "the output of docker ps was not read to its end in time",
-    ];
-    let told = |r: &String| r.starts_with(&named) && late.iter().any(|why| r.contains(why));
+    let told = |r: &String| r.starts_with(&named) && LATE.iter().any(|why| r.contains(why));
     let risks = &r.execution.residual_risks;
     assert!(risks.iter().any(told), "container left: {risks:?}");
-    tolerated(&format!(
-        "cleanup of bh-{id} overran, left its container and said so: {risks:?}"
-    ));
 }
 
 fn empty_dir(path: &Path) -> bool {
@@ -1704,7 +1696,7 @@ fn cleanup_after_a_cancel_or_timeout_shares_one_deadline() {
             plan.caps.wall_time = Duration::from_secs(1);
         }
         plan.caps.stdout = 1000;
-        let r = execute(&plan, &ctx);
+        let r = blindhunk_runner::execute(&plan, &ctx);
         // From the cancel; a cap that collection found, from the end of that call; otherwise from
         // the first poll, one second before the run is stopped. A cap that `df` finds also waits
         // for the 5 s that the `df` calls share.
@@ -1780,7 +1772,7 @@ fn the_cleanup_deadline_starts_outside_the_poll_loop() {
             }
             due
         });
-        let r = execute(&iso("true"), &ctx);
+        let r = blindhunk_runner::execute(&iso("true"), &ctx);
         // From the cancel; otherwise from the failed `df`.
         let took = raised
             .lock()
@@ -1922,7 +1914,7 @@ fn a_create_whose_client_was_killed_is_told() {
             seen.as_ref().is_some_and(|marker| marker.exists())
                 || ending.cancel.load(Ordering::SeqCst) && asked.fetch_add(1, Ordering::SeqCst) > 0
         });
-        let r = execute(&iso("true"), &ctx);
+        let r = blindhunk_runner::execute(&iso("true"), &ctx);
         let cancelled = r.termination == Termination::Cancelled;
         assert_eq!(cancelled, !cancel.is_empty(), "{tag}");
         assert_eq!(made.exists(), cancel != "start", "{tag}");
@@ -2057,7 +2049,7 @@ fn a_held_pipe_does_not_delay_the_cleanup_deadline() {
             plan.caps.artifact_bytes = 8;
             plan.artifacts = vec!["big".into()];
         }
-        let r = execute(&plan, &ctx);
+        let r = blindhunk_runner::execute(&plan, &ctx);
         let from = if *ends == cancel {
             after
         } else {

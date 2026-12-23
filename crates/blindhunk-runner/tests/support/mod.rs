@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! Shared test helpers: injected contexts, plan and probe builders, a recording observer.
 
-use blindhunk_runner::outcome::{RunObserver, Start};
+use blindhunk_runner::outcome::{RunObserver, RunResult, Start};
 use blindhunk_runner::plan::{
     Arg, Caps, Context, DockerCli, ImageRef, Plan, PlanKind, RunnerMapping, Tier,
 };
@@ -167,6 +167,28 @@ pub fn script(path: &Path, body: &str) -> std::path::PathBuf {
         .status();
     assert!(copy.unwrap().success());
     path.to_path_buf()
+}
+
+/// What a run names when its cleanup calls, under load, overran their shared deadline.
+pub const LATE: [&str; 2] = [
+    "the cleanup deadline of a stopped run passed",
+    "the output of docker ps was not read to its end in time",
+];
+
+/// `blindhunk_runner::execute` for the Docker tests. A cut removal is a tolerated outcome even
+/// when the daemon finished it before the test looks, so it is told from what the run said. A
+/// test whose subject is that leftover calls the runner itself.
+pub fn execute(plan: &Plan, ctx: &Context) -> RunResult {
+    let r = blindhunk_runner::execute(plan, ctx);
+    let cut = |r: &&String| {
+        r.starts_with("left behind: cannot remove ") && LATE.iter().any(|why| r.contains(why))
+    };
+    let late: Vec<_> = r.execution.residual_risks.iter().filter(cut).collect();
+    if !late.is_empty() {
+        let id = &ctx.run_id;
+        tolerated(&format!("cleanup of bh-{id} overran and said so: {late:?}"));
+    }
+    r
 }
 
 /// Past libtest's capture: a pass by a further attempt or a tolerated outcome must not look like

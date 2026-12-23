@@ -247,9 +247,10 @@ code breaks too is not listed: it cannot be told from a test that the change mad
 ## Redaction and untrusted data
 
 Redacted: in recorded `argv`, the values of `--password`, `--token`, `--secret`, `--api-key` and `-p`,
-`Authorization:` header values and URL logins (`user:password@`); in remedies, refusal diagnostics, capability check details, leftover
-notes and `prepare` errors, URL logins. A login that is
-[not recognised](snapshot-record.md#accepted-limits) stays as it is. The attached form
+`Authorization:` header values and URL logins; in remedies, refusal diagnostics, capability check details, leftover
+notes and `prepare` errors, URL logins. A URL login is recognised only as `scheme://user[:password]@` with no raw `/` or
+space before the `@`; any other form, for example a cut login, `//user@host` or escaped slashes,
+[stays as it is](snapshot-record.md#accepted-limits). The attached form
 `-pSECRET` is not redacted. Environment values are stored only as keyed hashes.
 
 Not redacted: failure messages, test names, probe values and runner versions are kept verbatim. Flags outside the

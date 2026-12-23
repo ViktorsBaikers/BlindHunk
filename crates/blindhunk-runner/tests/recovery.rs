@@ -4,7 +4,6 @@
 
 mod support;
 
-use blindhunk_runner::execute;
 use blindhunk_runner::journal::{Journal, RecoverReport, recover};
 use blindhunk_runner::local::procfs::read_stat;
 use blindhunk_runner::oci::images::BUSYBOX;
@@ -22,7 +21,9 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use support::{Labelled, docker, docker_gate, remove_container, script, sh, tolerated, watchdog};
+use support::{
+    LATE, Labelled, docker, docker_gate, execute, remove_container, script, sh, tolerated, watchdog,
+};
 
 fn temp() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
@@ -866,14 +867,10 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
         };
         assert!(told("a mount at"), "run {number}: {risks:?}");
         // Under load the listings and the removal can overrun their shared deadline.
-        let late = [
-            "the cleanup deadline of a stopped run passed",
-            "the output of docker ps was not read to its end in time",
-        ];
         let overran = risks.iter().any(|r| {
             r.starts_with("left behind: ")
                 && r.contains("container")
-                && late.iter().any(|why| r.contains(why))
+                && LATE.iter().any(|why| r.contains(why))
         });
         assert!(
             told("container") == *stuck || (!*stuck && overran),
@@ -881,11 +878,6 @@ fn a_mount_under_the_scratch_stops_removal_in_a_run_and_in_recovery() {
         );
         let name = format!("container bh-{run}:");
         assert!(!told("container") || told(&name), "run {number}: {risks:?}");
-        if !*stuck && overran {
-            tolerated(&format!(
-                "cleanup of {run} (run {number}) overran, left its container and said so: {risks:?}"
-            ));
-        }
         let path = journal.join(format!("{run}.jsonl"));
         assert!(path.exists(), "the entry of a leftover is gone");
         let target = observer.mounted.lock().unwrap().clone().unwrap();

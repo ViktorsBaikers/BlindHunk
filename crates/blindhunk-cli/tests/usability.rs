@@ -219,16 +219,13 @@ fn a_relative_store_is_the_same_error_at_both_tiers() {
 
 /// An executable script that is ready to run.
 fn script(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    // Another test's fork can hold the script open for writing until it execs.
-    while Command::new(path)
-        .arg("probe")
-        .output()
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy)
-    {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    let draft = path.with_extension("draft");
+    fs::write(&draft, text).unwrap();
+    fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
+    // `cp` writes the file that runs: a write descriptor held here would be inherited by another
+    // test's fork and make the script "Text file busy".
+    let copy = Command::new("cp").arg("-p").args([&draft, path]).status();
+    assert!(copy.unwrap().success());
 }
 
 /// A `docker` that answers like the real one until `fails`, and then says `message`.

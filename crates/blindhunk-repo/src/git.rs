@@ -1320,9 +1320,13 @@ pub(crate) mod tests {
 
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let (draft, path) = (dir.join(format!("{name}.draft")), dir.join(name));
+        fs::write(&draft, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
+        // `cp` writes the file that runs: a write descriptor held here would be inherited by
+        // another test's fork and make the script "Text file busy".
+        let copy = Command::new("cp").arg("-p").args([&draft, &path]).status();
+        assert!(copy.unwrap().success());
         path
     }
 
@@ -1374,15 +1378,7 @@ pub(crate) mod tests {
         git.program = stub.into();
         git.timeout = Duration::from_millis(300);
         let start = Instant::now();
-        // A parallel test's fork can briefly hold the just-written stub open for writing (ETXTBSY).
-        let err = loop {
-            match git.is_shallow().unwrap_err() {
-                GitError::Io(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                other => break other,
-            }
-        };
+        let err = git.is_shallow().unwrap_err();
         assert!(matches!(err, GitError::TimedOut(_)), "{err}");
         assert!(
             start.elapsed() < Duration::from_secs(4),
@@ -1482,14 +1478,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let check = |reported: &str| {
             let stub = script(tmp.path(), "git", &format!("echo '{reported}'"));
-            loop {
-                match check_version(&stub, OsStr::new("/usr/bin")) {
-                    Err(GitError::Io(e)) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    other => break other,
-                }
-            }
+            check_version(&stub, OsStr::new("/usr/bin"))
         };
         assert!(matches!(
             check("git version 2.43.9"),

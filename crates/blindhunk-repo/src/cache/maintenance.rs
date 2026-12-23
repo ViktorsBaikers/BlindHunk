@@ -561,19 +561,27 @@ mod tests {
     fn move_aside_never_overwrites_an_earlier_copy() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("cache.sqlite");
-        std::fs::write(&db, "new").unwrap();
+        let files = ["", "-wal", "-shm"];
+        let beside = |s: &str| dir.path().join(format!("cache.sqlite{s}"));
+        for suffix in files {
+            std::fs::write(beside(suffix), format!("new{suffix}")).unwrap();
+        }
         // Taken for this second and the next ones, however late the move reads the clock.
         let at = now();
         let earlier: Vec<PathBuf> = (at..at + 60)
-            .map(|t| dir.path().join(format!("cache.sqlite.corrupt-{t}")))
+            .flat_map(|t| files.map(|s| dir.path().join(format!("cache.sqlite.corrupt-{t}{s}"))))
             .collect();
         for path in &earlier {
             std::fs::write(path, "earlier").unwrap();
         }
         let kept = move_aside(&db).unwrap();
-        assert!(kept.to_str().unwrap().ends_with("-1"), "{kept:?}");
-        assert_eq!(std::fs::read(&kept).unwrap(), b"new");
-        assert!(!db.exists());
+        let name = kept.to_str().unwrap();
+        assert!(name.ends_with("-1"), "{kept:?}");
+        for suffix in files {
+            let moved = std::fs::read(format!("{name}{suffix}")).unwrap();
+            assert_eq!(moved, format!("new{suffix}").into_bytes(), "{suffix}");
+            assert!(!beside(suffix).exists(), "{suffix}");
+        }
         assert!(
             earlier
                 .iter()
