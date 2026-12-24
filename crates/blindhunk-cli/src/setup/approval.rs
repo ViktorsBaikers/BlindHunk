@@ -44,10 +44,27 @@ pub(super) fn config_failed(e: ConfigError, fix_file: &'static str) -> CliError 
     error
 }
 
+/// Why nothing may open the database at `db` for writing.
+enum Leftover {
+    /// A write-ahead log with content is beside no database, which opening the database would
+    /// drop with the approvals and transactions in it.
+    Lost(String),
+    /// A path cannot be examined.
+    Shut(String),
+    /// The database is a link that cannot be followed.
+    Link(String),
+}
+
 /// Why nothing may open the database at `db` for writing, and whether that is because a path
-/// cannot be examined. The other reason is a write-ahead log with content beside no database,
-/// which opening the database would drop with the approvals and transactions in it.
+/// cannot be examined.
 pub(super) fn leftover(db: &Path) -> Option<(bool, String)> {
+    Some(match examine(db)? {
+        Leftover::Lost(why) => (false, why),
+        Leftover::Shut(why) | Leftover::Link(why) => (true, why),
+    })
+}
+
+fn examine(db: &Path) -> Option<Leftover> {
     let mut log = db.as_os_str().to_owned();
     log.push("-wal");
     let log = Path::new(&log);
@@ -55,7 +72,7 @@ pub(super) fn leftover(db: &Path) -> Option<(bool, String)> {
     let shut = |path: &Path, e: io::Error| {
         let path = path.display();
         let why = format!("{path} cannot be examined: {e}; make its directory accessible");
-        Some((true, why))
+        Some(Leftover::Shut(why))
     };
     // The log first: SQLite makes it only after the first page of the database, so a database
     // that is just being created is never taken for lost.
@@ -65,31 +82,42 @@ pub(super) fn leftover(db: &Path) -> Option<(bool, String)> {
         Err(e) if absent(&e) => false,
         Err(e) => return shut(log, e),
     };
+    let link = db.symlink_metadata().is_ok_and(|m| m.is_symlink());
     match db.metadata() {
         Ok(m) if m.len() > 0 => None,
+        // Its directory is not what stands in the way: the link leads in a circle or nowhere.
+        Err(e) if link => {
+            let path = db.display();
+            let why = format!("{path} is a link that cannot be followed: {e}; move the link aside");
+            Some(Leftover::Link(why))
+        }
         Err(e) if !absent(&e) => shut(db, e),
         _ => holds.then(|| {
             let log = log.display();
             let why = format!(
                 "{log} is left beside a missing or empty database; move it aside and keep it"
             );
-            (false, why)
+            Leftover::Lost(why)
         }),
     }
 }
 
 /// Refuses, before anything opens the database at `db` for writing, while it is lost (the remedy
-/// is `lost`) or cannot be examined (`shut`).
+/// is `lost`), cannot be examined (`shut`) or is a link that cannot be followed (`link`).
 pub(super) fn refuse_leftover(
     db: &Path,
     lost: &'static str,
     shut: &'static str,
+    link: &'static str,
 ) -> Result<(), CliError> {
-    let Some((unexamined, why)) = leftover(db) else {
-        return Ok(());
+    let (why, remedy) = match examine(db) {
+        None => return Ok(()),
+        Some(Leftover::Lost(why)) => (why, lost),
+        Some(Leftover::Shut(why)) => (why, shut),
+        Some(Leftover::Link(why)) => (why, link),
     };
     let mut error = store_error(StoreError::Store(why));
-    error.remedy = Some(if unexamined { shut } else { lost });
+    error.remedy = Some(remedy);
     Err(error)
 }
 
@@ -278,6 +306,7 @@ fn record(id: &str, digest: &str, data: &Location) -> Result<(), CliError> {
         &db,
         "move the log named in the message aside and keep it, then rerun `blindhunk config approve`",
         "make the store directory that holds the path named in the message accessible, then rerun `blindhunk config approve`",
+        "move the link named in the message aside, then rerun `blindhunk config approve`",
     )?;
     Store::open(data)
         .and_then(|store| store.setup(SetupScope::Project(id)))

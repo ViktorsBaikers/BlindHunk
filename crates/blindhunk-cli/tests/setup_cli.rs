@@ -483,3 +483,18 @@ fn setup_handler_errors_name_their_command() {
         assert!(own || !points, "{name}: {error}");
     }
 }
+
+/// A release build has no host at `--scope user`: no hint may name an install there.
+#[cfg(not(feature = "test-hooks"))]
+#[test]
+fn a_release_build_names_no_install_that_it_refuses() {
+    let env = Env::new();
+    let repo = setup_support::doctor_mixed(&env);
+    for action in ["update", "rollback", "uninstall"] {
+        let out = run(&env, &repo, &["install", action, "--scope", "user"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(said.contains("`blindhunk install` installs it"), "{said}");
+        assert!(!said.contains("blindhunk install --scope user"), "{said}");
+    }
+}

@@ -1,12 +1,13 @@
 //! The write-ahead journal of install transactions, and the only code that changes a target.
-//! `FileRow::temp` of a written file is relative to the scope root, through the real directories.
+//! `FileRow::temp` of a changed file is relative to the scope root, through the real directories.
+//! A row without one records no change of a file (a directory, a cut, a released record).
 //!
 //! The intent, with the name of every temporary file, is committed before the first change. A
 //! target is written through a temporary file beside it and an open handle of its directory, so a
 //! component swapped for a link leads nowhere outside the scope root. Every ending leaves either
 //! the old files and no committed transaction, or a pending transaction.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io::{self, ErrorKind, Write};
@@ -14,7 +15,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use blindhunk_repo::identity::file_digest;
@@ -24,13 +25,25 @@ use blindhunk_repo::walk;
 use serde_json::json;
 
 use super::block::{self, Located};
-use super::guard::{Guarded, ScopeRoot, has_acl, io_failed, parents, scope_guard};
+use super::guard::{
+    Guarded, ScopeRoot, guard_unpublished, has_acl, io_failed, parents, scope_guard,
+};
 use super::registry::{self, Format, Scope, Strategy};
 use crate::cli::{CliError, ErrorCode};
 use crate::render::cell;
 
 /// `FileRow::block` of a directory that a transaction creates; no block id can be it.
 pub(super) const DIRECTORY: &str = "/";
+
+/// `FileRow::block` of the row after a removed region: `prev_region` holds the offset where the
+/// region stood and how many bytes of its separator stayed, so that a revert puts back the exact
+/// file (DEC-042). No block id can be it.
+pub(super) const CUT: &str = "@";
+
+/// Whether the row is one of a block or of a separate file.
+pub(super) fn is_block(row: &FileRow) -> bool {
+    row.block != DIRECTORY && row.block != CUT
+}
 
 /// The `--scope` flag of the repair of a journal.
 pub(super) fn repair_flag(scope: Scope) -> &'static str {
@@ -54,16 +67,78 @@ pub(super) fn same_file(recorded: &str, path: &Path) -> bool {
             && real(recorded).is_some_and(|dir| real(path) == Some(dir)))
 }
 
-/// What the transactions of one journal amount to; the rows of directories are left out.
+/// What the transactions of one journal amount to.
 #[derive(Default)]
 pub(super) struct Net {
-    /// Every row of the committed transactions, in order.
+    /// Every block row of the committed transactions, in order.
     pub committed: Vec<FileRow>,
-    /// What they left installed.
+    /// What they left installed, the newest block of a file last.
     pub installed: Vec<FileRow>,
-    /// The rows of pending transactions, and whether there is one.
+    /// The block rows of pending transactions, and whether there is one.
     pub pending: Vec<FileRow>,
     pub unfinished: bool,
+    /// The directories that committed transactions created.
+    pub directories: Vec<PathBuf>,
+    /// The installed files that an install created.
+    pub created: HashSet<String>,
+}
+
+pub(super) fn same_block(a: &FileRow, b: &FileRow) -> bool {
+    a.adapter == b.adapter && a.block == b.block && a.path == b.path
+}
+
+impl Net {
+    fn add(&mut self, rows: Vec<FileRow>) {
+        let directories = rows.iter().filter(|r| r.block == DIRECTORY);
+        self.directories
+            .extend(directories.map(|r| PathBuf::from(&r.path)));
+        let rows: Vec<FileRow> = rows.into_iter().filter(is_block).collect();
+        for row in &rows {
+            // A separate file has no block and no region.
+            let stays = if row.block.is_empty() {
+                row.post_digest.is_some()
+            } else {
+                row.new_region.is_some()
+            };
+            let found = self.installed.iter().position(|r| same_block(r, row));
+            match found {
+                // A replaced block keeps its place among the blocks of its file, and so does one
+                // that was put back: `uninstall` takes them out in the opposite order.
+                Some(at) if stays => self.installed[at] = row.clone(),
+                Some(at) => {
+                    self.installed.remove(at);
+                }
+                None if stays => self.installed.push(row.clone()),
+                None => {}
+            }
+        }
+        for row in &rows {
+            let inserted = |r: &FileRow| {
+                rows.iter()
+                    .any(|new| same_block(new, r) && new.prev_region.is_none())
+            };
+            let mut recorded = self.installed.iter().filter(|r| r.path == row.path);
+            if !self.installed.iter().any(|r| r.path == row.path) {
+                self.created.remove(&row.path);
+            } else if row.created {
+                self.created.insert(row.path.clone());
+            } else if recorded.all(inserted)
+                && !rows.iter().any(|r| r.path == row.path && r.created)
+            {
+                // Every block went into a file that was there without one: the user's file.
+                self.created.remove(&row.path);
+            }
+        }
+        // A directory below which nothing is installed any more is no longer blindhunk's: one
+        // that the user makes again stays (DEC-055).
+        let installed = &self.installed;
+        self.directories.retain(|dir| {
+            installed
+                .iter()
+                .any(|r| Path::new(&r.path).starts_with(dir))
+        });
+        self.committed.extend(rows);
+    }
 }
 
 /// The one fold of a journal: `transactions` in order, and `files` reads the rows of one.
@@ -72,34 +147,17 @@ pub(super) fn replay(
     files: impl Fn(&str) -> Result<Vec<FileRow>, StoreError>,
 ) -> Result<Net, StoreError> {
     let mut net = Net::default();
-    let mut installed = BTreeMap::new();
     for txn in transactions {
-        if txn.state == TxnState::Aborted {
-            continue;
-        }
-        let rows = files(&txn.id)?.into_iter().filter(|r| r.block != DIRECTORY);
-        if txn.state == TxnState::Pending {
-            net.unfinished = true;
-            net.pending.extend(rows);
-            continue;
-        }
-        for row in rows {
-            let key = (row.adapter.clone(), row.block.clone(), row.path.clone());
-            // A separate file has no block and no region.
-            let stays = if row.block.is_empty() {
-                row.post_digest.is_some()
-            } else {
-                row.new_region.is_some()
-            };
-            if stays {
-                installed.insert(key, row.clone());
-            } else {
-                installed.remove(&key);
+        match txn.state {
+            TxnState::Aborted => {}
+            TxnState::Pending => {
+                net.unfinished = true;
+                net.pending
+                    .extend(files(&txn.id)?.into_iter().filter(is_block));
             }
-            net.committed.push(row);
+            TxnState::Committed => net.add(files(&txn.id)?),
         }
     }
-    net.installed = installed.into_values().collect();
     Ok(net)
 }
 
@@ -107,10 +165,12 @@ pub(super) fn replay(
 pub(super) struct BlockChange {
     pub adapter: &'static str,
     pub adapter_version: u32,
-    /// Empty for a separate file.
-    pub block: &'static str,
+    /// Empty for a separate file, whose regions are its whole content.
+    pub block: String,
     pub prev_region: Option<Vec<u8>>,
     pub new_region: Option<Vec<u8>>,
+    /// Of a removed region: where it stood, and how many bytes of its separator stayed.
+    pub cut: Option<(usize, usize)>,
 }
 
 /// The new content of one target.
@@ -118,7 +178,8 @@ pub(super) struct Change {
     pub at: Guarded,
     /// The digest the plan read; `None` for a file to create.
     pub before: Option<String>,
-    pub bytes: Vec<u8>,
+    /// `None` for a file to delete.
+    pub bytes: Option<Vec<u8>>,
     /// The exact mode of the written file.
     pub mode: u32,
     /// The group of the file that is replaced.
@@ -130,7 +191,8 @@ pub(super) struct Change {
 
 /// Where a write stopped.
 pub(super) struct Failed {
-    pub error: CliError,
+    /// Boxed here and in `Unreverted`: `CliError` alone nearly fills the size a `Result` may have.
+    pub error: Box<CliError>,
     /// The target holds the new bytes.
     pub renamed: bool,
     /// The temporary file could not be removed.
@@ -238,9 +300,9 @@ fn open_below(root: &ScopeRoot, dirs: &[OsString]) -> io::Result<OwnedFd> {
 }
 
 /// Writes the bytes of a temporary file and gives it its group and exact mode.
-fn fill(temp: OwnedFd, change: &Change) -> io::Result<()> {
+fn fill(temp: OwnedFd, bytes: &[u8], change: &Change) -> io::Result<()> {
     let mut file = File::from(temp);
-    file.write_all(&change.bytes)?;
+    file.write_all(bytes)?;
     // A default ACL of the directory must add no access, and the next install refuses a file with
     // an ACL.
     #[cfg(target_os = "linux")]
@@ -299,18 +361,22 @@ fn unchanged(change: &Change, held: &OwnedFd, name: &CStr) -> Result<OwnedFd, Cl
 }
 
 /// Puts the bytes of `change` at its target: temporary file, re-check, rename (a new file is
-/// hard-linked, which never replaces one) and directory sync. `step` is the number of the rename
-/// in a transaction, for the test hooks.
+/// hard-linked, which never replaces one) and directory sync; or re-checks and unlinks the target
+/// of a change without bytes. `step` is the number of the rename or unlink in a transaction, for
+/// the test hooks.
 pub(super) fn write_file(change: &Change, temp: &str, step: Option<usize>) -> Result<(), Failed> {
     let at = &change.at;
-    let early = |error| Failed {
-        error,
+    let early = |error: CliError| Failed {
+        error: Box::new(error),
         renamed: false,
         dirty: false,
     };
     let dir = open_below(&at.root, &at.dirs).map_err(|e| early(unsafe_parent(&at.path, &e)))?;
     let names = c_name(&at.name).and_then(|name| Ok((name, c_name(OsStr::new(temp))?)));
     let (name, temp) = names.map_err(|e| early(io_failed("name", &at.path, &e)))?;
+    let Some(bytes) = &change.bytes else {
+        return delete_file(change, &dir, &name, step);
+    };
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
     // A file that is there already is not ours: it is neither written nor removed.
     let file = openat(&dir, &temp, flags)
@@ -318,7 +384,7 @@ pub(super) fn write_file(change: &Change, temp: &str, step: Option<usize>) -> Re
     let mut renamed = false;
     let written = (|| {
         let failed = |e| io_failed("write", &at.path, &e);
-        fill(file, change).map_err(failed)?;
+        fill(file, bytes, change).map_err(failed)?;
         if let Some(n) = step {
             kill_before_rename(n);
             touch_before_rename(n, &at.real_path());
@@ -352,11 +418,37 @@ pub(super) fn write_file(change: &Change, temp: &str, step: Option<usize>) -> Re
     written.map_err(|error| {
         let dirty = remove_temp(&dir, &temp, step).is_err_and(|e| e.kind() != ErrorKind::NotFound);
         Failed {
-            error,
+            error: Box::new(error),
             renamed,
             dirty,
         }
     })
+}
+
+fn delete_file(
+    change: &Change,
+    dir: &OwnedFd,
+    name: &CStr,
+    step: Option<usize>,
+) -> Result<(), Failed> {
+    let at = &change.at;
+    let failed = |e| io_failed("remove", &at.path, &e);
+    let failure = |error: CliError, renamed| Failed {
+        error: Box::new(error),
+        renamed,
+        dirty: false,
+    };
+    if let Some(n) = step {
+        kill_before_rename(n);
+        touch_before_rename(n, &at.real_path());
+    }
+    let held = unchanged(change, dir, name).map_err(|e| failure(e, false))?;
+    unlink_at(&held, name, 0).map_err(|e| failure(failed(e), false))?;
+    if let Some(n) = step {
+        kill_after_rename(n);
+        fail_after_rename(n).map_err(|e| failure(failed(e), true))?;
+    }
+    sync_dir(&held).map_err(|e| failure(failed(e), true))
 }
 
 /// Removes the temporary file of the `step`-th rename.
@@ -405,10 +497,10 @@ fn make_dirs(change: &Change, made: &mut Vec<PathBuf>) -> Result<(), CliError> {
 /// Removes the directory `path` below `root` when it is empty; one that holds something stays.
 pub(super) fn remove_empty_dir(root: &ScopeRoot, path: &Path) -> Result<(), CliError> {
     let failed = |e| io_failed("remove the directory", path, &e);
-    let below = path
-        .strip_prefix(&root.path)
-        .ok()
-        .filter(|p| p.file_name().is_some());
+    // `..` would be opened as a directory like any other, and lead out of the root.
+    let below = path.strip_prefix(&root.path).ok().filter(|p| {
+        p.file_name().is_some() && p.components().all(|c| matches!(c, Component::Normal(_)))
+    });
     let Some(below) = below else {
         return Err(failed(ErrorKind::InvalidInput.into()));
     };
@@ -421,21 +513,26 @@ pub(super) fn remove_empty_dir(root: &ScopeRoot, path: &Path) -> Result<(), CliE
     match removed {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => Ok(()),
+        // A link or a file in its place: not the directory that was made.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => Ok(()),
         other => other.map_err(failed),
     }
 }
 
 /// Journals `changes` as one transaction, writes them and commits it. On a failure the files that
 /// were renamed are put back; when that cannot be done in full the transaction stays pending.
+/// `records` are rows of the transaction that change no file: a record that is dropped, or one
+/// that takes over what a file holds already.
 /// The caller holds the install lock of the scope.
 pub(super) fn apply(
     db: &SetupDb,
     scope: Scope,
     changes: &[Change],
+    records: &[FileRow],
     kind: TxnKind,
     rollback_of: Option<&str>,
 ) -> Result<String, CliError> {
-    let mut rows = Vec::new();
+    let mut rows = records.to_vec();
     let mut seen = HashSet::new();
     let mut files = Vec::with_capacity(changes.len());
     for change in changes {
@@ -469,22 +566,34 @@ pub(super) fn apply(
         let temp = format!(".{name}.bh-tmp-{}", random_hex().map_err(store_error)?);
         let below = at.dirs.iter().collect::<PathBuf>().join(&temp);
         let below = text(&below)?;
-        let post = file_digest(&change.bytes);
+        let post = change.bytes.as_deref().map(file_digest);
         let mut own = Vec::with_capacity(change.blocks.len());
         for block in &change.blocks {
-            own.push(FileRow {
+            let row = FileRow {
                 adapter: block.adapter.to_owned(),
                 adapter_version: block.adapter_version,
-                block: block.block.to_owned(),
+                block: block.block.clone(),
                 path: text(&at.path)?,
                 mode: change.mode,
                 pre_digest: change.before.clone(),
-                post_digest: Some(post.clone()),
+                post_digest: post.clone(),
                 prev_region: block.prev_region.clone(),
                 new_region: block.new_region.clone(),
                 created: change.before.is_none(),
                 temp: Some(below.clone()),
+            };
+            let cut = block.cut.map(|(at, kept)| FileRow {
+                block: CUT.to_owned(),
+                pre_digest: None,
+                post_digest: None,
+                prev_region: Some(format!("{at} {kept}").into_bytes()),
+                new_region: None,
+                created: false,
+                temp: None,
+                ..row.clone()
             });
+            own.push(row);
+            own.extend(cut);
         }
         rows.extend(own.iter().cloned());
         files.push((change, temp, own));
@@ -503,14 +612,18 @@ pub(super) fn apply(
         error
     })?;
     let mut made = Vec::new();
+    let mut roots = Vec::new();
     let mut renamed = Vec::new();
     let mut dirty = false;
     let failed = files
         .iter()
         .enumerate()
         .find_map(|(n, (change, temp, own))| {
-            if let Err(error) = make_dirs(change, &mut made) {
-                return Some(error);
+            let before = made.len();
+            let error = make_dirs(change, &mut made).err();
+            roots.extend(made[before..].iter().map(|_| &change.at.root));
+            if error.is_some() {
+                return error;
             }
             match write_file(change, temp, Some(n + 1)) {
                 Ok(()) => {
@@ -522,7 +635,7 @@ pub(super) fn apply(
                         renamed.push((&change.at.root, own));
                     }
                     dirty |= failed.dirty;
-                    Some(failed.error)
+                    Some(*failed.error)
                 }
             }
         });
@@ -548,14 +661,10 @@ pub(super) fn apply(
     };
     let mut faults = Vec::new();
     for (root, own) in renamed.iter().rev() {
-        faults.extend(revert_renamed(root, own).err());
+        faults.extend(revert_renamed(root, own, None).err().map(|u| *u.error));
     }
-    let root = changes.first().map(|c| Rc::clone(&c.at.root));
-    for dir in made.iter().rev() {
-        faults.extend(
-            root.as_deref()
-                .and_then(|root| remove_empty_dir(root, dir).err()),
-        );
+    for (root, dir) in roots.iter().zip(&made).rev() {
+        faults.extend(remove_empty_dir(root, dir).err());
     }
     let mut why: Vec<String> = faults.into_iter().map(|f| f.message).collect();
     let mut error = error;
@@ -604,31 +713,37 @@ pub(super) fn root_of(row: &FileRow) -> Option<&Path> {
 
 /// `recovery_pending` while a transaction of the journal of `scope` is pending; `files` reads its
 /// rows, `root` is the scope root of this run and `locked` says that no installer can be running.
+/// `go` is the directory that `repair` has to run in, when a `repair` here opens another journal.
 pub(super) fn refuse_if_pending(
     pending: &[Txn],
     files: impl Fn(&str) -> Result<Vec<FileRow>, StoreError>,
     scope: Scope,
     root: &Path,
     locked: bool,
+    go: Option<&Path>,
 ) -> Result<(), CliError> {
     let Some(txn) = pending.first() else {
         return Ok(());
     };
     let rows = files(&txn.id).map_err(store_error)?;
-    // Linked worktrees share the journal of the project scope: the repair runs where the files
-    // are. The user scope follows HOME, whatever the directory.
-    let other = rows
+    // `repair` puts every root of its journal back from wherever it runs (DEC-055 (4)). Where all
+    // rows are of another root, the message says where the files are.
+    let roots: Vec<&Path> = rows
         .iter()
         .filter(|row| row.block != DIRECTORY)
-        .find_map(root_of)
-        .filter(|found| *found != root)
-        .map(|found| {
-            let found = cell(&found.display().to_string());
-            match scope {
-                Scope::Project => format!(" in `{found}`"),
-                Scope::User => format!(" with HOME set to `{found}`"),
-            }
-        });
+        .filter_map(root_of)
+        .collect();
+    let other = roots.first().filter(|_| !roots.contains(&root));
+    let go = go.map(|go| cell(&go.display().to_string()));
+    let repair = format!("`{} --yes`", repair_command(scope));
+    let repair = match (&go, other) {
+        (Some(go), _) => format!("{repair} in `{go}` repairs it"),
+        (None, Some(found)) => format!(
+            "{repair} repairs it; its files are below `{}`",
+            cell(&found.display().to_string())
+        ),
+        (None, None) => format!("{repair} repairs it"),
+    };
     let (state, once) = if locked {
         ("interrupted and pending", "")
     } else {
@@ -637,109 +752,360 @@ pub(super) fn refuse_if_pending(
     let mut error = CliError::new(
         ErrorCode::RecoveryPending,
         format!(
-            "transaction {} ({}, {} scope) is {state}; {once}`{} --yes`{} repairs it",
+            "transaction {} ({}, {} scope) is {state}; {once}{repair}",
             cell(&txn.id),
             txn.kind.as_str(),
             scope.as_str(),
-            repair_command(scope),
-            other.unwrap_or_default(),
         ),
     );
     error.pending = Some(repair_flag(scope));
-    error.details = Some(json!({"txn_id": cell(&txn.id), "paths": shown_paths(&rows)}));
+    let mut details = json!({"txn_id": cell(&txn.id), "paths": shown_paths(&rows)});
+    // The remedy goes there.
+    if let Some(go) = go {
+        details["root"] = go.into();
+    }
+    error.details = Some(details);
     Err(error)
 }
 
-/// Puts one target of a transaction back: `rows` are its journal rows, all of one file, whose
-/// absolute path lies below `root`. Only the journaled regions are taken out, so what the user
-/// wrote outside them stays; a file the transaction created goes only while it holds exactly what
-/// was written. The temporary file of the rows is removed first.
-pub(super) fn revert_renamed(root: &Rc<ScopeRoot>, rows: &[FileRow]) -> Result<(), CliError> {
-    let Some(first) = rows.first() else {
+/// Why a target of a transaction was not put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Left {
+    /// It holds something else than the transaction left: it is the user's now.
+    Edited,
+    /// It is gone, so what the journal records of it is missing.
+    Removed,
+    /// It cannot be examined or written, or the scope guard refuses it.
+    Stuck,
+}
+
+#[derive(Debug)]
+pub(super) struct Unreverted {
+    pub error: Box<CliError>,
+    pub left: Left,
+}
+
+impl From<CliError> for Unreverted {
+    fn from(error: CliError) -> Self {
+        Self {
+            error: Box::new(error),
+            left: Left::Stuck,
+        }
+    }
+}
+
+fn cannot(path: &str, why: &str) -> CliError {
+    CliError::new(
+        ErrorCode::IoError,
+        format!("cannot restore `{}`: {}", cell(path), cell(why)),
+    )
+}
+
+/// The first row of one file that changed it, with its path below the root, the directories on
+/// the way, how many of them are missing, and the name of its temporary file.
+type Journaled<'a> = (&'a FileRow, String, Vec<OsString>, usize, &'a str);
+
+/// The temporary file of the rows of one file: its path below the scope root and its real
+/// directory there; `None` when no row changed the file.
+fn temp_of<'a>(root: &ScopeRoot, rows: &'a [FileRow]) -> Result<Option<Journaled<'a>>, CliError> {
+    let Some(first) = rows.iter().find(|row| row.temp.is_some()) else {
+        return Ok(None);
+    };
+    let path = Path::new(&first.path);
+    let rel = path.strip_prefix(&root.path).ok().and_then(Path::to_str);
+    let rel = rel.ok_or_else(|| cannot(&first.path, "it is not below the scope root"))?;
+    let journaled = first.temp.as_deref().map(Path::new);
+    let temp = journaled.and_then(Path::file_name).and_then(OsStr::to_str);
+    let temp = temp
+        .filter(|t| t.contains(".bh-tmp-"))
+        .ok_or_else(|| cannot(&first.path, "the journal names no temporary file"))?;
+    let (dirs, missing, _) =
+        parents(&root.path, rel).map_err(|e| replaced(root, &first.path, rel).unwrap_or(e))?;
+    let written = journaled.and_then(Path::parent);
+    let now: PathBuf = dirs.iter().collect();
+    if written != Some(&now) {
+        let named = path.parent().unwrap_or(&root.path);
+        let leads = if named.symlink_metadata().is_ok() {
+            format!("leads to `{}` now", root.path.join(now).display())
+        } else {
+            "is not there".to_owned()
+        };
+        let why = format!(
+            "a directory above it leads elsewhere now: it was written in `{}`, and `{}` {leads}",
+            root.path.join(written.unwrap_or(Path::new(""))).display(),
+            named.display()
+        );
+        return Err(put_back(&first.path, &why));
+    }
+    Ok(Some((first, rel.to_owned(), dirs, missing, temp)))
+}
+
+/// The fault of a file of which a directory above was moved away.
+fn put_back(path: &str, why: &str) -> CliError {
+    let mut error = cannot(path, &format!("{why}; put the directory back"));
+    error.remedy = Some("put the directory named in the message back, then rerun {run}");
+    error
+}
+
+/// The fault of the first link or file that stands where a directory of `rel` was; `None` when
+/// there is none.
+fn replaced(root: &ScopeRoot, path: &str, rel: &str) -> Option<CliError> {
+    let mut at = root.path.clone();
+    for part in Path::new(rel).parent()?.components() {
+        at.push(part);
+        let kind = at.symlink_metadata().ok()?.file_type();
+        if kind.is_dir() {
+            continue;
+        }
+        let what = match at.read_link() {
+            Ok(to) => format!("is a link to `{}` now", to.display()),
+            Err(_) => "is a file now: move it away".to_owned(),
+        };
+        return Some(put_back(path, &format!("`{}` {what}", at.display())));
+    }
+    None
+}
+
+/// Removes the journaled temporary file of one file, when it is a regular file.
+fn sweep_temp(root: &ScopeRoot, rows: &[FileRow]) -> Result<(), CliError> {
+    let Some((first, _, dirs, missing, temp)) = temp_of(root, rows)? else {
         return Ok(());
+    };
+    if missing > 0 {
+        return Ok(());
+    }
+    let path = Path::new(&first.path);
+    let failed = |e| io_failed("restore", path, &e);
+    let dir = open_below(root, &dirs).map_err(|e| unsafe_parent(path, &e))?;
+    let temp = c_name(OsStr::new(temp)).map_err(failed)?;
+    let found = stat_at(&dir, &temp).map_err(failed)?;
+    if found.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG) {
+        unlink_at(&dir, &temp, 0)
+            .and_then(|()| sync_dir(&dir))
+            .map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// Whether an interrupted hard-link publish left the target of `rows` with its temporary name too.
+pub(super) fn unpublished(root: &ScopeRoot, rows: &[FileRow]) -> bool {
+    let Ok(Some((first, ..))) = temp_of(root, rows) else {
+        return false;
+    };
+    let id = |path: &Path| path.symlink_metadata().map(|m| (m.dev(), m.ino())).ok();
+    let temp = first.temp.as_deref().map(|temp| root.path.join(temp));
+    let target = id(Path::new(&first.path));
+    target.is_some() && temp.is_some_and(|temp| id(&temp) == target)
+}
+
+/// Undoes the rows of one file, newest first, in `bytes`. `untouched` says that the file is as the
+/// transaction left it; only then does a removed region go back to where it stood. In an edited
+/// file a removed region that is wholly gone stays gone, for `repair` to create again.
+fn undo(
+    mut bytes: Vec<u8>,
+    rows: &[FileRow],
+    rel: &str,
+    untouched: bool,
+) -> Result<Vec<u8>, String> {
+    let edited = || "it was edited".to_owned();
+    let mut cut = None;
+    for row in rows.iter().rev() {
+        if row.block == CUT {
+            let text = row.prev_region.as_deref().map(std::str::from_utf8);
+            cut = text.and_then(Result::ok).and_then(|text| {
+                let (at, kept) = text.split_once(' ')?;
+                Some((at.parse::<usize>().ok()?, kept.parse::<usize>().ok()?))
+            });
+            continue;
+        }
+        // A released record changed no file.
+        if row.temp.is_none() {
+            continue;
+        }
+        if row.block.is_empty() {
+            bytes = match &row.prev_region {
+                Some(prev) if untouched => prev.clone(),
+                _ => return Err("it was edited, and it holds no managed blocks".into()),
+            };
+            continue;
+        }
+        let format = block_format(&row.adapter, rel)
+            .ok_or_else(|| "it was edited, and it holds no managed blocks".to_owned())?;
+        let found = block::locate(&bytes, format, &row.adapter, &row.block);
+        let ends_with = |region: &[u8]| matches!(&found, Located::Present(at) if bytes[..at.lines.end].ends_with(region));
+        bytes = match (&row.prev_region, &row.new_region) {
+            (None, Some(new)) => {
+                if found == Located::Absent {
+                    continue;
+                }
+                block::remove(&bytes, format, new)?
+            }
+            (Some(prev), Some(new)) => {
+                if ends_with(new) {
+                    block::replace(&bytes, format, new, prev)?.bytes
+                } else if found == Located::Absent || ends_with(prev) {
+                    continue;
+                } else {
+                    return Err(edited());
+                }
+            }
+            (Some(prev), None) if untouched => {
+                let (at, kept) = cut
+                    .take()
+                    .ok_or("the journal holds no place for a region")?;
+                let end = at.checked_add(kept).ok_or_else(edited)?;
+                let stayed = bytes.get(at..end);
+                if stayed.is_none_or(|stayed| !prev.starts_with(stayed)) {
+                    return Err(edited());
+                }
+                [&bytes[..at], prev, &bytes[end..]].concat()
+            }
+            (Some(prev), None) => {
+                if found == Located::Absent || ends_with(prev) {
+                    continue;
+                }
+                return Err(edited());
+            }
+            (None, None) => return Err("the journal holds no region".into()),
+        };
+    }
+    Ok(bytes)
+}
+
+/// The change that puts one target of a transaction back, or none when there is nothing to do:
+/// `rows` are its journal rows, all of one file, whose absolute path lies below `root`. Only the
+/// journaled regions are undone, so what the user wrote outside them stays; a file the
+/// transaction created goes only while it holds exactly what was written.
+pub(super) fn plan_revert(
+    root: &Rc<ScopeRoot>,
+    rows: &[FileRow],
+    twin: bool,
+) -> Result<Option<Change>, Unreverted> {
+    let Some((first, rel, ..)) = temp_of(root, rows)? else {
+        return Ok(None);
     };
     let path = Path::new(&first.path);
     let failed = |e| io_failed("restore", path, &e);
-    let cannot = |why: &str| {
-        CliError::new(
-            ErrorCode::IoError,
-            format!("cannot restore `{}`: {}", cell(&first.path), cell(why)),
-        )
+    let not = |left, why: &str| Unreverted {
+        error: Box::new(cannot(&first.path, why)),
+        left,
     };
-    let rel = path.strip_prefix(&root.path).ok().and_then(Path::to_str);
-    let rel = rel.ok_or_else(|| cannot("it is not below the scope root"))?;
-    let journaled = first.temp.as_deref().map(Path::new);
-    let temp = journaled.and_then(Path::file_name).and_then(OsStr::to_str);
-    let temp = temp.filter(|t| t.contains(".bh-tmp-"));
-    // Before the guard: an interrupted hard-link publish leaves the target with two names.
-    if let Some(temp) = temp {
-        let (dirs, missing, _) = parents(&root.path, rel)?;
-        let written = journaled.and_then(Path::parent);
-        if written != Some(&dirs.iter().collect::<PathBuf>()) {
-            return Err(cannot("a directory above it leads elsewhere now"));
-        }
-        if missing == 0 {
-            let dir = open_below(root, &dirs).map_err(|e| unsafe_parent(path, &e))?;
-            let temp = c_name(OsStr::new(temp)).map_err(failed)?;
-            let found = stat_at(&dir, &temp).map_err(failed)?;
-            if found.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG) {
-                unlink_at(&dir, &temp, 0)
-                    .and_then(|()| sync_dir(&dir))
-                    .map_err(failed)?;
-            }
-        }
-    }
-    let at = scope_guard(root, rel)?;
+    let edited = |why: String| not(Left::Edited, &why);
+    // `twin`: a preview of a file that an interrupted publish left with its temporary name too.
+    let guarded = if twin { guard_unpublished } else { scope_guard };
+    let at = guarded(root, &rel)?;
+    let change = |at: Guarded, before, bytes, mode, gid| {
+        Some(Change {
+            at,
+            before,
+            bytes,
+            mode,
+            gid,
+            dir_mode: 0,
+            blocks: Vec::new(),
+        })
+    };
     let Some(found) = at.found else {
-        return if first.created {
-            Ok(())
-        } else {
-            Err(cannot("it was removed"))
-        };
+        if first.created {
+            return Ok(None);
+        }
+        // The transaction deleted it: the cuts give its bytes back.
+        if first.post_digest.is_none() && at.missing == 0 {
+            let bytes = undo(Vec::new(), rows, &rel, true).map_err(edited)?;
+            return Ok(change(at, None, Some(bytes), first.mode, None));
+        }
+        return Err(not(Left::Removed, "it was removed"));
     };
     let (current, digest) = walk::read_bytes(&root.path, &at.real()?).map_err(failed)?;
     if first.pre_digest.as_ref() == Some(&digest) {
+        return Ok(None);
+    }
+    if first.post_digest.is_none() {
+        return Err(not(Left::Edited, "it was written again"));
+    }
+    let untouched = first.post_digest.as_ref() == Some(&digest);
+    let (mode, gid) = (found.mode, Some(found.gid));
+    if first.created && untouched {
+        return Ok(change(at, Some(digest), None, mode, gid));
+    }
+    let bytes = undo(current.clone(), rows, &rel, untouched).map_err(edited)?;
+    if bytes == current {
+        return Ok(None);
+    }
+    Ok(change(at, Some(digest), Some(bytes), mode, gid))
+}
+
+/// Puts one target of a transaction back as [`plan_revert`] says; the temporary file of the rows
+/// is removed first. `step` is the number of the file, for the test hooks.
+pub(super) fn revert_renamed(
+    root: &Rc<ScopeRoot>,
+    rows: &[FileRow],
+    step: Option<usize>,
+) -> Result<(), Unreverted> {
+    // Before the guard: an interrupted hard-link publish leaves the target with two names.
+    sweep_temp(root, rows)?;
+    let Some(change) = plan_revert(root, rows, false)? else {
         return Ok(());
-    }
-    let remove = |at: &Guarded| {
-        open_below(&at.root, &at.dirs)
-            .and_then(|dir| {
-                unlink_at(&dir, &c_name(&at.name)?, 0)?;
-                sync_dir(&dir)
-            })
-            .map_err(failed)
     };
-    if first.created && first.post_digest.as_ref() == Some(&digest) {
-        return remove(&at);
+    let temp = rows.iter().find_map(|row| row.temp.as_deref());
+    let temp = temp.map(Path::new).and_then(Path::file_name);
+    let temp = temp.and_then(OsStr::to_str).unwrap_or_default();
+    write_file(&change, temp, step).map_err(|failed| (*failed.error).into())
+}
+
+/// The rows of a transaction file by file, in the order the files were first written.
+pub(super) fn by_file(rows: &[FileRow]) -> Vec<Vec<FileRow>> {
+    let mut files: Vec<Vec<FileRow>> = Vec::new();
+    for row in rows.iter().filter(|row| row.block != DIRECTORY) {
+        match files.iter_mut().find(|file| file[0].path == row.path) {
+            Some(file) => file.push(row.clone()),
+            None => files.push(vec![row.clone()]),
+        }
     }
-    let mut bytes = current;
-    for row in rows.iter().rev() {
-        let format = block_format(&row.adapter, rel)
-            .ok_or_else(|| cannot("it was edited, and it holds no managed blocks"))?;
-        bytes = match (&row.prev_region, &row.new_region) {
-            (None, Some(new)) => {
-                if block::locate(&bytes, format, &row.adapter, &row.block) == Located::Absent {
-                    continue;
-                }
-                block::remove(&bytes, format, new).map_err(|why| cannot(&why))?
+    files
+}
+
+/// The rows of one transaction by the scope root that they lie below: a `repair` can write over
+/// several roots of a shared journal (DEC-055). A directory goes with the deepest root that holds
+/// it; rows of an adapter that this build does not have are in no group.
+pub(super) fn by_root(rows: &[FileRow]) -> Vec<(PathBuf, Vec<FileRow>)> {
+    let mut roots: Vec<(PathBuf, Vec<FileRow>)> = Vec::new();
+    for row in rows.iter().filter(|row| row.block != DIRECTORY) {
+        let Some(root) = root_of(row) else { continue };
+        match roots.iter_mut().find(|(at, _)| at == root) {
+            Some((_, of)) => of.push(row.clone()),
+            None => roots.push((root.to_owned(), vec![row.clone()])),
+        }
+    }
+    for row in rows.iter().filter(|row| row.block == DIRECTORY) {
+        let holds = roots
+            .iter_mut()
+            .filter(|(root, _)| Path::new(&row.path).starts_with(root))
+            .max_by_key(|(root, _)| root.components().count());
+        if let Some((_, of)) = holds {
+            of.push(row.clone());
+        }
+    }
+    roots
+}
+
+/// Puts the files of the pending transaction `rows` back below `root`, the last written first,
+/// and gives each one that was not. The directories that it made go once no file is left pending.
+pub(super) fn recover_pending(root: &Rc<ScopeRoot>, rows: &[FileRow]) -> Vec<(String, Unreverted)> {
+    let mut faults = Vec::new();
+    for (n, file) in by_file(rows).iter().rev().enumerate() {
+        if let Err(fault) = revert_renamed(root, file, Some(n + 1)) {
+            faults.push((file[0].path.clone(), fault));
+        }
+    }
+    if faults.iter().all(|(_, fault)| fault.left != Left::Stuck) {
+        for row in rows.iter().rev().filter(|row| row.block == DIRECTORY) {
+            if let Err(error) = remove_empty_dir(root, Path::new(&row.path)) {
+                faults.push((row.path.clone(), error.into()));
             }
-            _ => return Err(cannot("the journal holds no region to remove")),
-        };
+        }
     }
-    if file_digest(&bytes) == digest {
-        return Ok(());
-    }
-    let temp = temp.ok_or_else(|| cannot("the journal names no temporary file"))?;
-    let change = Change {
-        at,
-        before: Some(digest),
-        bytes,
-        mode: found.mode,
-        gid: Some(found.gid),
-        dir_mode: 0,
-        blocks: Vec::new(),
-    };
-    write_file(&change, temp, None).map_err(|failed| failed.error)
+    faults
 }
 
 /// The format of the managed blocks that `adapter` keeps in `rel`.
@@ -856,16 +1222,17 @@ mod tests {
         .unwrap();
         Change {
             before: current.as_deref().map(file_digest),
-            bytes: edited.bytes,
+            bytes: Some(edited.bytes),
             mode: at.found.map_or(0o644, |f| f.mode),
             gid: at.found.map(|f| f.gid),
             dir_mode: 0o755,
             blocks: vec![BlockChange {
                 adapter: "agents-md",
                 adapter_version: 1,
-                block: "main",
+                block: "main".to_owned(),
                 prev_region: None,
                 new_region: Some(edited.region),
+                cut: None,
             }],
             at,
         }
@@ -881,16 +1248,17 @@ mod tests {
             &db,
             Scope::Project,
             &[agents(&root)],
+            &[],
             TxnKind::Install,
             None,
         )
         .unwrap();
         let rows = db.files(&id).unwrap();
         fs::write(&file, [&fs::read(&file).unwrap()[..], b"later\n"].concat()).unwrap();
-        revert_renamed(&held(&root), &rows).unwrap();
+        revert_renamed(&held(&root), &rows, None).ok().unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"mine\nlater\n");
         // Once more: nothing is left to take out.
-        revert_renamed(&held(&root), &rows).unwrap();
+        revert_renamed(&held(&root), &rows, None).ok().unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"mine\nlater\n");
 
         // A created file with its temporary file still linked to it.
@@ -899,6 +1267,7 @@ mod tests {
             &db,
             Scope::Project,
             &[agents(&root)],
+            &[],
             TxnKind::Install,
             None,
         )
@@ -906,7 +1275,7 @@ mod tests {
         let rows = db.files(&id).unwrap();
         let temp = root.join(rows[0].temp.as_deref().unwrap());
         fs::hard_link(&file, &temp).unwrap();
-        revert_renamed(&held(&root), &rows).unwrap();
+        revert_renamed(&held(&root), &rows, None).ok().unwrap();
         assert!(!file.exists() && !temp.exists());
     }
 
@@ -918,7 +1287,7 @@ mod tests {
         let mut first = agents(&root);
         // No adapter of this name keeps a block, so the block cannot be taken out again.
         first.blocks[0].adapter = "nosuch";
-        let written = first.bytes.clone();
+        let written = first.bytes.clone().unwrap();
         let mut second = agents(&root);
         second.at = scope_guard(&held(&root), "second.md").unwrap();
         second.before = Some("not the digest".into());
@@ -926,6 +1295,7 @@ mod tests {
             &db,
             Scope::Project,
             &[first, second],
+            &[],
             TxnKind::Install,
             None,
         );
@@ -955,7 +1325,8 @@ mod tests {
                 fs::remove_dir(root.join(dir)).unwrap();
             }
             symlink(&outside, root.join(dir)).unwrap();
-            let error = apply(&db, Scope::Project, &[change], TxnKind::Install, None).unwrap_err();
+            let error =
+                apply(&db, Scope::Project, &[change], &[], TxnKind::Install, None).unwrap_err();
             let expected = if dir == "present" {
                 ErrorCode::UnsafePath
             } else {
@@ -974,13 +1345,16 @@ mod tests {
             &db,
             Scope::Project,
             &[agents(&root)],
+            &[],
             TxnKind::Install,
             None,
         )
         .unwrap();
         let file = root.join("AGENTS.md");
         fs::write(&file, "").unwrap();
-        revert_renamed(&held(&root), &db.files(&id).unwrap()).unwrap();
+        revert_renamed(&held(&root), &db.files(&id).unwrap(), None)
+            .ok()
+            .unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"");
     }
 
@@ -993,13 +1367,13 @@ mod tests {
         symlink("real", root.join("dir")).unwrap();
         let mut change = agents(&root);
         change.at = scope_guard(&held(&root), "dir/new.md").unwrap();
-        let id = apply(&db, Scope::Project, &[change], TxnKind::Install, None).unwrap();
+        let id = apply(&db, Scope::Project, &[change], &[], TxnKind::Install, None).unwrap();
         fs::remove_file(root.join("dir")).unwrap();
         symlink("other", root.join("dir")).unwrap();
         let mut rows = db.files(&id).unwrap();
         // The registry knows no `dir/new.md`; the revert of a created file needs no format.
         rows.retain(|row| row.block != DIRECTORY);
-        let error = revert_renamed(&held(&root), &rows).unwrap_err();
+        let error = revert_renamed(&held(&root), &rows, None).unwrap_err().error;
         assert!(
             error.message.contains("leads elsewhere"),
             "{}",
@@ -1017,7 +1391,7 @@ mod tests {
         fs::rename(&root, &aside).unwrap();
         fs::create_dir(&root).unwrap();
         fs::write(root.join("AGENTS.md"), "mine").unwrap();
-        let error = apply(&db, Scope::Project, &[change], TxnKind::Install, None).unwrap_err();
+        let error = apply(&db, Scope::Project, &[change], &[], TxnKind::Install, None).unwrap_err();
         assert_eq!(error.code, ErrorCode::ConcurrentEdit, "{}", error.message);
         for dir in [&root, &aside] {
             assert_eq!(fs::read(dir.join("AGENTS.md")).unwrap(), b"mine");
@@ -1079,7 +1453,7 @@ mod tests {
                 change.gid = Some(other);
             }
             act(&file);
-            let error = apply(&db, Scope::Project, &[change], TxnKind::Install, None);
+            let error = apply(&db, Scope::Project, &[change], &[], TxnKind::Install, None);
             let error = error.expect_err(name);
             assert_eq!(error.code, ErrorCode::ConcurrentEdit, "{name}");
             if name != "directory" {
@@ -1097,7 +1471,7 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o6750)).unwrap();
         let change = agents(&root);
         let mode = change.mode;
-        apply(&db, Scope::Project, &[change], TxnKind::Install, None).unwrap();
+        apply(&db, Scope::Project, &[change], &[], TxnKind::Install, None).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, mode);
     }
 }

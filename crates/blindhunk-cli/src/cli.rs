@@ -121,8 +121,9 @@ impl ErrorCode {
     }
 
     /// `command` is the failing subcommand when it is not the demo; the remedy names that command.
-    fn remedy(self, command: Option<&str>) -> String {
-        let run = quoted_command(command);
+    /// `flags` are the `--host` and `--scope` flags of the failing run.
+    fn remedy(self, command: Option<&str>, flags: &str) -> String {
+        let run = quoted_command(command, flags);
         let own = match (command, self) {
             (
                 Some("prepare"),
@@ -276,7 +277,7 @@ impl ErrorCode {
             Self::ConcurrentEdit => {
                 return format!("a target changed during {run}; rerun it to plan again");
             }
-            Self::RecoveryPending => return pending_remedy("", run, false),
+            Self::RecoveryPending => return pending_remedy("", None, run, false),
             Self::RollbackUnavailable => {
                 return format!(
                     "nothing to roll back: the latest change was a rollback or an uninstall; run `blindhunk install` or `blindhunk install update` first, then {run}"
@@ -298,18 +299,31 @@ impl ErrorCode {
 }
 
 /// The failing command as a remedy names it.
-fn quoted_command(command: Option<&str>) -> String {
+fn quoted_command(command: Option<&str>, flags: &str) -> String {
     command.map_or_else(
         || "the failing blindhunk command".to_owned(),
-        |c| format!("`blindhunk {c}`"),
+        |c| format!("`blindhunk {c}{flags}`"),
     )
 }
 
-/// How to repair a pending transaction; `flag` is the `--scope` flag of the repair, or empty.
-fn pending_remedy(flag: &str, run: &str, unsure: bool) -> String {
+/// How to repair a pending transaction; `flag` is the `--scope` flag of the repair, or empty,
+/// and `root` the directory that it has to run in, when a `repair` here opens another journal.
+fn pending_remedy(flag: &str, root: Option<&str>, run: &str, unsure: bool) -> String {
     let is = if unsure { "may be" } else { "is" };
+    let root = root.map(|root| crate::render::cell(&crate::render::shell_word(root)));
+    // In a subshell, so that the rerun is where the refused command was.
+    let repair = |yes: &str| match &root {
+        Some(root) => format!("(cd {root} && blindhunk install repair{flag}{yes})"),
+        None => format!("blindhunk install repair{flag}{yes}"),
+    };
+    let (preview, apply) = (repair(""), repair(" --yes"));
+    let doctor = if root.is_some() {
+        ""
+    } else {
+        " (or `blindhunk doctor --fix --yes`)"
+    };
     format!(
-        "an interrupted install {is} pending (`details.txn_id`, `details.paths`); `blindhunk install repair{flag}` previews returning every file to the last committed state and `blindhunk install repair{flag} --yes` applies it (or `blindhunk doctor --fix --yes`), then rerun {run}"
+        "an interrupted install {is} pending (`details.txn_id`, `details.paths`); `{preview}` previews returning every file to the last committed state and `{apply}` applies it{doctor}, then rerun {run}"
     )
 }
 
@@ -329,7 +343,12 @@ pub struct CliError {
     /// The subcommand that failed (`snapshot`), `None` for the demo and for errors before one is known.
     pub command: Option<&'static str>,
     /// A remedy that fits this failure's cause; `None` takes the one of the command and code.
+    /// `{run}` stands for the failing command with its flags, `{flags}` for the flags alone.
     pub remedy: Option<&'static str>,
+    /// The `--host`, `--scope` and `--policy` flags of the failing run, printable; `None` until
+    /// one is set.
+    /// Boxed: a `String` here would make every `Result` of this error too large.
+    pub flags: Option<Box<String>>,
     /// Set while a transaction is pending, to the `--scope` flag of its repair (empty for the
     /// project scope): the remedy is then that repair, whatever the code.
     pub pending: Option<&'static str>,
@@ -345,6 +364,7 @@ impl CliError {
             details: None,
             command: None,
             remedy: None,
+            flags: None,
             pending: None,
             unsure: false,
         }
@@ -432,6 +452,7 @@ impl CliError {
             details: (!details.is_empty()).then_some(Value::Object(details)),
             command: None,
             remedy: None,
+            flags: None,
             pending: None,
             unsure: false,
         }
@@ -439,10 +460,15 @@ impl CliError {
 
     /// One JSON object, or one plain line plus the remedy.
     pub fn print(&self, json: bool, err: &mut dyn Write) {
+        let flags = self.flags.as_ref().map_or("", |f| f.as_str());
+        let run = quoted_command(self.command, flags);
         let mut remedy = match (self.pending, self.remedy) {
-            (Some(flag), _) => pending_remedy(flag, &quoted_command(self.command), self.unsure),
-            (None, Some(remedy)) => remedy.to_owned(),
-            (None, None) => self.code.remedy(self.command),
+            (Some(flag), _) => {
+                let root = self.details.as_ref().and_then(|d| d["root"].as_str());
+                pending_remedy(flag, root, &run, self.unsure)
+            }
+            (None, Some(remedy)) => remedy.replace("{run}", &run).replace("{flags}", flags),
+            (None, None) => self.code.remedy(self.command, flags),
         };
         if self.command == Some("prepare") {
             remedy = crate::prepare::as_called(&remedy);
@@ -1246,16 +1272,16 @@ mod tests {
                 "restore the file named in the message or rebuild blindhunk from your checkout, then run `blindhunk demo prepare --runtime python|typescript --apply`",
             ),
         ] {
-            let remedy = code.remedy(Some(command));
+            let remedy = code.remedy(Some(command), "");
             assert!(remedy.contains(text), "{command} {code:?}: {remedy}");
         }
         // The demo and an unknown command keep the generic wording.
         assert_eq!(
-            StoreError.remedy(None),
+            StoreError.remedy(None, ""),
             "fix the store path or file named in the message, then rerun"
         );
         assert_eq!(
-            AmbiguousRoot.remedy(None),
+            AmbiguousRoot.remedy(None, ""),
             "pass a full root ID from `details.root_ids`"
         );
     }

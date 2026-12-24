@@ -1,7 +1,8 @@
-//! `blindhunk install`: the plan and the apply of a first install.
+//! `blindhunk install`: the plan and the apply of a first install, and what all five install
+//! commands do before and after their plan.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use blindhunk_repo::identity::file_digest;
 use blindhunk_repo::store::readonly::ReadOnlyStore;
-use blindhunk_repo::store::setup::{FileRow, SetupScope, Txn, TxnKind, TxnState};
+use blindhunk_repo::store::setup::{FileRow, InstallLock, SetupScope, Txn, TxnKind, TxnState};
 use blindhunk_repo::store::{Location, Store, StoreError};
 use blindhunk_repo::walk;
 use serde::Serialize;
@@ -22,11 +23,13 @@ use super::config::{Effective, requested_capabilities};
 use super::guard::{
     Guarded, Refusal, ScopeRoot, denied, guard_target, io_failed, refuse_unwritable,
 };
-use super::journal::{BlockChange, Change, apply, refuse_if_pending, replay, store_error};
+use super::journal::{
+    BlockChange, Change, apply, refuse_if_pending, repair_flag, replay, store_error,
+};
 use super::parse::check_would_be;
 use super::paths::{self, RepoRoot};
 use super::registry::{self, AdapterEntry, Capability, Scope, Strategy, Support, Target};
-use crate::cli::{CliError, ErrorCode, Format, InstallArgs, ScopeArg};
+use crate::cli::{CliError, ErrorCode, Format, InstallAction, InstallArgs, ScopeArg};
 use crate::render::{cell, shell_word, write_report};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -34,22 +37,22 @@ use crate::render::{cell, shell_word, write_report};
 pub(super) enum Action {
     Create,
     InsertBlock,
-    #[allow(dead_code, reason = "`install update` plans it")]
     ReplaceBlock,
-    #[allow(dead_code, reason = "`install uninstall` plans it")]
     RemoveBlock,
     SeparateFile,
+    Delete,
     None,
 }
 
 impl Action {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Create => "create",
             Self::InsertBlock => "insert-block",
             Self::ReplaceBlock => "replace-block",
             Self::RemoveBlock => "remove-block",
             Self::SeparateFile => "separate-file",
+            Self::Delete => "delete",
             Self::None => "none",
         }
     }
@@ -57,42 +60,79 @@ impl Action {
 
 #[derive(Debug, Serialize)]
 pub(super) struct Host {
-    id: &'static str,
-    version: u32,
-    requested_capabilities: Vec<Capability>,
+    pub id: &'static str,
+    pub version: u32,
+    pub requested_capabilities: Vec<Capability>,
 }
 
 /// What the plan does to one file.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Planned {
     /// Printable.
-    path: String,
-    action: Action,
-    current_digest: Option<String>,
-    intended_digest: Option<String>,
+    pub path: String,
+    pub action: Action,
+    pub current_digest: Option<String>,
+    pub intended_digest: Option<String>,
     /// A block of the file was edited: the file is kept as it is.
-    user_modified: bool,
+    pub user_modified: bool,
     #[serde(skip)]
-    separate: bool,
-    note: Option<String>,
+    pub separate: bool,
+    /// Kept, although `install update` would take the file over.
+    #[serde(skip)]
+    pub updatable: bool,
+    /// Kept, and only the newer blindhunk that recorded it takes it over.
+    #[serde(skip)]
+    pub upgrade: bool,
+    /// The file is there but could not be read: its digests are unknown, not absent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+    pub note: Option<String>,
 }
 
 #[derive(Serialize)]
 pub(super) struct Plan {
-    hosts: Vec<Host>,
-    scope: Scope,
-    actions: Vec<Planned>,
-    host_trust_prompt: &'static str,
+    pub hosts: Vec<Host>,
+    pub scope: Scope,
+    pub actions: Vec<Planned>,
+    pub host_trust_prompt: &'static str,
+    /// What no action says, printable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     #[serde(skip)]
-    changes: Vec<Change>,
+    pub changes: Vec<Change>,
 }
 
 /// What a plan is made from.
 pub(super) struct Ctx<'a> {
     root: &'a Rc<ScopeRoot>,
     effective: &'a Effective,
-    /// Path and digest of every file a committed transaction wrote.
-    written: &'a HashSet<(String, String)>,
+    written: &'a Written,
+    /// The flags of this run, as a note repeats them.
+    flags: String,
+}
+
+/// What the journal says of the files that `install` finds.
+#[derive(Default)]
+pub(super) struct Written {
+    /// The version that wrote each path and digest of a committed transaction.
+    digests: HashMap<(String, String), u32>,
+    /// The newest version that each path and adapter has installed.
+    recorded: HashMap<(String, String), u32>,
+    /// The path, adapter and ID of each installed block.
+    blocks: HashSet<(String, String, String)>,
+}
+
+impl Written {
+    fn recorded(&self, at: &Guarded, entry: &AdapterEntry) -> Option<u32> {
+        let path = at.path.to_str().unwrap_or_default().to_owned();
+        self.recorded.get(&(path, entry.id.to_owned())).copied()
+    }
+
+    fn has_block(&self, at: &Guarded, entry: &AdapterEntry, block: &str) -> bool {
+        let path = at.path.to_str().unwrap_or_default().to_owned();
+        self.blocks
+            .contains(&(path, entry.id.to_owned(), block.to_owned()))
+    }
 }
 
 fn invalid(message: impl Into<String>) -> CliError {
@@ -101,7 +141,7 @@ fn invalid(message: impl Into<String>) -> CliError {
 
 /// The adapters of `all` that `--host` names, each once, or without it every supported one of the
 /// scope. Nothing of a list with an unknown or unsupported host is taken (DEC-004).
-fn select<'a>(
+pub(super) fn select<'a>(
     all: &'a [AdapterEntry],
     hosts: &[String],
     scope: Scope,
@@ -178,11 +218,61 @@ struct Outcome {
     note: Option<String>,
 }
 
-const UPDATE_HINT: &str = "run `blindhunk install update`";
-const FIX_FILE: &str = "fix the file named in the message, then rerun `blindhunk install`";
+const FIX_FILE: &str = "fix the file named in the message, then rerun {run}";
+
+/// The `--host` and `--scope` flags of a command over `hosts`, as a hint repeats them.
+pub(super) fn run_flags<'a>(hosts: impl IntoIterator<Item = &'a str>, scope: Scope) -> String {
+    let mut ids: Vec<&str> = Vec::new();
+    for host in hosts {
+        if !ids.contains(&host) {
+            ids.push(host);
+        }
+    }
+    let mut flags = String::new();
+    if !ids.is_empty() {
+        let _ = write!(flags, " --host {}", cell(&ids.join(",")));
+    }
+    flags.push_str(repair_flag(scope));
+    flags
+}
+
+fn scope_of(args: &InstallArgs) -> Scope {
+    match args.scope {
+        ScopeArg::Project => Scope::Project,
+        ScopeArg::User => Scope::User,
+    }
+}
+
+/// The `--policy` flag of `args`, printable: only `install` and `install update` read one.
+fn policy_flag(args: &InstallArgs) -> String {
+    let read = matches!(args.action, None | Some(InstallAction::Update));
+    let policy = args.policy.as_ref().filter(|_| read);
+    policy.map_or_else(String::new, |policy| {
+        cell(&format!(
+            " --policy={}",
+            shell_word(&policy.to_string_lossy())
+        ))
+    })
+}
+
+/// `error` of the run of `args`: its remedy names the command with the flags it was given.
+pub(super) fn with_flags(args: &InstallArgs, mut error: CliError) -> CliError {
+    // What `--host` holds goes into a command only when it was accepted, and is not repeated
+    // where it is what was refused.
+    let scope = scope_of(args);
+    let accepted = !matches!(
+        error.code,
+        ErrorCode::InvalidArgument | ErrorCode::AdapterUnsupported
+    ) && select(&registry::entries(), &args.host, scope).is_ok();
+    let hosts = args.host.iter().filter(|_| accepted).map(String::as_str);
+    error
+        .flags
+        .get_or_insert_with(|| Box::new(run_flags(hosts, scope) + &policy_flag(args)));
+    error
+}
 
 /// The refusal of the file `path` for what it holds.
-fn in_file(path: &Path, mut error: CliError) -> CliError {
+pub(super) fn in_file(path: &Path, mut error: CliError) -> CliError {
     let path = cell(&path.display().to_string());
     error.message = format!("`{path}`: {}", error.message);
     error.remedy = Some(FIX_FILE);
@@ -191,7 +281,8 @@ fn in_file(path: &Path, mut error: CliError) -> CliError {
 
 /// A separate file is BlindHunk's own: it is created, or left as it is.
 fn separate(
-    written: &HashSet<(String, String)>,
+    written: &Written,
+    flags: &str,
     at: &Guarded,
     entry: &AdapterEntry,
     target: &Target,
@@ -205,25 +296,34 @@ fn separate(
             outcome.blocks.push(BlockChange {
                 adapter: entry.id,
                 adapter_version: entry.version,
-                block: "",
+                block: String::new(),
                 prev_region: None,
                 new_region: Some(body.clone().into_bytes()),
+                cut: None,
             });
             outcome.bytes = Some(body.into_bytes());
         }
         Some((_, digest)) if *digest == file_digest(body.as_bytes()) => {}
-        // Written by an install, so no edit of the user: an older version.
-        Some((_, digest))
-            if at
-                .path
-                .to_str()
-                .is_some_and(|p| written.contains(&(p.to_owned(), digest.clone()))) =>
-        {
-            outcome.note = Some(format!("holds another version; {UPDATE_HINT}"));
-        }
-        Some(_) => {
-            outcome.user_modified = true;
-            outcome.note = Some("the file differs from the one that install writes".into());
+        Some((_, digest)) => {
+            let path = at.path.to_str().unwrap_or_default().to_owned();
+            // Written by an install, so no edit of the user: another version.
+            let Some(&version) = written.digests.get(&(path, digest.clone())) else {
+                outcome.user_modified = true;
+                outcome.note = Some("the file differs from the one that install writes".into());
+                return Ok(outcome);
+            };
+            // `update` takes only what is installed, and leaves what a newer blindhunk did.
+            let recorded = written.recorded(at, entry);
+            let version = recorded.map_or(version, |recorded| recorded.max(version));
+            outcome.note = Some(if version > entry.version {
+                format!("holds version {version}, written by a newer blindhunk; upgrade blindhunk")
+            } else if recorded.is_some() {
+                format!("holds another version; run `blindhunk install update{flags}`")
+            } else {
+                format!(
+                    "holds another version, which no journal row of this scope records; move it aside, then run `blindhunk install{flags}`"
+                )
+            });
         }
     }
     Ok(outcome)
@@ -231,6 +331,8 @@ fn separate(
 
 /// The missing blocks of one file, or why it is kept.
 fn managed(
+    written: &Written,
+    flags: &str,
     at: &Guarded,
     owners: &[(&AdapterEntry, &Target)],
     current: Option<&(Vec<u8>, String)>,
@@ -239,6 +341,8 @@ fn managed(
     let mut outcome = Outcome::default();
     let refused = |why: String| in_file(&at.path, CliError::new(ErrorCode::ConfigInvalid, why));
     let mut missing = Vec::new();
+    // `update` leaves a block without a row, so it is not named for a file that has one.
+    let mut unrecorded = false;
     for &(entry, target) in owners {
         for body in target.blocks {
             match block::locate(&bytes, target.format, entry.id, body.id) {
@@ -247,17 +351,32 @@ fn managed(
                 Located::Present(found) => {
                     let version = found.marker.version;
                     let block = format!("block `{}:{}`", entry.id, body.id);
+                    let mut by_hand = false;
                     let note = match version.cmp(&entry.version) {
                         Ordering::Equal => continue,
-                        Ordering::Less => format!("{block} is of an older version; {UPDATE_HINT}"),
                         Ordering::Greater => format!(
                             "{block} is version {version}, written by a newer blindhunk; upgrade blindhunk"
                         ),
+                        Ordering::Less => match written.recorded(at, entry) {
+                            Some(newer) if newer > entry.version => format!(
+                                "{block} is recorded as version {newer}, written by a newer blindhunk; upgrade blindhunk"
+                            ),
+                            Some(_) if written.has_block(at, entry, body.id) => format!(
+                                "{block} is of an older version; run `blindhunk install update{flags}`"
+                            ),
+                            _ => {
+                                by_hand = true;
+                                format!(
+                                    "{block} is of an older version, which no journal row of this scope records; remove it by hand with both marker lines, then run `blindhunk install{flags}`"
+                                )
+                            }
+                        },
                     };
                     // An edited block is never hidden by this.
-                    if !outcome.user_modified {
+                    if !outcome.user_modified && (by_hand || !unrecorded) {
                         outcome.note = Some(note);
                     }
+                    unrecorded |= by_hand;
                 }
                 Located::Unverified(why) => {
                     // Markers that cannot be read are refused; readable ones around a changed
@@ -283,9 +402,10 @@ fn managed(
         outcome.blocks.push(BlockChange {
             adapter: entry.id,
             adapter_version: entry.version,
-            block: body.id,
+            block: body.id.to_owned(),
             prev_region: None,
             new_region: Some(edited.region),
+            cut: None,
         });
     }
     check_would_be(&bytes, format).map_err(|e| in_file(&at.path, e))?;
@@ -299,7 +419,8 @@ type Read<'a> = dyn Fn(&Guarded) -> Result<(Vec<u8>, String), CliError> + 'a;
 /// Guards and reads every target of `hosts` once, and says what an install does to it.
 fn targets(
     root: &Rc<ScopeRoot>,
-    written: &HashSet<(String, String)>,
+    written: &Written,
+    flags: &str,
     hosts: &[&AdapterEntry],
     scope: Scope,
     read: &Read<'_>,
@@ -328,9 +449,9 @@ fn targets(
         let (entry, target) = owners[0];
         let whole = target.strategy == Strategy::SeparateFile;
         let outcome = if whole {
-            separate(written, &at, entry, target, current.as_ref())?
+            separate(written, flags, &at, entry, target, current.as_ref())?
         } else {
-            managed(&at, &owners, current.as_ref())?
+            managed(written, flags, &at, &owners, current.as_ref())?
         };
         let too_large = outcome.bytes.as_ref().is_some_and(|bytes| {
             u64::try_from(bytes.len()).map_or(true, |len| len > walk::MAX_FILE_BYTES)
@@ -360,12 +481,15 @@ fn targets(
             current_digest: before.clone(),
             user_modified: outcome.user_modified,
             separate: whole,
+            updatable: false,
+            upgrade: false,
+            unread: false,
             note: outcome.note,
         });
         if let Some(bytes) = outcome.bytes {
             changes.push(Change {
                 before,
-                bytes,
+                bytes: Some(bytes),
                 mode: at.found.map_or(mode, |f| f.mode),
                 gid: at.found.map(|f| f.gid),
                 dir_mode,
@@ -377,11 +501,26 @@ fn targets(
     Ok((actions, changes))
 }
 
-/// The paths and digests that committed installs wrote, from their rows.
-fn written(committed: &[FileRow]) -> HashSet<(String, String)> {
+/// What `committed` rows and the `installed` ones of them say of the files.
+fn written(committed: &[FileRow], installed: &[FileRow]) -> Written {
     let rows = committed.iter();
-    rows.filter_map(|r| Some((r.path.clone(), r.post_digest.clone()?)))
-        .collect()
+    let digests = rows.filter_map(|r| {
+        let key = (r.path.clone(), r.post_digest.clone()?);
+        Some((key, r.adapter_version))
+    });
+    let mut recorded: HashMap<(String, String), u32> = HashMap::new();
+    let mut blocks = HashSet::new();
+    for row in installed {
+        blocks.insert((row.path.clone(), row.adapter.clone(), row.block.clone()));
+        let key = (row.path.clone(), row.adapter.clone());
+        let version = recorded.entry(key).or_default();
+        *version = row.adapter_version.max(*version);
+    }
+    Written {
+        digests: digests.collect(),
+        recorded,
+        blocks,
+    }
 }
 
 /// Why `install` would refuse `hosts` before it writes anything, if it would; nothing is
@@ -404,16 +543,32 @@ pub(super) fn preview(
         error: Box::new(io_failed("resolve", base, &e)),
         dir: Some(base.to_owned()),
     })?;
-    targets(&root, &written(committed), hosts, scope, read)?;
+    // The notes, which the journal shapes, are not looked at.
+    targets(&root, &written(committed, &[]), "", hosts, scope, read)?;
     Ok(())
+}
+
+/// Whether `install` of `hosts` below `root` would write a file; also when it would refuse,
+/// since it then says why.
+pub(super) fn would_write(root: &Rc<ScopeRoot>, hosts: &[&AdapterEntry], scope: Scope) -> bool {
+    let planned = targets(root, &Written::default(), "", hosts, scope, &read_target);
+    planned.map_or(true, |(_, changes)| !changes.is_empty())
+}
+
+fn read_target(at: &Guarded) -> Result<(Vec<u8>, String), CliError> {
+    walk::read_bytes(&at.root.path, &at.real()?).map_err(|e| io_failed("read", &at.path, &e))
 }
 
 /// What an install of `hosts` does, and what it says of each host.
 pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Result<Plan, CliError> {
-    let read = |at: &Guarded| {
-        walk::read_bytes(&at.root.path, &at.real()?).map_err(|e| io_failed("read", &at.path, &e))
-    };
-    let (actions, changes) = targets(ctx.root, ctx.written, hosts, scope, &read)?;
+    let (actions, changes) = targets(
+        ctx.root,
+        ctx.written,
+        &ctx.flags,
+        hosts,
+        scope,
+        &read_target,
+    )?;
     let trusts = hosts
         .iter()
         .flat_map(|e| e.targets)
@@ -430,20 +585,21 @@ pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Resu
         scope,
         actions,
         host_trust_prompt: if trusts { "expected" } else { "none" },
+        notes: Vec::new(),
         changes,
     })
 }
 
 /// The effective configuration and what the repository file counts for. An approval that cannot
 /// be read and an invalid file refuse the command (DEC-046).
-fn configured(
-    root: &RepoRoot,
-    policy: Option<&Path>,
-    data: &Location,
-    id: &str,
+pub(super) fn configured(
+    args: &InstallArgs,
+    session: &Session,
 ) -> Result<(Effective, &'static str), CliError> {
-    let (effective, state) =
-        approval::effective_for(root, policy).map_err(|e| approval::config_failed(e, FIX_FILE))?;
+    let (root, data, id) = (&session.root, &session.data, &session.id);
+    let fix = FIX_FILE;
+    let (effective, state) = approval::effective_for(root, args.policy.as_deref())
+        .map_err(|e| approval::config_failed(e, fix))?;
     let state = match state {
         RepoState::Absent => "absent",
         RepoState::Applied { .. } => "applied",
@@ -459,7 +615,7 @@ fn configured(
                 _ => CliError::new(ErrorCode::StoreError, why),
             });
         }
-        RepoState::Invalid(e) => return Err(approval::config_failed(e, FIX_FILE)),
+        RepoState::Invalid(e) => return Err(approval::config_failed(e, fix)),
     };
     Ok((effective, state))
 }
@@ -475,11 +631,14 @@ fn databases(data: &Location, id: &str, scope: Scope) -> Vec<PathBuf> {
         .collect()
 }
 
-const MAKE_ACCESSIBLE: &str = "make the store directory that holds the path named in the message accessible, then rerun `blindhunk install`";
-
 /// A store directory or database that is a link, or no directory, reads as absent: an approval or
 /// a pending transaction in it would not be seen.
-fn refuse_hidden_store(data: &Location, id: &str, scope: Scope) -> Result<(), CliError> {
+fn refuse_hidden_store(
+    data: &Location,
+    id: &str,
+    scope: Scope,
+    accessible: &'static str,
+) -> Result<(), CliError> {
     let databases = databases(data, id, scope);
     let mut all = vec![(data.data.join("roots"), true)];
     all.extend(
@@ -498,7 +657,7 @@ fn refuse_hidden_store(data: &Location, id: &str, scope: Scope) -> Result<(), Cl
                 continue;
             }
             Err(e) => {
-                remedy = Some(MAKE_ACCESSIBLE);
+                remedy = Some(accessible);
                 format!("cannot be examined: {e}")
             }
         };
@@ -512,7 +671,7 @@ fn refuse_hidden_store(data: &Location, id: &str, scope: Scope) -> Result<(), Cl
 
 /// Looks at the store again while another command is changing it: a read that changes nothing
 /// has no lock to wait at. A fault that lasts is reported after a second.
-fn settled<T>(mut read: impl FnMut() -> Result<T, CliError>) -> Result<T, CliError> {
+pub(super) fn settled<T>(mut read: impl FnMut() -> Result<T, CliError>) -> Result<T, CliError> {
     let mut start = Instant::now();
     let mut first = true;
     loop {
@@ -532,33 +691,36 @@ fn settled<T>(mut read: impl FnMut() -> Result<T, CliError>) -> Result<T, CliErr
 }
 
 /// Refuses while a transaction is pending, else gives what committed ones wrote.
-fn journaled(
+fn refuse_pending_else_written(
     transactions: Result<Vec<Txn>, StoreError>,
     files: impl Fn(&str) -> Result<Vec<FileRow>, StoreError>,
     scope: Scope,
     root: &Path,
     locked: bool,
-) -> Result<HashSet<(String, String)>, CliError> {
+) -> Result<Written, CliError> {
     let transactions = transactions.map_err(store_error)?;
     let pending: Vec<Txn> = transactions
         .iter()
         .filter(|t| t.state == TxnState::Pending)
         .cloned()
         .collect();
-    refuse_if_pending(&pending, &files, scope, root, locked)?;
-    let committed = replay(&transactions, files).map_err(store_error)?.committed;
-    Ok(written(&committed))
+    refuse_if_pending(&pending, &files, scope, root, locked, None)?;
+    let net = replay(&transactions, files).map_err(store_error)?;
+    Ok(written(&net.committed, &net.installed))
 }
 
 #[derive(Serialize)]
-struct Report<'a> {
-    root: String,
-    default_hosts: bool,
-    repo_config: &'static str,
+pub(super) struct Report<'a> {
+    pub root: String,
+    pub default_hosts: bool,
+    pub repo_config: &'static str,
     #[serde(flatten)]
-    plan: &'a Plan,
-    applied: bool,
-    txn_id: Option<String>,
+    pub plan: &'a Plan,
+    pub applied: bool,
+    pub txn_id: Option<String>,
+    /// The transactions that were only marked aborted or put back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aborted: Vec<String>,
 }
 
 fn capability(capability: Capability) -> &'static str {
@@ -582,7 +744,11 @@ fn text(report: &Report<'_>) -> String {
         } else {
             ""
         },
-        ids.join(", "),
+        if ids.is_empty() {
+            "none".to_owned()
+        } else {
+            ids.join(", ")
+        },
         report.repo_config,
     );
     if report.repo_config.starts_with("untrusted") {
@@ -604,7 +770,10 @@ fn text(report: &Report<'_>) -> String {
     }
     out.push_str("actions:\n");
     for file in &plan.actions {
-        let digest = |d: &Option<String>| d.clone().unwrap_or_else(|| "absent".into());
+        let digest = |d: &Option<String>| {
+            let none = if file.unread { "unknown" } else { "absent" };
+            d.clone().unwrap_or_else(|| none.into())
+        };
         let _ = writeln!(
             out,
             "  {} {}\n    current: {}\n    intended: {}",
@@ -622,27 +791,19 @@ fn text(report: &Report<'_>) -> String {
             let _ = writeln!(out, "    note: {kept}{note}");
         }
     }
+    for note in &plan.notes {
+        let _ = writeln!(out, "note: {note}");
+    }
     let _ = writeln!(out, "host_trust_prompt: {}", plan.host_trust_prompt);
     out
 }
 
 /// The command that applies the previewed plan.
 fn rerun(args: &InstallArgs, hosts: &[&AdapterEntry]) -> String {
-    let mut command = "blindhunk install".to_owned();
-    if !args.host.is_empty() {
-        let ids: Vec<&str> = hosts.iter().map(|e| e.id).collect();
-        let _ = write!(command, " --host {}", ids.join(","));
-    }
-    if matches!(args.scope, ScopeArg::User) {
-        command.push_str(" --scope user");
-    }
-    if let Some(policy) = &args.policy {
-        let _ = write!(
-            command,
-            " --policy={}",
-            shell_word(&policy.to_string_lossy())
-        );
-    }
+    let mut command = format!("blindhunk {}", args.command_name());
+    let ids = hosts.iter().filter(|_| !args.host.is_empty()).map(|e| e.id);
+    command.push_str(&run_flags(ids, scope_of(args)));
+    command.push_str(&policy_flag(args));
     if args.output.no_color {
         command.push_str(" --no-color");
     }
@@ -653,27 +814,47 @@ fn rerun(args: &InstallArgs, hosts: &[&AdapterEntry]) -> String {
 macro_rules! kept_remedies {
     ($way:literal) => {
         (
-            concat!("nothing was written; ", $way, ", then rerun `blindhunk install`"),
+            concat!("nothing was written; ", $way, ", then rerun {run}"),
             concat!(
                 "the files in `details.files` were kept unchanged and every other file was processed; ",
                 $way,
-                ", then rerun `blindhunk install`"
+                ", then rerun {run}"
             ),
         )
     };
 }
 
 /// The exit of a command whose plan keeps a file the user edited.
-fn kept(plan: &Plan, applied: bool) -> Result<u8, CliError> {
+pub(super) fn kept(
+    plan: &Plan,
+    applied: bool,
+    action: Option<InstallAction>,
+) -> Result<u8, CliError> {
     let kept: Vec<&Planned> = plan.actions.iter().filter(|a| a.user_modified).collect();
     if kept.is_empty() {
         return Ok(0);
     }
     // BlindHunk's own files have no marker lines to restore or delete.
     let separate = kept.iter().filter(|a| a.separate).count();
-    let (preview, done) = if separate == 0 {
+    let updatable = kept.iter().filter(|a| a.updatable).count();
+    let upgrade = kept.iter().filter(|a| a.upgrade).count();
+    let (preview, done) = if upgrade == kept.len() {
+        kept_remedies!("upgrade blindhunk, which wrote the newer version that is recorded here")
+    } else if upgrade > 0 {
         kept_remedies!(
-            "restore each kept block of `details.files` to its installed text or delete the whole block with both marker lines"
+            "upgrade blindhunk for the files whose note names it, and of the others restore or delete (with both marker lines) each kept block and move a file that has none aside"
+        )
+    } else if updatable == kept.len() {
+        kept_remedies!(
+            "run `blindhunk install update{flags}`, which takes over what these files hold"
+        )
+    } else if updatable > 0 {
+        kept_remedies!(
+            "run `blindhunk install update{flags}` for the files whose note names it, and of the others restore or delete (with both marker lines) each kept block and move a file that has none aside"
+        )
+    } else if separate == 0 {
+        kept_remedies!(
+            "restore each kept block of `details.files` to its installed text, with the blank line that install put before it, or delete the whole block with both marker lines"
         )
     } else if separate == kept.len() {
         kept_remedies!("move each file of `details.files` aside")
@@ -692,16 +873,78 @@ fn kept(plan: &Plan, applied: bool) -> Result<u8, CliError> {
         ErrorCode::UserModified,
         format!("{} file(s) {what} and are kept unchanged", files.len()),
     );
-    error.remedy = Some(if applied { done } else { preview });
+    // A rollback that wrote has no row for a kept file, so that file can be rolled back later.
+    error.remedy = Some(match (applied, action) {
+        (true, Some(InstallAction::Rollback)) if separate == 0 => {
+            kept_remedies!(
+                "restore each kept block of `details.files` to its installed text, with the blank line that install put before it"
+            )
+            .1
+        }
+        (true, Some(InstallAction::Rollback)) if separate == kept.len() => {
+            kept_remedies!("restore each file of `details.files` to its installed content").1
+        }
+        (true, Some(InstallAction::Rollback)) => {
+            kept_remedies!(
+                "restore each kept block and file of `details.files` to what install wrote"
+            )
+            .1
+        }
+        (true, _) => done,
+        (false, _) => preview,
+    });
     error.details = Some(json!({"files": files}));
     Err(error)
 }
 
-pub fn execute(
+/// What every install command knows before its plan.
+pub(super) struct Session {
+    pub scope: Scope,
+    pub root: RepoRoot,
+    /// The scope root.
+    pub base: Rc<ScopeRoot>,
+    pub data: Location,
+    /// The root ID of the repository.
+    pub id: String,
+    /// The store and the lock of the scope that `--yes` holds to the end.
+    pub locked: Option<(Store, InstallLock)>,
+}
+
+impl Session {
+    pub fn journal(&self) -> SetupScope<'_> {
+        journal_of(self.scope, &self.id)
+    }
+}
+
+pub(super) fn journal_of(scope: Scope, id: &str) -> SetupScope<'_> {
+    match scope {
+        Scope::Project => SetupScope::Project(id),
+        Scope::User => SetupScope::User,
+    }
+}
+
+pub(super) type Files<'a> = dyn Fn(&str) -> Result<Vec<FileRow>, StoreError> + 'a;
+
+/// Refuses the databases of `scope` that nothing may open.
+pub(super) fn guard_store(data: &Location, id: &str, scope: Scope) -> Result<(), CliError> {
+    let accessible = "make the store directory that holds the path named in the message accessible, then rerun {run}";
+    refuse_hidden_store(data, id, scope, accessible)?;
+    let keep = "move the log named in the message aside and keep it, then rerun {run}";
+    let link = "move the link named in the message aside, then rerun {run}";
+    databases(data, id, scope)
+        .iter()
+        .try_for_each(|db| approval::refuse_leftover(db, keep, accessible, link))
+}
+
+/// What all five commands do before their plan: the root, which must be sure, the scope and the
+/// hosts, the guard of the store and its leftover log, the lock of `--yes`, and the reads of the
+/// configuration and of the journal of the scope in the order that each needs.
+pub(super) fn before_plan<H, C, J>(
     args: &InstallArgs,
-    out: &mut dyn Write,
-    _err: &mut dyn Write,
-) -> Result<u8, CliError> {
+    hosts: impl FnOnce(Scope) -> Result<H, CliError>,
+    configured: impl Fn(&Session) -> Result<C, CliError>,
+    journaled: impl Fn(&Session, Result<Vec<Txn>, StoreError>, &Files<'_>) -> Result<J, CliError>,
+) -> Result<(Session, H, C, J), CliError> {
     let cwd = std::env::current_dir().map_err(|e| io_failed("read", Path::new("."), &e))?;
     let root = paths::repo_root(&cwd).map_err(|e| paths::git_failed(&e))?;
     paths::refuse_unsure_root(&root)?;
@@ -709,8 +952,7 @@ pub fn execute(
         ScopeArg::Project => Scope::Project,
         ScopeArg::User => Scope::User,
     };
-    let all = registry::entries();
-    let hosts = select(&all, &args.host, scope)?;
+    let hosts = hosts(scope)?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let base = paths::scope_root(scope, &root, home.as_deref())
         .ok_or_else(|| invalid("--scope user needs HOME to be an absolute directory"))?;
@@ -721,94 +963,98 @@ pub fn execute(
     let data = Location::from_env().map_err(store_error)?;
     let id = paths::root_id(&root).map_err(|e| paths::git_failed(&e))?;
     approval::refuse_foreign_data(&data)?;
-    refuse_hidden_store(&data, &id, scope)?;
-    let keep =
-        "move the log named in the message aside and keep it, then rerun `blindhunk install`";
-    for db in databases(&data, &id, scope) {
-        approval::refuse_leftover(&db, keep, MAKE_ACCESSIBLE)?;
-    }
-    let journal = match scope {
-        Scope::Project => SetupScope::Project(&id),
-        Scope::User => SetupScope::User,
+    guard_store(&data, &id, scope)?;
+    let mut session = Session {
+        scope,
+        root,
+        base,
+        data,
+        id,
+        locked: None,
     };
 
     // A preview reads the store only; `--yes` locks before it looks at the journal, and plans
     // under the lock. A preview takes no lock, so it reads the journal last: after any wait for
     // the approvals.
-    let approvals = || settled(|| configured(&root, args.policy.as_deref(), &data, &id));
-    let mut store = None;
-    let (written, (effective, repo_config)) = if args.yes {
-        let opened = Store::open(&data).map_err(store_error)?;
-        let lock = opened.lock(journal).map_err(store_error)?;
-        let db = opened.setup(journal).map_err(store_error)?;
+    let approvals = |session: &Session| settled(|| configured(session));
+    let (read, config) = if args.yes {
+        let store = Store::open(&session.data).map_err(store_error)?;
+        let lock = store.lock(session.journal()).map_err(store_error)?;
+        let db = store.setup(session.journal()).map_err(store_error)?;
+        session.locked = Some((store, lock));
         let files = |txn: &str| db.files(txn);
-        let written = journaled(db.transactions(), files, scope, &base.path, true)?;
-        store = Some((opened, lock));
-        (written, approvals()?)
+        let read = journaled(&session, db.transactions(), &files)?;
+        (read, approvals(&session)?)
     } else {
-        let approved = approvals()?;
-        let readonly = ReadOnlyStore::open(&data).map_err(store_error)?;
-        let written = match readonly.setup(journal) {
+        let config = approvals(&session)?;
+        let readonly = ReadOnlyStore::open(&session.data).map_err(store_error)?;
+        let read = match readonly.setup(session.journal()) {
             Some(view) => settled(|| {
                 let files = |txn: &str| view.files(txn);
-                journaled(view.transactions(), files, scope, &base.path, false)
+                journaled(&session, view.transactions(), &files)
             })?,
-            None => HashSet::new(),
+            None => journaled(&session, Ok(Vec::new()), &|_| Ok(Vec::new()))?,
         };
-        (written, approved)
+        (read, config)
     };
-    let ctx = Ctx {
-        root: &base,
-        effective: &effective,
-        written: &written,
-    };
-    let plan = plan(&ctx, &hosts, scope)?;
-    let mut report = Report {
-        root: cell(&base.path.display().to_string()),
-        default_hosts: args.host.is_empty(),
-        repo_config,
-        plan: &plan,
-        applied: false,
-        txn_id: None,
-    };
+    Ok((session, hosts, config, read))
+}
+
+/// Writes the text plan before any write; a preview ends with the command that applies it. With
+/// `--json` only the way out of `--yes` is checked here.
+pub(super) fn announce(
+    args: &InstallArgs,
+    out: &mut dyn Write,
+    report: &Report<'_>,
+    hosts: &[&AdapterEntry],
+) -> Result<(), CliError> {
     let as_text = args.output.format() == Format::Text;
-    let mut body = if as_text {
-        text(&report)
-    } else {
-        String::new()
-    };
-    // The text plan is out before the first write; with `--json` only its way out is checked.
+    let mut body = if as_text { text(report) } else { String::new() };
+    // The text plan is out before the first write.
     if args.yes {
         show(out, &body).map_err(|e| {
             let mut error = CliError::new(
                 ErrorCode::IoError,
                 format!("cannot write the plan, so nothing was applied: {e}"),
             );
-            error.remedy = Some("make standard output writable, then rerun `blindhunk install`");
+            error.remedy = Some("make standard output writable, then rerun {run}");
             error
         })?;
     } else if as_text {
         let _ = writeln!(
             body,
             "NOT APPLIED, rerun with --yes: {}",
-            rerun(args, &hosts)
+            rerun(args, hosts)
         );
         write_report(out, &body, "the plan", 0)?;
     }
-    if let Some((store, _lock)) = &store {
-        pause_before_apply();
-        if !plan.changes.is_empty() {
-            let db = store.setup(journal).map_err(store_error)?;
-            report.txn_id = Some(apply(&db, scope, &plan.changes, TxnKind::Install, None)?);
-            report.applied = true;
-        }
-    }
-    let body = if !as_text {
+    Ok(())
+}
+
+/// Writes what was done, or with `--json` the one document.
+pub(super) fn conclude(
+    args: &InstallArgs,
+    out: &mut dyn Write,
+    report: &Report<'_>,
+    after: &str,
+) -> Result<(), CliError> {
+    let body = if args.output.format() != Format::Text {
         format!("{:#}\n", json!(report))
-    } else if let Some(txn) = &report.txn_id {
-        format!("APPLIED as transaction {txn}\n")
     } else if args.yes {
-        "nothing to change\n".to_owned()
+        let mut body = String::new();
+        for txn in &report.aborted {
+            let _ = writeln!(body, "transaction {txn} is marked aborted");
+        }
+        match &report.txn_id {
+            Some(txn) => {
+                let _ = writeln!(body, "APPLIED as transaction {txn}");
+            }
+            None if body.is_empty() && after.is_empty() => body.push_str("nothing to change\n"),
+            None => {}
+        }
+        // What only the apply could tell.
+        body.push_str(after);
+        body
     } else {
         String::new()
     };
@@ -818,7 +1064,59 @@ pub fn execute(
         }
         e
     })?;
-    kept(&plan, args.yes)
+    Ok(())
+}
+
+pub fn execute(
+    args: &InstallArgs,
+    out: &mut dyn Write,
+    _err: &mut dyn Write,
+) -> Result<u8, CliError> {
+    install(args, out).map_err(|e| with_flags(args, e))
+}
+
+fn install(args: &InstallArgs, out: &mut dyn Write) -> Result<u8, CliError> {
+    let all = registry::entries();
+    let (session, hosts, (effective, repo_config), written) = before_plan(
+        args,
+        |scope| select(&all, &args.host, scope),
+        |session| configured(args, session),
+        |session, transactions, files| {
+            let (scope, base) = (session.scope, &session.base.path);
+            let locked = session.locked.is_some();
+            refuse_pending_else_written(transactions, files, scope, base, locked)
+        },
+    )?;
+    let (scope, base) = (session.scope, &session.base);
+    let flags = run_flags(args.host.iter().map(String::as_str), scope);
+    let ctx = Ctx {
+        root: base,
+        effective: &effective,
+        written: &written,
+        flags: flags + &policy_flag(args),
+    };
+    let plan = plan(&ctx, &hosts, scope)?;
+    let mut report = Report {
+        root: cell(&base.path.display().to_string()),
+        default_hosts: args.host.is_empty(),
+        repo_config,
+        plan: &plan,
+        applied: false,
+        txn_id: None,
+        aborted: Vec::new(),
+    };
+    announce(args, out, &report, &hosts)?;
+    if let Some((store, _lock)) = &session.locked {
+        pause_before_apply();
+        if !plan.changes.is_empty() {
+            let db = store.setup(session.journal()).map_err(store_error)?;
+            let txn = apply(&db, scope, &plan.changes, &[], TxnKind::Install, None)?;
+            report.txn_id = Some(txn);
+            report.applied = true;
+        }
+    }
+    conclude(args, out, &report, "")?;
+    kept(&plan, args.yes, None)
 }
 
 /// Waits until `over`; a command that a test holds never goes on by itself.
@@ -834,7 +1132,7 @@ fn hold_until(over: impl Fn() -> bool) {
 }
 
 #[cfg(feature = "test-hooks")]
-fn pause_before_apply() {
+pub(super) fn pause_before_apply() {
     let Some(dir) = std::env::var_os("BLINDHUNK_TEST_INSTALL_PAUSE_DIR") else {
         return;
     };
@@ -844,7 +1142,7 @@ fn pause_before_apply() {
 }
 
 #[cfg(not(feature = "test-hooks"))]
-fn pause_before_apply() {}
+pub(super) fn pause_before_apply() {}
 
 /// Tells a test that a read of the store is about to be repeated, and holds it while the test
 /// keeps the file. Gives how long that took.

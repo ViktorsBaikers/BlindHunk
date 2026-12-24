@@ -4287,3 +4287,175 @@ fn a_separate_file_of_the_same_version_is_never_an_older_one() {
     let found = detail(&now, "adapters", "fixture-json");
     assert!(found.contains("holds other content"), "{now}");
 }
+
+/// The `install update` and `install repair` commands that the remedies of a report name.
+fn named(report: &Value) -> BTreeSet<Vec<&str>> {
+    let domains = report["domains"].as_array().unwrap();
+    let items = domains.iter().flat_map(|d| d["items"].as_array().unwrap());
+    let remedies = items.filter_map(|item| item["remedy"].as_str());
+    remedies
+        .flat_map(|remedy| {
+            remedy
+                .match_indices("blindhunk install ")
+                .filter_map(|(at, _)| {
+                    let mut words = remedy[at..].split_whitespace().skip(1).take(4);
+                    let mut args = vec![words.next()?, words.next()?];
+                    let command = args[1].trim_end_matches([',', ';', '`']);
+                    args[1] = command;
+                    if !["update", "repair"].contains(&command) {
+                        return None;
+                    }
+                    if words.next() == Some("--scope") {
+                        args.extend(["--scope", words.next()?.trim_end_matches([',', ';'])]);
+                    }
+                    Some(args)
+                })
+        })
+        .collect()
+}
+
+fn installed(env: &Env, repo: &Path, args: &[&str]) {
+    let out = run(env, repo, &[&["install"], args, &["--yes"]].concat());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+/// An install that dies after its first rename.
+fn unfinished(env: &Env, cwd: &Path, args: &[&str]) {
+    let mut cmd = command(env, cwd, &[&["install"], args, &["--yes"]].concat());
+    cmd.env("BLINDHUNK_TEST_INSTALL_KILL_AFTER_RENAME", "1");
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.signal(), Some(6), "{out:?}");
+}
+
+fn worktree(env: &Env, repo: &Path) -> PathBuf {
+    let other = repo.with_file_name("linked");
+    let add = ["worktree", "add", "-q", other.to_str().unwrap()];
+    git(env, repo, &add);
+    other
+}
+
+/// Installs, updates to version 2 and brings the files of version 1 back, as a checkout of an older
+/// commit would.
+fn checked_out(env: &Env, args: &[&str], files: &[PathBuf], repo: &Path) {
+    installed(env, repo, args);
+    let old: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
+    let mut update = command(
+        env,
+        repo,
+        &[&["install", "update"], args, &["--yes"]].concat(),
+    );
+    let out = update.env("BLINDHUNK_TEST_ADAPTER_VERSION", "2").output();
+    assert_eq!(out.unwrap().status.code(), Some(0));
+    for (file, bytes) in files.iter().zip(old) {
+        write(file, bytes);
+    }
+}
+
+/// The file without its `hooks` block.
+fn drop_hooks(file: &Path) {
+    let installed = fs::read_to_string(file).unwrap();
+    let hooks = installed.find("# >>> blindhunk:fixture-toml:hooks ");
+    write(file, &installed[..hooks.unwrap()]);
+}
+
+/// A case of the table below: its name, and what leads there.
+type Led = (&'static str, fn(&Env, &Path));
+
+#[test]
+fn where_doctor_names_update_or_repair_following_it_changes_the_state() {
+    const TOML: &[&str] = &["--host", "fixture-toml"];
+    const USER: &[&str] = &["--host", "fixture-toml", "--scope", "user"];
+    const ALL: &[&str] = &["--host", "agents-md,fixture-toml,fixture-json"];
+    let v2 = [("BLINDHUNK_TEST_ADAPTER_VERSION", "2")];
+    let cases: [Led; 7] = [
+        ("older blocks and file", |env, repo| {
+            let files = ["AGENTS.md", SETTINGS, SEPARATE].map(|rel| repo.join(rel));
+            checked_out(env, ALL, &files, repo);
+        }),
+        ("a block missing beside an older one", |env, repo| {
+            installed(env, repo, TOML);
+            drop_hooks(&repo.join(SETTINGS));
+        }),
+        ("older user blocks", |env, repo| {
+            checked_out(env, USER, &[env.home.join(SETTINGS)], repo);
+        }),
+        ("an unfinished install", |env, repo| {
+            unfinished(env, repo, ALL);
+        }),
+        ("an unfinished user install", |env, repo| {
+            unfinished(env, repo, USER);
+        }),
+        ("an unfinished install of another worktree", |env, repo| {
+            unfinished(env, &worktree(env, repo), TOML);
+        }),
+        (
+            "an unfinished install of a removed worktree",
+            |env, repo| {
+                let other = worktree(env, repo);
+                unfinished(env, &other, TOML);
+                fs::remove_dir_all(other).unwrap();
+            },
+        ),
+    ];
+    for (case, prepare) in cases {
+        let env = Env::new();
+        let repo = doctor_mixed(&env);
+        prepare(&env, &repo);
+        let before = report_with(&env, &repo, &v2);
+        let commands = named(&before);
+        assert!(!commands.is_empty(), "{case}: {before}");
+        for args in commands {
+            for yes in [false, true] {
+                let mut all = args.clone();
+                all.extend(yes.then_some("--yes"));
+                let mut cmd = command(&env, &repo, &all);
+                let out = cmd.envs(v2).output().unwrap();
+                assert_eq!(out.status.code(), Some(0), "{case}: {out:?}");
+            }
+        }
+        let after = report_with(&env, &repo, &v2);
+        assert_ne!(before["domains"], after["domains"], "{case}");
+    }
+}
+
+#[test]
+fn update_and_repair_are_not_named_where_they_would_do_nothing() {
+    let v2 = [("BLINDHUNK_TEST_ADAPTER_VERSION", "2")];
+    let missing = "fixture-toml:.fixturehost/settings.toml:hooks";
+
+    // An older block that no journal records: `update` adds nothing beside it.
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    put(&repo, "fixture-toml");
+    drop_hooks(&repo.join(SETTINGS));
+    let now = report_with(&env, &repo, &v2);
+    assert_eq!(named(&now), BTreeSet::new(), "{now}");
+    let remedy = item(&now, "adapters", missing)["remedy"].as_str().unwrap();
+    assert!(remedy.starts_with("remove the fixture-toml block"), "{now}");
+
+    // An older file that the journal wrote once and records no more.
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let host: &[&str] = &["--host", "fixture-json"];
+    installed(&env, &repo, host);
+    let old = fs::read(repo.join(SEPARATE)).unwrap();
+    installed(&env, &repo, &[&["uninstall"], host].concat());
+    write(&repo.join(SEPARATE), old);
+    let now = report_with(&env, &repo, &v2);
+    assert_eq!(named(&now), BTreeSet::new(), "{now}");
+
+    // A transaction with an adapter that this build does not have: `repair` needs an upgrade.
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let mut rows = put(&repo, "agents-md");
+    for row in &mut rows {
+        row.adapter = "later-host".to_owned();
+    }
+    journal(&env, SetupScope::Project(&project_id(&repo)), &rows, false);
+    let now = report(&env, &repo);
+    let remedies = now.to_string();
+    assert!(
+        remedies.contains("upgrade blindhunk, then run blindhunk install repair"),
+        "{now}"
+    );
+}

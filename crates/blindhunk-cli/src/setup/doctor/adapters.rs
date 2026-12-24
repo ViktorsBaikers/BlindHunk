@@ -434,10 +434,13 @@ impl<'a> Adapters<'a> {
         if !current && !as_recorded {
             let digest = file_digest(bytes);
             let mut all = journal.written(&file.path);
-            if let Some(old) = all.find(|r| {
-                r.adapter_version < entry.version
-                    && r.post_digest.as_deref() == Some(digest.as_str())
-            }) {
+            // `update` acts on recorded files only.
+            if row.is_some()
+                && let Some(old) = all.find(|r| {
+                    r.adapter_version < entry.version
+                        && r.post_digest.as_deref() == Some(digest.as_str())
+                })
+            {
                 let older = Item {
                     version: Some(old.adapter_version.to_string()),
                     ..older("the file", file.scope)
@@ -558,7 +561,12 @@ impl<'a> Adapters<'a> {
         let mut stops = Vec::new();
         for region in &regions {
             let (item, does) = self.block(file, bytes, region, broken.as_deref(), journal);
-            if edited(bytes, region) || item.status == Status::Incompatible {
+            // `update` adds nothing beside an older block that it cannot write either.
+            let stuck = matches!(does, Does::ThenInstall)
+                && self
+                    .entry(&region.marker.adapter)
+                    .is_some_and(|e| region.marker.version < e.version);
+            if edited(bytes, region) || item.status == Status::Incompatible || stuck {
                 stops.push((&region.marker, item.remedy.clone(), does));
             }
             self.add(
@@ -807,6 +815,10 @@ impl<'a> Adapters<'a> {
                 .filter(|row| self.here(scope, row, root_id))
                 .collect();
             let mut repair = repair_command(scope);
+            // `repair` refuses a transaction with an adapter that it does not have.
+            if journal.net.pending.iter().any(|row| root_of(row).is_none()) {
+                repair = format!("upgrade blindhunk, then run {repair}");
+            }
             let why = "an install is unfinished";
             let pending = |path: String, repair: &str| Item {
                 path: Some(path),

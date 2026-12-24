@@ -253,18 +253,27 @@ fn in_groups(gid: u32) -> bool {
 fn kept_out(scope: &ScopeRoot) -> Vec<PathBuf> {
     let root = scope.path.as_path();
     let git = root.join(".git");
+    // A file of git that names a directory.
+    let line = |file: &Path| {
+        let small = file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 4096);
+        small.then(|| std::fs::read_to_string(file).ok()).flatten()
+    };
     let named = scope
         .reads_git_file
-        .then(|| git.metadata().ok())
-        .flatten()
-        .is_some_and(|m| m.is_file() && m.len() <= 4096)
-        .then(|| std::fs::read_to_string(&git).ok())
+        .then(|| line(&git))
         .flatten()
         .and_then(|text| Some(root.join(text.strip_prefix("gitdir:")?.trim())));
+    // A linked worktree's directory names the shared repository directory in `commondir`.
+    let common = named
+        .as_ref()
+        .and_then(|dir| Some(dir.join(line(&dir.join("commondir"))?.trim())));
     [".git", ".ssh", ".aws", ".config/gh"]
         .map(|name| root.join(name))
         .into_iter()
         .chain(named)
+        .chain(common)
         .filter_map(|dir| dir.canonicalize().ok())
         .filter(|dir| !root.starts_with(dir))
         .collect()
@@ -279,6 +288,16 @@ pub(super) fn scope_guard(root: &Rc<ScopeRoot>, rel: &str) -> Result<Guarded, Cl
 
 /// [`scope_guard`], keeping the directory of a refusal.
 pub(super) fn guard_target(root: &Rc<ScopeRoot>, rel: &str) -> Result<Guarded, Refusal> {
+    guard(root, rel, 1)
+}
+
+/// [`scope_guard`] for a preview of a file that an interrupted publish left with its temporary
+/// name too: it has two names until `repair` removes that one.
+pub(super) fn guard_unpublished(root: &Rc<ScopeRoot>, rel: &str) -> Result<Guarded, CliError> {
+    Ok(guard(root, rel, 2)?)
+}
+
+fn guard(root: &Rc<ScopeRoot>, rel: &str, names: u64) -> Result<Guarded, Refusal> {
     let (dirs, missing, name) = walk_down(&root.path, rel)?;
     let mut at = Guarded {
         root: Rc::clone(root),
@@ -317,7 +336,7 @@ pub(super) fn guard_target(root: &Rc<ScopeRoot>, rel: &str) -> Result<Guarded, R
     if !meta.is_file() {
         return Err(unsafe_path(&at.path, "is a link or not a regular file").into());
     }
-    if meta.nlink() > 1 {
+    if meta.nlink() > names {
         return Err(unsafe_path(&at.path, "has more than one hard link").into());
     }
     if has_acl(&real).map_err(|e| io_failed("examine", &at.path, &e))? {
@@ -453,7 +472,7 @@ mod tests {
         let at = scope_guard(&held, "AGENTS.md").unwrap();
         let change = Change {
             before: Some(file_digest(b"x")),
-            bytes: b"y".to_vec(),
+            bytes: Some(b"y".to_vec()),
             mode: at.found.unwrap().mode,
             gid: at.found.map(|f| f.gid),
             dir_mode: 0o755,
@@ -468,7 +487,7 @@ mod tests {
         let at = scope_guard(&held, "new.md").unwrap();
         let change = Change {
             before: None,
-            bytes: b"y".to_vec(),
+            bytes: Some(b"y".to_vec()),
             mode: 0o644,
             gid: None,
             dir_mode: 0o755,

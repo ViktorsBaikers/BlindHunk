@@ -1152,7 +1152,7 @@ fn concurrent_edit_aborts_and_restores() {
         let out = touched(&env, &repo, n, APPLY);
         let error = error(&out, 3, "concurrent_edit");
         assert!(
-            text(&error, "remedy").contains("`blindhunk install`"),
+            text(&error, "remedy").contains(&format!("`blindhunk install --host {HOSTS}`")),
             "{error}"
         );
         for (i, (target, before)) in targets.iter().zip(&before).enumerate() {
@@ -1219,7 +1219,7 @@ fn concurrent_edit_aborts_and_restores() {
     chmod(&host, 0o755);
     let error = error(&out, 3, "io_error");
     assert!(
-        text(&error, "remedy").contains("`blindhunk install`"),
+        text(&error, "remedy").contains("`blindhunk install --host agents-md,fixture-json`"),
         "{error}"
     );
     assert_eq!(manifest(&repo), before);
@@ -1553,7 +1553,7 @@ fn install_over_edited_block_is_user_modified() {
     let failed = error(&out, 3, "user_modified");
     assert_eq!(failed["details"]["files"], json!([targets[1]]));
     assert!(
-        text(&failed, "remedy").contains("`blindhunk install`"),
+        text(&failed, "remedy").contains("`blindhunk install --host agents-md,fixture-toml`"),
         "{failed}"
     );
     let applied: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1621,7 +1621,13 @@ fn unshown(env: &Env, repo: &Path, args: &[&str], stdout: Stdio) {
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let printed = String::from_utf8(out.stderr).unwrap();
     assert!(printed.contains("nothing was applied"), "{printed}");
-    assert!(printed.contains("rerun `blindhunk install`"), "{printed}");
+    let hosts = if args.contains(&"--host") {
+        format!(" --host {HOSTS}")
+    } else {
+        String::new()
+    };
+    let rerun = format!("rerun `blindhunk install{hosts}`");
+    assert!(printed.contains(&rerun), "{printed}");
     assert_eq!(manifest(repo), before);
     assert_eq!(states(env), Vec::<String>::new());
 }
@@ -1690,7 +1696,7 @@ fn a_pending_transaction_names_its_scope_command_and_worktree() {
         assert!(!message.contains("with HOME set to"), "{error}");
         assert_eq!(
             text(&error, "remedy"),
-            "an interrupted install is pending (`details.txn_id`, `details.paths`); `blindhunk install repair --scope user` previews returning every file to the last committed state and `blindhunk install repair --scope user --yes` applies it (or `blindhunk doctor --fix --yes`), then rerun `blindhunk install`"
+            "an interrupted install is pending (`details.txn_id`, `details.paths`); `blindhunk install repair --scope user` previews returning every file to the last committed state and `blindhunk install repair --scope user --yes` applies it (or `blindhunk doctor --fix --yes`), then rerun `blindhunk install --scope user`"
         );
     }
 
@@ -1704,7 +1710,7 @@ fn a_pending_transaction_names_its_scope_command_and_worktree() {
         "recovery_pending",
     );
     let message = text(&elsewhere, "message");
-    let named = format!("with HOME set to `{}`", env.home.display());
+    let named = format!("its files are below `{}`", env.home.display());
     assert!(message.contains(&named), "{elsewhere}");
     assert!(!message.contains(" in `"), "{elsewhere}");
 
@@ -1725,7 +1731,10 @@ fn a_pending_transaction_names_its_scope_command_and_worktree() {
     );
     assert!(!message.contains(" in `"), "{here}");
     let there = refused(&env, &linked, ALL, "recovery_pending");
-    let named = format!("`blindhunk install repair --yes` in `{}`", repo.display());
+    let named = format!(
+        "`blindhunk install repair --yes` repairs it; its files are below `{}`",
+        repo.display()
+    );
     assert!(text(&there, "message").contains(&named), "{there}");
 }
 
@@ -2067,13 +2076,61 @@ fn a_store_that_cannot_be_examined_is_not_called_a_leftover() {
             ok(run(&env, &repo, ALL));
         }
     }
-    // A link to itself: a database that cannot be examined beside a log is not a missing one.
-    symlink("setup.sqlite", &db).unwrap();
-    let approve = run(&env, &repo, &["config", "approve", "--json"]);
-    check(
-        &error(&approve, 3, "store_error"),
-        "`blindhunk config approve`",
-    );
+    // A link to itself or to nowhere: a database that cannot be examined beside a log is not a
+    // missing one, and it is the link that stands in the way, with the log and without it.
+    let linked = |error: &Value, command: &str| {
+        let message = text(error, "message");
+        assert!(message.contains("setup.sqlite is a link"), "{error}");
+        assert!(message.contains("(os error "), "{error}");
+        assert!(!message.contains("is left beside"), "{error}");
+        let remedy = text(error, "remedy");
+        assert!(remedy.contains("move the link"), "{error}");
+        assert!(!remedy.contains("accessible"), "{error}");
+        assert!(remedy.contains(command), "{error}");
+    };
+    let held = read(&log);
+    for target in ["setup.sqlite", "nowhere"] {
+        symlink(target, &db).unwrap();
+        fs::write(&log, &held).unwrap();
+        for logged in [true, false] {
+            if !logged {
+                fs::remove_file(&log).unwrap();
+            }
+            let approve = run(&env, &repo, &["config", "approve", "--json"]);
+            linked(
+                &error(&approve, 3, "store_error"),
+                "`blindhunk config approve`",
+            );
+            // `install` refuses a linked store before it looks at the log.
+            let error = refused(&env, &repo, APPLY, "store_error");
+            let message = text(&error, "message");
+            assert!(
+                message.contains("setup.sqlite is a symlink; move it aside"),
+                "{error}"
+            );
+            assert_eq!(fs::read_link(&db).unwrap(), Path::new(target));
+            assert!(!dir.join("nowhere").exists());
+        }
+        fs::remove_file(&db).unwrap();
+    }
+}
+
+#[test]
+fn the_shared_repository_directory_of_a_linked_worktree_takes_no_target() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let linked = env.root.path().canonicalize().unwrap().join("linked");
+    let add = ["worktree", "add", "-q", linked.to_str().unwrap()];
+    git(&env, &repo, &add);
+    // The shared repository directory moved below the worktree, under a name of its own.
+    let common = linked.join("common");
+    fs::rename(repo.join(".git"), &common).unwrap();
+    let own = common.join("worktrees/linked");
+    fs::write(linked.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
+    symlink("common", linked.join(".fixturehost")).unwrap();
+    let args = ["install", "--host", "fixture-json", "--yes", "--json"];
+    refused(&env, &linked, &args, "unsafe_path");
+    assert!(!common.join("blindhunk.json").exists());
 }
 
 #[test]
@@ -2250,7 +2307,10 @@ fn kept_files_and_broken_markers_have_remedies_of_their_own() {
             remedy.contains("aside") && !remedy.contains("marker"),
             "{kept}"
         );
-        assert!(remedy.contains("`blindhunk install`"), "{kept}");
+        assert!(
+            remedy.contains("`blindhunk install --host fixture-json`"),
+            "{kept}"
+        );
         assert_eq!(remedy.contains("processed"), yes, "{kept}");
     }
 
