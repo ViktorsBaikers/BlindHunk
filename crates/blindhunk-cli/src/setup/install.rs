@@ -19,8 +19,10 @@ use serde_json::json;
 use super::approval::{self, RepoState, show};
 use super::block::{self, Located, shown};
 use super::config::{Effective, requested_capabilities};
-use super::guard::{Guarded, ScopeRoot, denied, io_failed, scope_guard};
-use super::journal::{BlockChange, Change, apply, refuse_if_pending, store_error};
+use super::guard::{
+    Guarded, Refusal, ScopeRoot, denied, guard_target, io_failed, refuse_unwritable,
+};
+use super::journal::{BlockChange, Change, apply, refuse_if_pending, replay, store_error};
 use super::parse::check_would_be;
 use super::paths::{self, RepoRoot};
 use super::registry::{self, AdapterEntry, Capability, Scope, Strategy, Support, Target};
@@ -189,7 +191,7 @@ fn in_file(path: &Path, mut error: CliError) -> CliError {
 
 /// A separate file is BlindHunk's own: it is created, or left as it is.
 fn separate(
-    ctx: &Ctx<'_>,
+    written: &HashSet<(String, String)>,
     at: &Guarded,
     entry: &AdapterEntry,
     target: &Target,
@@ -215,7 +217,7 @@ fn separate(
             if at
                 .path
                 .to_str()
-                .is_some_and(|p| ctx.written.contains(&(p.to_owned(), digest.clone()))) =>
+                .is_some_and(|p| written.contains(&(p.to_owned(), digest.clone()))) =>
         {
             outcome.note = Some(format!("holds another version; {UPDATE_HINT}"));
         }
@@ -291,8 +293,17 @@ fn managed(
     Ok(outcome)
 }
 
+/// The bytes and the digest of a guarded target that is there.
+type Read<'a> = dyn Fn(&Guarded) -> Result<(Vec<u8>, String), CliError> + 'a;
+
 /// Guards and reads every target of `hosts` once, and says what an install does to it.
-pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Result<Plan, CliError> {
+fn targets(
+    root: &Rc<ScopeRoot>,
+    written: &HashSet<(String, String)>,
+    hosts: &[&AdapterEntry],
+    scope: Scope,
+    read: &Read<'_>,
+) -> Result<(Vec<Planned>, Vec<Change>), Refusal> {
     let mut files: Vec<(&str, Vec<(&AdapterEntry, &Target)>)> = Vec::new();
     for &entry in hosts {
         for target in entry.targets {
@@ -309,18 +320,15 @@ pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Resu
     let mut actions = Vec::new();
     let mut changes = Vec::new();
     for (rel, owners) in files {
-        let at = scope_guard(ctx.root, rel)?;
+        let at = guard_target(root, rel)?;
         let current = match at.found {
-            Some(_) => Some(
-                walk::read_bytes(&at.root.path, &at.real()?)
-                    .map_err(|e| io_failed("read", &at.path, &e))?,
-            ),
+            Some(_) => Some(read(&at)?),
             None => None,
         };
         let (entry, target) = owners[0];
         let whole = target.strategy == Strategy::SeparateFile;
         let outcome = if whole {
-            separate(ctx, &at, entry, target, current.as_ref())?
+            separate(written, &at, entry, target, current.as_ref())?
         } else {
             managed(&at, &owners, current.as_ref())?
         };
@@ -328,10 +336,11 @@ pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Resu
             u64::try_from(bytes.len()).map_or(true, |len| len > walk::MAX_FILE_BYTES)
         });
         if too_large {
-            return Err(denied(
-                &at.path,
-                "would be larger than 16 MiB, so it could not be read again",
-            ));
+            let why = "would be larger than 16 MiB, so it could not be read again";
+            return Err(denied(&at.path, why).into());
+        }
+        if outcome.bytes.is_some() {
+            refuse_unwritable(&at)?;
         }
         let before = current.map(|(_, digest)| digest);
         let action = match (&outcome.bytes, &before) {
@@ -365,6 +374,46 @@ pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Resu
             });
         }
     }
+    Ok((actions, changes))
+}
+
+/// The paths and digests that committed installs wrote, from their rows.
+fn written(committed: &[FileRow]) -> HashSet<(String, String)> {
+    let rows = committed.iter();
+    rows.filter_map(|r| Some((r.path.clone(), r.post_digest.clone()?)))
+        .collect()
+}
+
+/// Why `install` would refuse `hosts` before it writes anything, if it would; nothing is
+/// written. `committed` are the rows of the journal of `scope`, and `read` gives a target that is
+/// there. Below a home, a `.git` file of the root is left unread.
+pub(super) fn preview(
+    base: &Path,
+    below_home: bool,
+    committed: &[FileRow],
+    hosts: &[&AdapterEntry],
+    scope: Scope,
+    read: &Read<'_>,
+) -> Result<(), Refusal> {
+    let held = if below_home {
+        ScopeRoot::hold_leaving_git_file
+    } else {
+        ScopeRoot::hold
+    };
+    let root = base.canonicalize().and_then(held).map_err(|e| Refusal {
+        error: Box::new(io_failed("resolve", base, &e)),
+        dir: Some(base.to_owned()),
+    })?;
+    targets(&root, &written(committed), hosts, scope, read)?;
+    Ok(())
+}
+
+/// What an install of `hosts` does, and what it says of each host.
+pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Result<Plan, CliError> {
+    let read = |at: &Guarded| {
+        walk::read_bytes(&at.root.path, &at.real()?).map_err(|e| io_failed("read", &at.path, &e))
+    };
+    let (actions, changes) = targets(ctx.root, ctx.written, hosts, scope, &read)?;
     let trusts = hosts
         .iter()
         .flat_map(|e| e.targets)
@@ -497,18 +546,8 @@ fn journaled(
         .cloned()
         .collect();
     refuse_if_pending(&pending, &files, scope, root, locked)?;
-    let mut written = HashSet::new();
-    for txn in transactions
-        .iter()
-        .filter(|t| t.state == TxnState::Committed)
-    {
-        let rows = files(&txn.id).map_err(store_error)?;
-        written.extend(
-            rows.into_iter()
-                .filter_map(|r| Some((r.path, r.post_digest?))),
-        );
-    }
-    Ok(written)
+    let committed = replay(&transactions, files).map_err(store_error)?.committed;
+    Ok(written(&committed))
 }
 
 #[derive(Serialize)]

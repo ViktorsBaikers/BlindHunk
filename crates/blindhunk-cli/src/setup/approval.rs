@@ -47,7 +47,7 @@ pub(super) fn config_failed(e: ConfigError, fix_file: &'static str) -> CliError 
 /// Why nothing may open the database at `db` for writing, and whether that is because a path
 /// cannot be examined. The other reason is a write-ahead log with content beside no database,
 /// which opening the database would drop with the approvals and transactions in it.
-fn leftover(db: &Path) -> Option<(bool, String)> {
+pub(super) fn leftover(db: &Path) -> Option<(bool, String)> {
     let mut log = db.as_os_str().to_owned();
     log.push("-wal");
     let log = Path::new(&log);
@@ -197,7 +197,7 @@ fn load(path: &Path, bytes: &[u8], digest: &str) -> Result<LayerValues, ConfigEr
 
 /// The state of the repository file and, when it is applied, its layer. `read_done` runs after
 /// the one read of the file, for the test of a file swapped there.
-fn repo_layer(
+pub(super) fn repo_layer(
     root: &RepoRoot,
     view: Option<&SetupView>,
     read_done: impl FnOnce(),

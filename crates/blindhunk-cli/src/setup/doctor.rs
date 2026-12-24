@@ -1,20 +1,31 @@
 //! `blindhunk doctor`: what this repository and machine have ready, as text or `doctor.v1` JSON.
 //! It reads names and the store read-only, and starts no program but the hardened git.
 
+mod adapters;
+mod hooks;
+mod hosts;
+mod policy;
 mod repo;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use blindhunk_core::doctor::{
-    DoctorReport, Domain, DomainName, Root, RootKind, SCHEMA_VERSION, Tier,
+    DoctorReport, Domain, DomainName, Fix, FixKind, Item, Root, RootKind, SCHEMA_VERSION, Status,
+    Tier,
 };
 use blindhunk_repo::record;
 use blindhunk_repo::store::{Location, StoreError};
 
-use super::paths;
+use self::adapters::{Adapters, journal};
+use self::hooks::hooks;
+use self::hosts::{home, host_files, no_home};
+use self::repo::{rerun, shown_path};
+use super::approval;
+use super::paths::{self, RepoRoot};
+use super::registry::{self, AdapterEntry, Scope};
 use crate::cli::{CliError, DoctorArgs, ErrorCode, Format};
 use crate::render::write_report;
 
@@ -29,6 +40,8 @@ pub struct Ctx {
     pub data: Result<Location, StoreError>,
     /// The `PATH` in which the runners are looked up.
     pub path: OsString,
+    /// The trusted policy file of `--policy`.
+    pub policy: Option<PathBuf>,
 }
 
 pub fn execute(
@@ -57,30 +70,217 @@ pub fn execute(
         config_dir: paths::config_dir(),
         data: Location::from_env(),
         path: std::env::var_os("PATH").unwrap_or_default(),
+        policy: args.policy.clone(),
     };
-    let report = report(&ctx)?;
+    let (report, next) = assess(&ctx)?;
     let body = match args.format() {
         Format::Json => {
             let json = serde_json::to_string_pretty(&report)
                 .map_err(|e| CliError::new(ErrorCode::IoError, e.to_string()))?;
             json + "\n"
         }
-        Format::Text => text(&report),
+        Format::Text => text(&report) + &format!("\nnext step: {next}\n"),
     };
     write_report(out, &body, "the doctor report", 0)
 }
 
 /// The report of `ctx`. Nothing is created or changed.
 pub fn report(ctx: &Ctx) -> Result<DoctorReport, CliError> {
+    assess(ctx).map(|(report, _)| report)
+}
+
+/// The most blocks or hooks that one domain lists.
+const MAX_ITEMS: usize = 200;
+const STORE_FIRST: &str = "fix the item `store` first";
+
+/// What a remedy does, beside its sentence: what is decided is read from this, never from the
+/// sentence (DEC-054).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Does {
+    /// The `install` that it names writes as it is.
+    Install,
+    /// `install update`.
+    Update,
+    /// A change by hand, after which `install` is named.
+    ThenInstall,
+    Repair,
+    /// Another change by hand or of the environment.
+    Change,
+    /// Only the user can check a file.
+    Look,
+    /// Nothing is to change unless the file holds blocks.
+    Nothing,
+}
+
+impl Does {
+    fn names_install(self) -> bool {
+        matches!(self, Self::Install | Self::Update | Self::ThenInstall)
+    }
+
+    /// Such a remedy is never the next step.
+    fn idle(self) -> bool {
+        matches!(self, Self::Look | Self::Nothing)
+    }
+}
+
+/// What the remedies of the items do, by domain and item id.
+type Remedies = Vec<(DomainName, String, Does)>;
+
+/// The three domains, their design fixes, and what the next step depends on.
+struct Found {
+    domains: [Domain; 3],
+    fixes: Vec<Fix>,
+    /// What has to come first: a log to move aside, or the repair of an unfinished install.
+    first: Option<String>,
+    /// Whether no adapter is installed and `blindhunk install` can add one.
+    installable: bool,
+    remedies: Remedies,
+}
+
+/// `seen` are the domains made before, of which `vcs` and `permissions` count here.
+fn domains(ctx: &Ctx, root: &RepoRoot, root_id: &str, seen: &[Domain]) -> Found {
+    let of = |name| seen.iter().find(move |domain| domain.name == name);
+    // An unsure root shares the remedy of the item `git`; a store that is in order says nothing of
+    // a database that cannot be read.
+    let git = of(DomainName::Vcs).and_then(|vcs| vcs.items.first());
+    let stored = of(DomainName::Permissions).is_some_and(|d| d.numerator == d.denominator);
+    let unsure = root
+        .root_unsure
+        .as_ref()
+        .and(git)
+        .and_then(|git| git.remedy.clone());
+    let mut fixes = Vec::new();
+    let policy = policy::policy(ctx, root, root_id, unsure.as_deref(), stored, &mut fixes);
+    // What `install` refuses (DEC-046); a repository file that is absent or unapproved is not it.
+    let blocked = policy
+        .iter()
+        .find(|item| {
+            matches!(item.status, Status::Unverified | Status::Incompatible)
+                || (item.id == "policy" && item.status == Status::Missing)
+        })
+        .map(|item| item.id.clone());
+    let entries = registry::entries();
+    let home = home(ctx);
+    let at_home = home
+        .as_ref()
+        .is_ok_and(|home| home.canonicalize().is_ok_and(|home| home == root.path));
+    let below = home.as_ref().ok().map(PathBuf::as_path);
+    let files = host_files(&entries, root, below, at_home);
+    let mut adapters = Adapters::new(&entries, &files, root, &home, at_home);
+    let mut project = journal(ctx, root_id, Scope::Project, unsure, stored);
+    let mut user = journal(ctx, root_id, Scope::User, None, stored);
+    // A project that is the home shares its files with the user scope.
+    if at_home {
+        project.share(&mut user);
+    }
+    let journals = [(Scope::Project, project), (Scope::User, user)];
+    for (scope, journal) in &journals {
+        for file in files.iter().filter(|file| file.scope == *scope) {
+            adapters.inspect(file, journal);
+        }
+    }
+    let first = adapters.journal_only(&journals, root_id);
+    let mut remedies = Remedies::new();
+    let (adapters, installable) = adapters.items(&journals, blocked.as_deref(), &mut remedies);
+    let mut hooks = hooks(&entries, &files, &journals, &mut fixes, &mut remedies);
+    let hooked = |e: &AdapterEntry| e.scopes.contains(&Scope::User) && !e.hook_events.is_empty();
+    if let Err(remedy) = home
+        && entries.iter().any(hooked)
+    {
+        hooks.push(no_home(remedy));
+    }
+    Found {
+        domains: [
+            Domain::new(DomainName::Policy, policy),
+            Domain::new(DomainName::Adapters, adapters),
+            Domain::new(DomainName::Hooks, hooks),
+        ],
+        fixes,
+        first,
+        installable,
+        remedies,
+    }
+}
+
+/// `text` of the repository or a host file, bounded and escaped to one line.
+fn short(text: &str) -> String {
+    repo::bounded(text, 512)
+}
+
+/// The write-ahead log that holds what the missing or empty setup database in `of` lacks, and why
+/// it counts (DEC-051).
+fn lost_log(data: &Location, of: &str) -> Option<(PathBuf, String)> {
+    let db = data.data.join(Path::new(of)).join("setup.sqlite");
+    let (unexamined, why) = approval::leftover(&db)?;
+    let mut log = db.into_os_string();
+    log.push("-wal");
+    (!unexamined).then(|| (log.into(), why))
+}
+
+/// The remedy while the journal or the approvals of the setup database in `of`, a directory of the
+/// data store, cannot be read. The item `store` is named only while it is not available; else the
+/// database is kept (DEC-052). A log beside no database is moved aside and kept.
+fn unread_store(ctx: &Ctx, stored: bool, of: &str) -> (Does, String) {
+    if let Some((log, _)) = ctx.data.as_ref().ok().and_then(|data| lost_log(data, of)) {
+        let what = format!("move {} aside and keep it", shown_path(&log));
+        return (Does::Change, rerun(what));
+    }
+    match &ctx.data {
+        Ok(data) if stored => {
+            let db = shown_path(&data.data.join(Path::new(of)).join("setup.sqlite"));
+            let what = format!(
+                "close other blindhunk processes; if this stays, copy {db} and its -wal elsewhere and move both aside, deleting neither"
+            );
+            (Does::Change, rerun(what))
+        }
+        _ => (Does::Change, rerun(STORE_FIRST.to_owned())),
+    }
+}
+
+/// An item with what is not `available` about it.
+fn item(status: Status, determined: bool, detail: impl Into<String>, remedy: String) -> Item {
+    Item {
+        determined,
+        detail: Some(detail.into()),
+        remedy: Some(remedy),
+        ..Item::new(String::new(), status)
+    }
+}
+
+fn design(id: String, path: String, action: String, remedy: String) -> Fix {
+    Fix {
+        id,
+        kind: FixKind::Design,
+        paths: vec![path],
+        action,
+        route: Some("harness".to_owned()),
+        handoff: Some("unavailable".to_owned()),
+        remedy: Some(remedy),
+    }
+}
+
+/// Keeps the first [`MAX_ITEMS`] and says that there are more.
+fn cut(items: &mut Vec<Item>, what: &str) {
+    if items.len() <= MAX_ITEMS {
+        return;
+    }
+    items.truncate(MAX_ITEMS);
+    let why = format!("only the first {MAX_ITEMS} {what} are listed");
+    let remedy = rerun("resolve the ones that are listed".to_owned());
+    items.push(Item {
+        id: "/incomplete".to_owned(),
+        ..item(Status::Unverified, false, why, remedy)
+    });
+}
+
+/// The report and the command of its `next step:` line.
+fn assess(ctx: &Ctx) -> Result<(DoctorReport, String), CliError> {
     let root = paths::repo_root(&ctx.cwd).map_err(repo::git_failed)?;
     let root_id = paths::root_id(&root).map_err(repo::git_failed)?;
-    let mut domains = repo::domains(ctx, &root)?;
-    // These three have no detector yet: present, and empty.
-    domains.extend(
-        [DomainName::Policy, DomainName::Adapters, DomainName::Hooks]
-            .map(|name| Domain::new(name, Vec::new())),
-    );
-    Ok(DoctorReport {
+    let mut all = repo::domains(ctx, &root)?;
+    let found = domains(ctx, &root, &root_id, &all);
+    all.extend(found.domains);
+    let report = DoctorReport {
         schema_version: SCHEMA_VERSION.to_owned(),
         tier: Tier::Inspect,
         root: Root {
@@ -91,10 +291,49 @@ pub fn report(ctx: &Ctx) -> Result<DoctorReport, CliError> {
                 record::RootKind::Directory => RootKind::Directory,
             },
         },
-        domains,
-        fixes: None,
+        domains: all,
+        fixes: (!found.fixes.is_empty()).then_some(found.fixes),
         applied: None,
-    })
+    };
+    let next = next_step(&report, found.first, found.installable, &found.remedies);
+    Ok((report, next))
+}
+
+/// The first of the onboarding steps that is still to be taken (architecture, doctor report v1).
+fn next_step(
+    report: &DoctorReport,
+    first: Option<String>,
+    installable: bool,
+    remedies: &Remedies,
+) -> String {
+    if let Some(first) = first {
+        return first;
+    }
+    let policy = report.domains.iter().find(|d| d.name == DomainName::Policy);
+    let repo = policy.and_then(|d| d.items.iter().find(|item| item.id == "repo"));
+    let step = match repo.map(|item| item.status) {
+        Some(Status::Missing) => Some("blindhunk init"),
+        Some(Status::Untrusted) => Some("blindhunk config approve"),
+        // `install` refuses a configuration that it cannot read whole.
+        _ => policy
+            .filter(|d| installable && d.numerator == d.denominator)
+            .map(|_| "blindhunk install"),
+    };
+    let idle = |domain: DomainName, item: &Item| {
+        remedies
+            .iter()
+            .any(|(of, id, does)| *of == domain && *id == item.id && does.idle())
+    };
+    let mut items = report
+        .domains
+        .iter()
+        .flat_map(|d| d.items.iter().map(move |item| (d.name, item)));
+    let open = |&(domain, item): &(DomainName, &Item)| {
+        item.status != Status::Available && !idle(domain, item)
+    };
+    step.map(str::to_owned)
+        .or_else(|| items.find(open).and_then(|(_, i)| i.remedy.clone()))
+        .unwrap_or_else(|| "none".to_owned())
 }
 
 /// Every text of the report was bounded and escaped when it was made.
@@ -134,11 +373,21 @@ fn text(report: &DoctorReport) -> String {
             }
         }
     }
+    if let Some(fixes) = &report.fixes {
+        out.push_str("\nfixes:\n");
+        for fix in fixes {
+            let _ = writeln!(out, "  design {}", fix.id);
+            if let Some(remedy) = &fix.remedy {
+                let _ = writeln!(out, "    remedy: {remedy}");
+            }
+        }
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
+    use blindhunk_core::doctor::Domain;
     use clap::Parser;
 
     use super::*;
@@ -165,27 +414,53 @@ mod tests {
         }
     }
 
-    /// Until SLICE-007 finds what they list.
     #[test]
-    fn policy_adapters_and_hooks_are_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = dir.path().canonicalize().unwrap();
-        let data = Location {
-            data: at.join("data"),
-            cache: at.join("cache"),
+    fn the_next_step_takes_the_onboarding_steps_in_order() {
+        let item = |id: &str, status| Item {
+            remedy: (status != Status::Available).then(|| format!("remedy of {id}")),
+            ..Item::new(id, status)
         };
-        let ctx = Ctx {
-            home: None,
-            cwd: at.clone(),
-            config_dir: Ok(at.join("config")),
-            data: Ok(data),
-            path: OsString::new(),
+        let report = |repo, other| DoctorReport {
+            schema_version: SCHEMA_VERSION.to_owned(),
+            tier: Tier::Inspect,
+            root: Root {
+                path: String::new(),
+                root_id: String::new(),
+                kind: RootKind::Git,
+            },
+            domains: vec![
+                Domain::new(DomainName::Runners, vec![item("node", other)]),
+                Domain::new(DomainName::Policy, vec![item("repo", repo)]),
+            ],
+            fixes: None,
+            applied: None,
         };
-        let report = report(&ctx).unwrap();
-        let empty = [DomainName::Policy, DomainName::Adapters, DomainName::Hooks];
-        for name in empty {
-            let domain = report.domains.iter().find(|d| d.name == name).unwrap();
-            assert!(domain.items.is_empty(), "{}", name.as_str());
+        let (ok, missing) = (Status::Available, Status::Missing);
+        let mut idle = report(ok, ok);
+        let probe = item("codex@user", Status::Unverified);
+        idle.domains[0] = Domain::new(DomainName::Adapters, vec![probe]);
+        let nothing = vec![(DomainName::Adapters, "codex@user".to_owned(), Does::Nothing)];
+        assert_eq!(next_step(&idle, None, false, &nothing), "none");
+        let look = vec![(DomainName::Adapters, "codex@user".to_owned(), Does::Look)];
+        assert_eq!(next_step(&idle, None, false, &look), "none");
+        for (repo, other, repair, installable, expected) in [
+            (missing, missing, Some("repair first"), true, "repair first"),
+            (missing, missing, None, true, "blindhunk init"),
+            (
+                Status::Untrusted,
+                missing,
+                None,
+                true,
+                "blindhunk config approve",
+            ),
+            (ok, missing, None, true, "blindhunk install"),
+            (ok, missing, None, false, "remedy of node"),
+            (Status::Unverified, ok, None, true, "remedy of repo"),
+            (ok, ok, None, false, "none"),
+        ] {
+            let report = report(repo, other);
+            let next = next_step(&report, repair.map(str::to_owned), installable, &Vec::new());
+            assert_eq!(next, expected);
         }
     }
 }

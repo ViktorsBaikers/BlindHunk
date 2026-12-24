@@ -98,6 +98,23 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().mode() & 0o7777
 }
 
+/// Restores modes also when the test fails.
+struct Modes(Vec<(PathBuf, u32)>);
+
+impl Drop for Modes {
+    fn drop(&mut self) {
+        for (path, mode) in self.0.iter().rev() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+        }
+    }
+}
+
+fn closed(dir: &Path, to: u32) -> Modes {
+    let modes = Modes(vec![(dir.to_owned(), mode(dir))]);
+    chmod(dir, to);
+    modes
+}
+
 fn not_run(why: &str) {
     let _ = writeln!(std::io::stderr(), "NOT-RUN: {why}");
 }
@@ -1178,6 +1195,7 @@ fn concurrent_edit_aborts_and_restores() {
         not_run("a directory of mode 0555 is writable (root?)");
         return;
     }
+    chmod(&host, 0o755);
     let before = manifest(&repo);
     let args = [
         "install",
@@ -1186,17 +1204,129 @@ fn concurrent_edit_aborts_and_restores() {
         "--yes",
         "--json",
     ];
-    let out = run(&env, &repo, &args);
+    // The plan refuses such a directory, so it is shut only once the plan is made.
+    let pause = env.root.path().join("pause");
+    fs::create_dir(&pause).unwrap();
+    let mut cmd = command(&env, &repo, &args);
+    cmd.env("BLINDHUNK_TEST_INSTALL_PAUSE_DIR", &pause)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    wait_for(&pause.join("paused"), &mut child);
+    chmod(&host, 0o555);
+    fs::write(pause.join("resume"), "").unwrap();
+    let out = child.wait_with_output().unwrap();
     chmod(&host, 0o755);
     let error = error(&out, 3, "io_error");
     assert!(
         text(&error, "remedy").contains("`blindhunk install`"),
         "{error}"
     );
-    let mut after = manifest(&repo);
-    after.get_mut(Path::new(".fixturehost")).unwrap().1 = 0o555;
-    assert_eq!(after, before);
+    assert_eq!(manifest(&repo), before);
     assert_eq!(states(&env), ["aborted"]);
+}
+
+#[test]
+fn a_directory_that_cannot_be_written_is_refused_by_the_preview_and_by_yes() {
+    for (shut, host, rel) in [
+        (".fixturehost", "fixture-json", ".fixturehost"),
+        ("", "agents-md", ""),
+    ] {
+        let env = Env::new();
+        let repo = doctor_mixed(&env);
+        let dir = repo.join(rel);
+        fs::create_dir_all(repo.join(".fixturehost")).unwrap();
+        let _modes = closed(&dir, 0o555);
+        if fs::write(dir.join("probe"), "").is_ok() {
+            not_run("a directory of mode 0555 is writable (root?)");
+            return;
+        }
+        let before = manifest(&repo);
+        for yes in [false, true] {
+            let mut args = vec!["install", "--host", host, "--json"];
+            args.extend(yes.then_some("--yes"));
+            let out = run(&env, &repo, &args);
+            let error = error(&out, 3, "io_error");
+            let message = text(&error, "message");
+            let named = format!("`{}` is not writable", repo.join(shut).display());
+            let named = named.replace("/`", "`");
+            assert!(message.contains(&named), "{message}");
+        }
+        assert_eq!(manifest(&repo), before);
+        assert!(states(&env).is_empty());
+    }
+}
+
+#[test]
+fn only_the_last_directory_on_the_way_has_to_be_writable() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    fs::create_dir(repo.join(".fixturehost")).unwrap();
+    let _modes = closed(&repo, 0o555);
+    if fs::write(repo.join("probe"), "").is_ok() {
+        not_run("a directory of mode 0555 is writable (root?)");
+        return;
+    }
+    for yes in [false, true] {
+        let mut args = vec!["install", "--host", "fixture-json", "--json"];
+        args.extend(yes.then_some("--yes"));
+        let out = run(&env, &repo, &args);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    }
+    assert!(repo.join(".fixturehost/blindhunk.json").is_file());
+}
+
+#[test]
+fn a_directory_that_cannot_be_read_is_refused_for_a_planned_write() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let dir = repo.join(".fixturehost");
+    fs::create_dir(&dir).unwrap();
+    let _modes = closed(&dir, 0o333);
+    if fs::read_dir(&dir).is_ok() {
+        not_run("a directory of mode 0333 is readable (root?)");
+        return;
+    }
+    for yes in [false, true] {
+        let mut args = vec!["install", "--host", "fixture-json", "--json"];
+        args.extend(yes.then_some("--yes"));
+        let error = error(&run(&env, &repo, &args), 3, "io_error");
+        let named = format!("`{}` is not readable", dir.display());
+        assert!(text(&error, "message").contains(&named), "{error}");
+    }
+    assert!(states(&env).is_empty());
+}
+
+#[test]
+fn nothing_to_write_in_a_directory_that_cannot_be_written_is_no_refusal() {
+    for (host, rel) in [("agents-md", ""), ("fixture-json", ".fixturehost")] {
+        let env = Env::new();
+        let repo = doctor_mixed(&env);
+        let preview = ["install", "--host", host, "--json"];
+        let apply = ["install", "--host", host, "--yes"];
+        ok(run(&env, &repo, &apply));
+        // The fixture host has to trust the project before `doctor` calls it available.
+        let trusted = json!({"trusted_projects": [repo]}).to_string();
+        put(
+            &env.home.join(".fixturehost/trust.json"),
+            trusted.as_bytes(),
+        );
+        let dir = repo.join(rel);
+        let _modes = closed(&dir, 0o555);
+        if fs::write(dir.join("probe"), "").is_ok() {
+            not_run("a directory of mode 0555 is writable (root?)");
+            return;
+        }
+        assert_eq!(kinds(&plan(run(&env, &repo, &preview))), ["none"], "{host}");
+        let printed = ok(run(&env, &repo, &apply));
+        assert!(printed.contains("nothing to change\n"), "{printed}");
+        let report = plan(run(&env, &repo, &["doctor", "--json"]));
+        let domains = report["domains"].as_array().unwrap();
+        let adapters = domains.iter().find(|d| d["name"] == "adapters").unwrap();
+        let items = adapters["items"].as_array().unwrap();
+        let own = items.iter().find(|i| i["id"] == host).unwrap();
+        assert_eq!(own["status"], "available", "{own}");
+    }
 }
 
 /// Waits for the file a paused `child` creates, under a watchdog.

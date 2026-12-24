@@ -6,7 +6,7 @@
 //! component swapped for a link leads nowhere outside the scope root. Every ending leaves either
 //! the old files and no committed transaction, or a pending transaction.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io::{self, ErrorKind, Write};
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use blindhunk_repo::identity::file_digest;
-use blindhunk_repo::store::setup::{FileRow, SetupDb, Txn, TxnKind};
+use blindhunk_repo::store::setup::{FileRow, SetupDb, Txn, TxnKind, TxnState};
 use blindhunk_repo::store::{StoreError, random_hex};
 use blindhunk_repo::walk;
 use serde_json::json;
@@ -33,11 +33,74 @@ use crate::render::cell;
 pub(super) const DIRECTORY: &str = "/";
 
 /// The `--scope` flag of the repair of a journal.
-fn repair_flag(scope: Scope) -> &'static str {
+pub(super) fn repair_flag(scope: Scope) -> &'static str {
     match scope {
         Scope::Project => "",
         Scope::User => " --scope user",
     }
+}
+
+/// The command that finishes an unfinished install of `scope`.
+pub(super) fn repair_command(scope: Scope) -> String {
+    format!("blindhunk install repair{}", repair_flag(scope))
+}
+
+/// Whether a journaled path names the file at `path`, whose directory is canonical.
+pub(super) fn same_file(recorded: &str, path: &Path) -> bool {
+    let recorded = Path::new(recorded);
+    let real = |p: &Path| p.parent().and_then(|dir| dir.canonicalize().ok());
+    recorded == path
+        || (recorded.file_name() == path.file_name()
+            && real(recorded).is_some_and(|dir| real(path) == Some(dir)))
+}
+
+/// What the transactions of one journal amount to; the rows of directories are left out.
+#[derive(Default)]
+pub(super) struct Net {
+    /// Every row of the committed transactions, in order.
+    pub committed: Vec<FileRow>,
+    /// What they left installed.
+    pub installed: Vec<FileRow>,
+    /// The rows of pending transactions, and whether there is one.
+    pub pending: Vec<FileRow>,
+    pub unfinished: bool,
+}
+
+/// The one fold of a journal: `transactions` in order, and `files` reads the rows of one.
+pub(super) fn replay(
+    transactions: &[Txn],
+    files: impl Fn(&str) -> Result<Vec<FileRow>, StoreError>,
+) -> Result<Net, StoreError> {
+    let mut net = Net::default();
+    let mut installed = BTreeMap::new();
+    for txn in transactions {
+        if txn.state == TxnState::Aborted {
+            continue;
+        }
+        let rows = files(&txn.id)?.into_iter().filter(|r| r.block != DIRECTORY);
+        if txn.state == TxnState::Pending {
+            net.unfinished = true;
+            net.pending.extend(rows);
+            continue;
+        }
+        for row in rows {
+            let key = (row.adapter.clone(), row.block.clone(), row.path.clone());
+            // A separate file has no block and no region.
+            let stays = if row.block.is_empty() {
+                row.post_digest.is_some()
+            } else {
+                row.new_region.is_some()
+            };
+            if stays {
+                installed.insert(key, row.clone());
+            } else {
+                installed.remove(&key);
+            }
+            net.committed.push(row);
+        }
+    }
+    net.installed = installed.into_values().collect();
+    Ok(net)
 }
 
 /// One block that a change writes.
@@ -531,7 +594,7 @@ fn shown_paths(rows: &[FileRow]) -> Vec<String> {
 }
 
 /// The scope root that a file row was journaled below, when this build knows its target.
-fn root_of(row: &FileRow) -> Option<&Path> {
+pub(super) fn root_of(row: &FileRow) -> Option<&Path> {
     let path = Path::new(&row.path);
     let targets = registry::get(&row.adapter)?.targets;
     let target = targets.iter().find(|t| path.ends_with(t.path))?;
@@ -574,11 +637,11 @@ pub(super) fn refuse_if_pending(
     let mut error = CliError::new(
         ErrorCode::RecoveryPending,
         format!(
-            "transaction {} ({}, {} scope) is {state}; {once}`blindhunk install repair{} --yes`{} repairs it",
+            "transaction {} ({}, {} scope) is {state}; {once}`{} --yes`{} repairs it",
             cell(&txn.id),
             txn.kind.as_str(),
             scope.as_str(),
-            repair_flag(scope),
+            repair_command(scope),
             other.unwrap_or_default(),
         ),
     );

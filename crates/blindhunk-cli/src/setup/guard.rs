@@ -1,12 +1,10 @@
 //! The scope guard: the only way to a target of an install (INV-002, INV-004).
 
-#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::fd::OwnedFd;
-#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -30,6 +28,8 @@ pub(super) fn io_failed(what: &str, path: &Path, e: &io::Error) -> CliError {
 pub(super) struct ScopeRoot {
     pub path: PathBuf,
     held: File,
+    /// Whether a `.git` file of the root is read, for the directory that it names.
+    reads_git_file: bool,
 }
 
 fn open_dir(path: &Path) -> io::Result<File> {
@@ -40,8 +40,22 @@ fn open_dir(path: &Path) -> io::Result<File> {
 impl ScopeRoot {
     /// Holds the canonical directory `path`.
     pub fn hold(path: PathBuf) -> io::Result<Rc<Self>> {
+        Self::held(path, true)
+    }
+
+    /// The same for a preview below a home, where `doctor` opens no file that is not a probe: a
+    /// `.git` file of the root is not read, and no target behind a link is judged there (DEC-053).
+    pub fn hold_leaving_git_file(path: PathBuf) -> io::Result<Rc<Self>> {
+        Self::held(path, false)
+    }
+
+    fn held(path: PathBuf, reads_git_file: bool) -> io::Result<Rc<Self>> {
         let held = open_dir(&path)?;
-        Ok(Rc::new(Self { path, held }))
+        Ok(Rc::new(Self {
+            path,
+            held,
+            reads_git_file,
+        }))
     }
 
     /// A new handle of the root; `ESTALE` when another directory has its name now.
@@ -102,6 +116,38 @@ fn unsafe_path(path: &Path, why: &str) -> CliError {
     )
 }
 
+/// Why a target is refused, and the directory when it is one that stands in the way.
+#[derive(Debug)]
+pub(super) struct Refusal {
+    /// Boxed, so that a refusal is small to pass.
+    pub error: Box<CliError>,
+    pub dir: Option<PathBuf>,
+}
+
+impl Refusal {
+    fn of(dir: &Path, error: CliError) -> Self {
+        Self {
+            error: Box::new(error),
+            dir: Some(dir.to_owned()),
+        }
+    }
+}
+
+impl From<CliError> for Refusal {
+    fn from(error: CliError) -> Self {
+        Self {
+            error: Box::new(error),
+            dir: None,
+        }
+    }
+}
+
+impl From<Refusal> for CliError {
+    fn from(refusal: Refusal) -> Self {
+        *refusal.error
+    }
+}
+
 pub(super) fn denied(path: &Path, why: &str) -> CliError {
     CliError::new(
         ErrorCode::IoError,
@@ -115,6 +161,10 @@ pub(super) fn parents(
     root: &Path,
     rel: &str,
 ) -> Result<(Vec<OsString>, usize, OsString), CliError> {
+    Ok(walk_down(root, rel)?)
+}
+
+fn walk_down(root: &Path, rel: &str) -> Result<(Vec<OsString>, usize, OsString), Refusal> {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let name = parts.pop().unwrap_or_default();
     if parts
@@ -122,10 +172,8 @@ pub(super) fn parents(
         .chain([&name])
         .any(|p| matches!(*p, "" | "." | ".."))
     {
-        return Err(unsafe_path(
-            &root.join(rel),
-            "is not a plain path below the root",
-        ));
+        let error = unsafe_path(&root.join(rel), "is not a plain path below the root");
+        return Err(error.into());
     }
     let mut real = root.to_owned();
     let mut missing = 0;
@@ -142,20 +190,19 @@ pub(super) fn parents(
                 match to {
                     Ok(to) if to.starts_with(root) && to.is_dir() => real = to,
                     _ => {
-                        return Err(unsafe_path(
-                            &next,
-                            "is a link that does not lead to a directory inside the scope root",
-                        ));
+                        let why =
+                            "is a link that does not lead to a directory inside the scope root";
+                        return Err(Refusal::of(&next, unsafe_path(&next, why)));
                     }
                 }
             }
             Ok(m) if m.is_dir() => real = next,
-            Ok(_) => return Err(denied(&next, "is not a directory")),
+            Ok(_) => return Err(Refusal::of(&next, denied(&next, "is not a directory"))),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 missing = 1;
                 real = next;
             }
-            Err(e) => return Err(io_failed("examine", &next, &e)),
+            Err(e) => return Err(Refusal::of(&real, io_failed("examine", &next, &e))),
         }
     }
     let below = real.strip_prefix(root).unwrap_or(Path::new(""));
@@ -203,11 +250,14 @@ fn in_groups(gid: u32) -> bool {
 /// The directories below `root` that no target lies in, by where they lead: the names alone say
 /// nothing when one of them is a link, or `.git` a file that names the repository's directory.
 /// One that holds `root` itself would refuse every target, and is left out.
-fn kept_out(root: &Path) -> Vec<PathBuf> {
+fn kept_out(scope: &ScopeRoot) -> Vec<PathBuf> {
+    let root = scope.path.as_path();
     let git = root.join(".git");
-    let named = git
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() <= 4096)
+    let named = scope
+        .reads_git_file
+        .then(|| git.metadata().ok())
+        .flatten()
+        .is_some_and(|m| m.is_file() && m.len() <= 4096)
         .then(|| std::fs::read_to_string(&git).ok())
         .flatten()
         .and_then(|text| Some(root.join(text.strip_prefix("gitdir:")?.trim())));
@@ -224,7 +274,12 @@ fn kept_out(root: &Path) -> Vec<PathBuf> {
 /// root, and replacing it takes nothing from anyone: no link, one name, no ACL, the user's own
 /// file in a group of the user, and writable.
 pub(super) fn scope_guard(root: &Rc<ScopeRoot>, rel: &str) -> Result<Guarded, CliError> {
-    let (dirs, missing, name) = parents(&root.path, rel)?;
+    Ok(guard_target(root, rel)?)
+}
+
+/// [`scope_guard`], keeping the directory of a refusal.
+pub(super) fn guard_target(root: &Rc<ScopeRoot>, rel: &str) -> Result<Guarded, Refusal> {
+    let (dirs, missing, name) = walk_down(&root.path, rel)?;
     let mut at = Guarded {
         root: Rc::clone(root),
         path: root.path.join(rel),
@@ -234,7 +289,7 @@ pub(super) fn scope_guard(root: &Rc<ScopeRoot>, rel: &str) -> Result<Guarded, Cl
         found: None,
     };
     if at.path.to_str().is_none() {
-        return Err(denied(&at.path, "is not a UTF-8 path"));
+        return Err(denied(&at.path, "is not a UTF-8 path").into());
     }
     // Where a link leads counts, not the name the registry gives.
     let below = at.below();
@@ -242,12 +297,10 @@ pub(super) fn scope_guard(root: &Rc<ScopeRoot>, rel: &str) -> Result<Guarded, Cl
     let real = at.real_path();
     if git
         || registry::is_denied(&below.to_string_lossy())
-        || kept_out(&root.path).iter().any(|dir| real.starts_with(dir))
+        || kept_out(root).iter().any(|dir| real.starts_with(dir))
     {
-        return Err(unsafe_path(
-            &at.path,
-            "leads into `.git` or to a credential path",
-        ));
+        let error = unsafe_path(&at.path, "leads into `.git` or to a credential path");
+        return Err(error.into());
     }
     if at.missing > 0 {
         return Ok(at);
@@ -255,32 +308,66 @@ pub(super) fn scope_guard(root: &Rc<ScopeRoot>, rel: &str) -> Result<Guarded, Cl
     let meta = match std::fs::symlink_metadata(&real) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(at),
-        Err(e) => return Err(io_failed("examine", &at.path, &e)),
+        Err(e) => {
+            let error = io_failed("examine", &at.path, &e);
+            let dir = real.parent().unwrap_or(&root.path);
+            return Err(Refusal::of(dir, error));
+        }
     };
     if !meta.is_file() {
-        return Err(unsafe_path(&at.path, "is a link or not a regular file"));
+        return Err(unsafe_path(&at.path, "is a link or not a regular file").into());
     }
     if meta.nlink() > 1 {
-        return Err(unsafe_path(&at.path, "has more than one hard link"));
+        return Err(unsafe_path(&at.path, "has more than one hard link").into());
     }
     if has_acl(&real).map_err(|e| io_failed("examine", &at.path, &e))? {
-        return Err(unsafe_path(&at.path, "has an access control list"));
+        return Err(unsafe_path(&at.path, "has an access control list").into());
     }
     // SAFETY: `geteuid` cannot fail.
     if meta.uid() != unsafe { libc::geteuid() } {
-        return Err(denied(&at.path, "is owned by another user"));
+        return Err(denied(&at.path, "is owned by another user").into());
     }
     if !in_groups(meta.gid()) {
-        return Err(denied(&at.path, "belongs to a group that you are not in"));
+        return Err(denied(&at.path, "belongs to a group that you are not in").into());
     }
     if meta.mode() & 0o200 == 0 {
-        return Err(denied(&at.path, "is not writable by its owner"));
+        return Err(denied(&at.path, "is not writable by its owner").into());
     }
     at.found = Some(Found {
         mode: meta.mode() & 0o7777,
         gid: meta.gid(),
     });
     Ok(at)
+}
+
+/// Refuses a target that the plan writes when the apply could not: it opens every directory on
+/// the way for reading, and makes a file beside the target, or a directory below the last one
+/// that is there.
+pub(super) fn refuse_unwritable(at: &Guarded) -> Result<(), Refusal> {
+    let read = libc::R_OK | libc::X_OK;
+    let mut dir = at.root.path.clone();
+    may(&dir, read, "is not readable")?;
+    for part in &at.dirs[..at.dirs.len() - at.missing] {
+        dir.push(part);
+        may(&dir, read, "is not readable")?;
+    }
+    may(&dir, libc::W_OK, "is not writable")
+}
+
+/// Refuses `dir`, as `why` says, unless this process may do `mode` with it.
+fn may(dir: &Path, mode: libc::c_int, why: &str) -> Result<(), Refusal> {
+    let examine = |e| Refusal::of(dir, io_failed("examine", dir, &e));
+    let path = CString::new(dir.as_os_str().as_bytes()).map_err(|e| examine(e.into()))?;
+    // SAFETY: the path is NUL-terminated.
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EACCES | libc::EPERM | libc::EROFS) => Err(Refusal::of(dir, denied(dir, why))),
+        _ => Err(examine(error)),
+    }
 }
 
 #[cfg(test)]

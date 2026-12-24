@@ -100,7 +100,7 @@ const BASES: [(&str, &str); 5] = [
 ];
 
 /// `text` cut to `max` characters and escaped to one line.
-fn bounded(text: &str, max: usize) -> String {
+pub(super) fn bounded(text: &str, max: usize) -> String {
     let mut out = cell(&text.chars().take(max).collect::<String>());
     if text.chars().nth(max).is_some() {
         out.push_str("...");
@@ -129,7 +129,7 @@ fn runnable(file: &Path, at: &std::fs::Metadata) -> bool {
     at.is_file() && unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0
 }
 
-fn rerun(what: String) -> String {
+pub(super) fn rerun(what: String) -> String {
     format!("{what}, then rerun blindhunk doctor")
 }
 
