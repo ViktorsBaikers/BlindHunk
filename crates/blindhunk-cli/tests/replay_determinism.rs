@@ -5,6 +5,9 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+#[cfg(unix)]
+mod support;
+
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 
 fn bh(args: &[&str]) -> Output {
@@ -57,11 +60,9 @@ struct Sentinel {
 impl Sentinel {
     #[cfg(unix)]
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let (exe, marker) = (dir.path().join("sentinel"), dir.path().join("ran"));
-        fs::write(&exe, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        support::script(&exe, &format!("#!/bin/sh\ntouch {}\n", marker.display()));
         Self {
             _dir: dir,
             exe,

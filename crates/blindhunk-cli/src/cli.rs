@@ -122,10 +122,7 @@ impl ErrorCode {
 
     /// `command` is the failing subcommand when it is not the demo; the remedy names that command.
     fn remedy(self, command: Option<&str>) -> String {
-        let run = command.map_or_else(
-            || "the failing blindhunk command".to_owned(),
-            |c| format!("`blindhunk {c}`"),
-        );
+        let run = quoted_command(command);
         let own = match (command, self) {
             (
                 Some("prepare"),
@@ -279,11 +276,7 @@ impl ErrorCode {
             Self::ConcurrentEdit => {
                 return format!("a target changed during {run}; rerun it to plan again");
             }
-            Self::RecoveryPending => {
-                return format!(
-                    "an interrupted install is pending (`details.txn_id`, `details.paths`); `blindhunk install repair` previews returning every file to the last committed state and `blindhunk install repair --yes` applies it (or `blindhunk doctor --fix --yes`), then rerun {run}"
-                );
-            }
+            Self::RecoveryPending => return pending_remedy("", run, false),
             Self::RollbackUnavailable => {
                 return format!(
                     "nothing to roll back: the latest change was a rollback or an uninstall; run `blindhunk install` or `blindhunk install update` first, then {run}"
@@ -304,6 +297,22 @@ impl ErrorCode {
     }
 }
 
+/// The failing command as a remedy names it.
+fn quoted_command(command: Option<&str>) -> String {
+    command.map_or_else(
+        || "the failing blindhunk command".to_owned(),
+        |c| format!("`blindhunk {c}`"),
+    )
+}
+
+/// How to repair a pending transaction; `flag` is the `--scope` flag of the repair, or empty.
+fn pending_remedy(flag: &str, run: &str, unsure: bool) -> String {
+    let is = if unsure { "may be" } else { "is" };
+    format!(
+        "an interrupted install {is} pending (`details.txn_id`, `details.paths`); `blindhunk install repair{flag}` previews returning every file to the last committed state and `blindhunk install repair{flag} --yes` applies it (or `blindhunk doctor --fix --yes`), then rerun {run}"
+    )
+}
+
 /// Whether `command` (`install update`) is one of the setup commands.
 fn is_setup(command: &str) -> bool {
     matches!(
@@ -321,6 +330,11 @@ pub struct CliError {
     pub command: Option<&'static str>,
     /// A remedy that fits this failure's cause; `None` takes the one of the command and code.
     pub remedy: Option<&'static str>,
+    /// Set while a transaction is pending, to the `--scope` flag of its repair (empty for the
+    /// project scope): the remedy is then that repair, whatever the code.
+    pub pending: Option<&'static str>,
+    /// The transaction of `pending` may have been committed all the same.
+    pub unsure: bool,
 }
 
 impl CliError {
@@ -331,6 +345,8 @@ impl CliError {
             details: None,
             command: None,
             remedy: None,
+            pending: None,
+            unsure: false,
         }
     }
 
@@ -416,14 +432,18 @@ impl CliError {
             details: (!details.is_empty()).then_some(Value::Object(details)),
             command: None,
             remedy: None,
+            pending: None,
+            unsure: false,
         }
     }
 
     /// One JSON object, or one plain line plus the remedy.
     pub fn print(&self, json: bool, err: &mut dyn Write) {
-        let mut remedy = self
-            .remedy
-            .map_or_else(|| self.code.remedy(self.command), str::to_owned);
+        let mut remedy = match (self.pending, self.remedy) {
+            (Some(flag), _) => pending_remedy(flag, &quoted_command(self.command), self.unsure),
+            (None, Some(remedy)) => remedy.to_owned(),
+            (None, None) => self.code.remedy(self.command),
+        };
         if self.command == Some("prepare") {
             remedy = crate::prepare::as_called(&remedy);
         }

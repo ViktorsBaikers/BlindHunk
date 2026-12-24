@@ -120,8 +120,7 @@ fn report(out: &Output, code: i32) -> Report {
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::script(&path, &format!("#!/bin/sh\n{body}\n"));
     path
 }
 

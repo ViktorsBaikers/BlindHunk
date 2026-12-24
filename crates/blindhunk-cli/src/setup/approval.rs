@@ -3,7 +3,7 @@
 //! The store holds, per root ID, the BLAKE3 of the approved `.blindhunk.toml`. The file is read
 //! once per command: the digest that is compared or recorded describes the bytes that are parsed.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use blindhunk_repo::store::readonly::ReadOnlyStore;
@@ -44,7 +44,57 @@ pub(super) fn config_failed(e: ConfigError, fix_file: &'static str) -> CliError 
     error
 }
 
-/// The store directories of the root `id` that are never read, each with why.
+/// Why nothing may open the database at `db` for writing, and whether that is because a path
+/// cannot be examined. The other reason is a write-ahead log with content beside no database,
+/// which opening the database would drop with the approvals and transactions in it.
+fn leftover(db: &Path) -> Option<(bool, String)> {
+    let mut log = db.as_os_str().to_owned();
+    log.push("-wal");
+    let log = Path::new(&log);
+    let absent = |e: &io::Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+    let shut = |path: &Path, e: io::Error| {
+        let path = path.display();
+        let why = format!("{path} cannot be examined: {e}; make its directory accessible");
+        Some((true, why))
+    };
+    // The log first: SQLite makes it only after the first page of the database, so a database
+    // that is just being created is never taken for lost.
+    // Only an empty file holds nothing: a link may lead to anything.
+    let holds = match log.symlink_metadata() {
+        Ok(m) => !m.is_file() || m.len() > 0,
+        Err(e) if absent(&e) => false,
+        Err(e) => return shut(log, e),
+    };
+    match db.metadata() {
+        Ok(m) if m.len() > 0 => None,
+        Err(e) if !absent(&e) => shut(db, e),
+        _ => holds.then(|| {
+            let log = log.display();
+            let why = format!(
+                "{log} is left beside a missing or empty database; move it aside and keep it"
+            );
+            (false, why)
+        }),
+    }
+}
+
+/// Refuses, before anything opens the database at `db` for writing, while it is lost (the remedy
+/// is `lost`) or cannot be examined (`shut`).
+pub(super) fn refuse_leftover(
+    db: &Path,
+    lost: &'static str,
+    shut: &'static str,
+) -> Result<(), CliError> {
+    let Some((unexamined, why)) = leftover(db) else {
+        return Ok(());
+    };
+    let mut error = store_error(StoreError::Store(why));
+    error.remedy = Some(if unexamined { shut } else { lost });
+    Err(error)
+}
+
+/// Why the approvals of the root `id` would not be read, or would be lost: each store directory
+/// that is never read, a log beside no database, and what of the two cannot be examined.
 pub(super) fn store_fault(data: &Location, id: &str) -> Result<Option<String>, CliError> {
     let unmarked = ReadOnlyStore::open(data).map_err(store_error)?.unmarked();
     let mut named: Vec<String> = unmarked
@@ -66,6 +116,7 @@ pub(super) fn store_fault(data: &Location, id: &str) -> Result<Option<String>, C
         };
         Some(format!("{} {why}", dir.display()))
     }));
+    named.extend(leftover(&roots.join(id).join("setup.sqlite")).map(|(_, why)| why));
     Ok((!named.is_empty()).then(|| cell(&named.join("; "))))
 }
 
@@ -99,6 +150,18 @@ pub(super) fn refuse_foreign_data(data: &Location) -> Result<(), CliError> {
             u.path, u.reason
         )))),
     }
+}
+
+/// Writes to standard output, `out`, what must have been taken in full before a command changes
+/// anything.
+pub(super) fn show(out: &mut dyn Write, text: &str) -> io::Result<()> {
+    // SAFETY: `F_GETFL` takes no pointer.
+    let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+    // Rust's `stdout` reports a write to a descriptor that is not open for writing as done.
+    if !matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR) {
+        return Err(io::Error::other("standard output is not open for writing"));
+    }
+    out.write_all(text.as_bytes()).and_then(|()| out.flush())
 }
 
 /// A failure that no layer of the configuration is at fault for.
@@ -210,6 +273,12 @@ fn effective_in(
 }
 
 fn record(id: &str, digest: &str, data: &Location) -> Result<(), CliError> {
+    let db = data.data.join("roots").join(id).join("setup.sqlite");
+    refuse_leftover(
+        &db,
+        "move the log named in the message aside and keep it, then rerun `blindhunk config approve`",
+        "make the store directory that holds the path named in the message accessible, then rerun `blindhunk config approve`",
+    )?;
     Store::open(data)
         .and_then(|store| store.setup(SetupScope::Project(id)))
         .and_then(|db| db.approve(FILE, digest))

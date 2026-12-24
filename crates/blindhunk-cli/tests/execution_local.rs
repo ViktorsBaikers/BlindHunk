@@ -3,7 +3,6 @@
 mod support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -50,8 +49,7 @@ fn run(tmp: &Path, args: &[&str]) -> Output {
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::script(&path, &format!("#!/bin/sh\n{body}\n"));
     path
 }
 
@@ -214,16 +212,14 @@ fn sigint_trusted_local_exits_130_and_cleans_up() {
     let pidfile = scratch.path().join("pids");
     // The real interpreter, holding each pytest cell open with a child so the signal lands mid-run.
     let wrapper = scratch.path().join("python");
-    fs::write(
+    support::script(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = pytest ] && {{ sleep 60 &\necho \"$$ $!\" > {}\nwait\n}}; done\nexec {} \"$@\"\n",
             pidfile.display(),
             python.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let child = blindhunk(tmp.path(), &["demo", "--runtime", "python", "--json"])
         .env("BLINDHUNK_PYTHON", &wrapper)
         .current_dir(&checkout.dir)

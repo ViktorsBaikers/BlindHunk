@@ -948,12 +948,16 @@ fn runner_build_change_reexecutes_all_cells() {
     run(&s, &[]);
     let dir = s.copy.parent().unwrap();
     let same = dir.join("blindhunk-same");
-    fs::copy(BIN, &same).unwrap();
     let rebuilt = dir.join("blindhunk-rebuilt");
-    fs::copy(BIN, &rebuilt).unwrap();
-    let mut bytes = fs::read(&rebuilt).unwrap();
-    bytes.push(0);
-    fs::write(&rebuilt, bytes).unwrap();
+    // A child writes the binaries that run: a write descriptor held here would be inherited by
+    // another test's fork and make one "Text file busy".
+    for (make, to) in [
+        (r#"cp -p "$0" "$1""#, &same),
+        (r#"cp -p "$0" "$1" && printf '\0' >> "$1""#, &rebuilt),
+    ] {
+        let made = Command::new("sh").args(["-c", make, BIN]).arg(to).status();
+        assert!(made.unwrap().success());
+    }
     let with = |bin: &Path| {
         let out = Command::new(bin)
             .args([
@@ -984,18 +988,6 @@ fn runner_build_change_reexecutes_all_cells() {
     );
 }
 
-/// `cp` writes the file that runs: a write descriptor held here would be inherited by another
-/// test's fork and make the script "text file busy".
-#[cfg(unix)]
-fn script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let draft = path.with_extension("draft");
-    fs::write(&draft, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
-    let copy = Command::new("cp").arg("-p").args([&draft, path]).status();
-    assert!(copy.unwrap().success());
-}
-
 #[cfg(unix)]
 #[test]
 fn runner_identity_tracks_interpreter_node_and_versions() {
@@ -1009,10 +1001,10 @@ fn runner_identity_tracks_interpreter_node_and_versions() {
     fs::create_dir(&site).unwrap();
     let py = |name: &str, version: &str, comment: &str| {
         let path = tmp.path().join(name);
-        script(
+        support::script(
             &path,
             &format!(
-                "echo {version}; for d in {}/*.dist-info; do [ -e \"$d\" ] && basename \"$d\" .dist-info; done; true # {comment}",
+                "#!/bin/sh\necho {version}; for d in {}/*.dist-info; do [ -e \"$d\" ] && basename \"$d\" .dist-info; done; true # {comment}\n",
                 site.display()
             ),
         );
@@ -1063,7 +1055,7 @@ fn runner_identity_tracks_interpreter_node_and_versions() {
     let lock = tmp.path().join(".package-lock.json");
     let ts = |name: &str, node: &str, comment: &str| {
         let path = tmp.path().join(name);
-        script(&path, &format!("echo {node} # {comment}"));
+        support::script(&path, &format!("#!/bin/sh\necho {node} # {comment}\n"));
         Typescript::with_runner(path, &vitest, t).identity()
     };
     package("3.0.0");
@@ -1120,10 +1112,10 @@ fn python_identity_tracks_the_interpreter_version() {
     let real = repo_root().join("fixtures/retry/python/.venv/bin/python");
     // The real interpreter runs the real probe; only the version it reports changes, so the
     // script's own bytes and the installed packages stay the same.
-    script(
+    support::script(
         &fake,
         &format!(
-            "exec '{}' -I -B -c 'import sys; sys.version = open(sys.argv[1]).read(); exec(sys.argv[2])' '{}' \"$4\"",
+            "#!/bin/sh\nexec '{}' -I -B -c 'import sys; sys.version = open(sys.argv[1]).read(); exec(sys.argv[2])' '{}' \"$4\"\n",
             real.display(),
             version.display()
         ),
@@ -1152,10 +1144,10 @@ fn python_runner_disables_plugin_autoload() {
     let tmp = tempfile::tempdir().unwrap();
     let seen = tmp.path().join("seen");
     let fake = tmp.path().join("python");
-    script(
+    support::script(
         &fake,
         &format!(
-            "for a in \"$@\"; do [ \"$a\" = -c ] && {{ echo 9.2.0; exit 0; }}; done\necho \"autoload=$PYTEST_DISABLE_PLUGIN_AUTOLOAD\" > {}\nexit 1",
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -c ] && {{ echo 9.2.0; exit 0; }}; done\necho \"autoload=$PYTEST_DISABLE_PLUGIN_AUTOLOAD\" > {}\nexit 1\n",
             seen.display()
         ),
     );

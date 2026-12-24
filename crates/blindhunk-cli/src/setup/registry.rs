@@ -41,6 +41,16 @@ pub enum Scope {
     User,
 }
 
+impl Scope {
+    /// The word `--scope` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::User => "user",
+        }
+    }
+}
+
 /// The body of one block; for a separate file, the whole content.
 #[derive(Debug)]
 pub struct Block {

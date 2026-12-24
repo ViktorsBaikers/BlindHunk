@@ -592,6 +592,16 @@ fn an_approval_that_cannot_be_shown_is_not_recorded() {
     let (reader, closed) = std::io::pipe().unwrap();
     drop(reader);
     text_to(closed.into());
+    // Open for reading only: Rust's `stdout` reports such a write as done.
+    let read_only = || fs::File::open("/dev/null").unwrap();
+    text_to(read_only().into());
+    let mut json = command(&env, &repo, APPROVE);
+    let failed = error(json.stdout(read_only()).output().unwrap(), 3, "io_error");
+    assert!(
+        message(&failed).contains("nothing was approved"),
+        "{failed}"
+    );
+    assert!(!env.blindhunk_home.exists(), "{failed}");
     let Some(full) = full_device() else { return };
     text_to(full.into());
     // JSON is written after the record, and the failure says so.
@@ -607,6 +617,18 @@ fn an_approval_that_cannot_be_shown_is_not_recorded() {
     assert_eq!(iterations(&env, &repo).0, "applied");
     let failed = error(json_to_full(EXPLAIN), 3, "io_error");
     assert!(message(&failed).starts_with("cannot write"), "{failed}");
+    // Open for reading and writing, as a terminal is.
+    let path = env.root.path().join("shown");
+    let both = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let mut approve = command(&env, &repo, &["config", "approve"]);
+    ok(approve.stdout(both).output().unwrap());
+    let shown = fs::read_to_string(&path).unwrap();
+    assert!(shown.starts_with("approving "), "{shown}");
 }
 
 /// What `explain` cannot read the approvals from is named, and `approve` writes nothing there.
@@ -893,4 +915,46 @@ fn the_work_tree_that_git_names_is_bounded_and_escaped() {
     let deep = ["a", "b", "c"].map(|c| c.repeat(200)).join("/");
     let long = refused(env.root.path().join(deep));
     assert!(long.ends_with("...") && long.len() < 800, "{long}");
+}
+
+#[test]
+fn a_log_beside_no_database_is_neither_written_over_nor_passed_over() {
+    let env = Env::new();
+    let repo = repo(&env, "[repair]\nmax_iterations = 1\n");
+    ok(run(&env, &repo, APPROVE));
+    let roots = env.blindhunk_home.join("data/roots");
+    let root = fs::read_dir(&roots)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let db = root.join("setup.sqlite");
+    let log = root.join("setup.sqlite-wal");
+    for emptied in [true, false] {
+        for name in ["setup.sqlite-wal", "setup.sqlite-shm"] {
+            let _ = fs::remove_file(root.join(name));
+        }
+        if emptied {
+            fs::write(&db, "").unwrap();
+        } else {
+            fs::remove_file(&db).unwrap();
+        }
+        fs::write(&log, "kept").unwrap();
+        let refusal = error(run(&env, &repo, APPROVE), 3, "store_error");
+        assert!(
+            message(&refusal).contains("-wal is left beside"),
+            "{refusal}"
+        );
+        let remedy = refusal["remedy"].as_str().unwrap();
+        assert!(
+            remedy.contains("keep it") && remedy.contains("`blindhunk config approve`"),
+            "{refusal}"
+        );
+        let explained = json_of(&env, &repo, EXPLAIN);
+        let reason = explained["repo"]["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains("-wal is left beside"), "{explained}");
+        assert_eq!(fs::read(&log).unwrap(), b"kept", "{emptied}");
+        assert_eq!(db.exists(), emptied);
+    }
 }

@@ -5,10 +5,11 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
+
+mod support;
 
 use blindhunk_cli::prepare;
 
@@ -182,7 +183,7 @@ fn a_host_path_in_a_docker_message_is_not_rewritten() {
 fn a_version_probe_that_is_not_utf8_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("runner");
-    script(&program, "#!/bin/sh\nprintf 'v24.0\\377\\n'\n");
+    support::script(&program, "#!/bin/sh\nprintf 'v24.0\\377\\n'\n");
     for (runtime, var) in [
         ("python", "BLINDHUNK_PYTHON"),
         ("typescript", "BLINDHUNK_NODE"),
@@ -217,17 +218,6 @@ fn a_relative_store_is_the_same_error_at_both_tiers() {
     assert!(!dir.path().join("relative").exists());
 }
 
-/// An executable script that is ready to run.
-fn script(path: &Path, text: &str) {
-    let draft = path.with_extension("draft");
-    fs::write(&draft, text).unwrap();
-    fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
-    // `cp` writes the file that runs: a write descriptor held here would be inherited by another
-    // test's fork and make the script "Text file busy".
-    let copy = Command::new("cp").arg("-p").args([&draft, path]).status();
-    assert!(copy.unwrap().success());
-}
-
 /// A `docker` that answers like the real one until `fails`, and then says `message`.
 fn docker(dir: &Path, fails: &str, message: &str) -> String {
     let bin = dir.join(fails);
@@ -235,7 +225,7 @@ fn docker(dir: &Path, fails: &str, message: &str) -> String {
     let text = format!(
         "#!/bin/sh\nfor a in \"$@\"; do\n  [ \"$a\" = {fails} ] && {{ echo '{message}' >&2; exit 1; }}\n  [ \"$a\" = version ] && {{ echo 29.0.0; exit 0; }}\ndone\nexit 0\n"
     );
-    script(&bin.join("docker"), &text);
+    support::script(&bin.join("docker"), &text);
     format!("{}:/usr/bin:/bin", bin.display())
 }
 

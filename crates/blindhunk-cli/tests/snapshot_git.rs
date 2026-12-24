@@ -1296,7 +1296,6 @@ fn real_git_dir() -> std::path::PathBuf {
 
 /// Executable `git` shims at `dir/<rel>` that touch `marker`, then run the real git.
 fn plant(dir: &std::path::Path, rels: &[&str], marker: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
     let shim = format!(
         "#!/bin/sh\ntouch {}\nexec {}/git \"$@\"\n",
         marker.display(),
@@ -1305,8 +1304,7 @@ fn plant(dir: &std::path::Path, rels: &[&str], marker: &std::path::Path) {
     for rel in rels {
         let path = dir.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, &shim).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        support::script(&path, &shim);
     }
 }
 

@@ -7,7 +7,7 @@ use blindhunk_repo::store::Location;
 use serde::Serialize;
 use serde_json::json;
 
-use super::approval::{self, RepoState};
+use super::approval::{self, RepoState, show};
 use super::config::{Effective, Entry, KEYS, Layer};
 use super::paths::{self, RepoRoot};
 use crate::cli::{CliError, ConfigAction, ConfigArgs, ErrorCode, Format};
@@ -131,14 +131,14 @@ pub fn approve(
     let data = Location::from_env()?;
     let text = args.format() == Format::Text;
     let (path, digest) = approval::approve_file(&root, &data, |path, digest| {
-        if !text {
-            return Ok(());
-        }
         let path = cell(&path.display().to_string());
-        let shown = format!("approving {path}\n  digest: {digest}\n");
-        // Not `write_report`: what a closed pipe swallowed was not shown.
-        let written = out.write_all(shown.as_bytes()).and_then(|()| out.flush());
-        written.map_err(|e| {
+        // With `--json` the document comes after the record; only its way out is checked here.
+        let shown = if text {
+            format!("approving {path}\n  digest: {digest}\n")
+        } else {
+            String::new()
+        };
+        show(out, &shown).map_err(|e| {
             let mut error = CliError::new(
                 ErrorCode::IoError,
                 format!("cannot write the path and digest of {path}, so nothing was approved: {e}"),

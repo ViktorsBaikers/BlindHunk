@@ -8,7 +8,6 @@ mod support;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
@@ -32,8 +31,7 @@ const TRAPS: [&str; 12] = [
 ];
 
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::script(path, &format!("#!/bin/sh\n{body}\n"));
 }
 
 /// `armed_config_repo` plus a pager and the npm, Python and Cargo triggers, staged so the diff

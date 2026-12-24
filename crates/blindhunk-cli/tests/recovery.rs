@@ -15,6 +15,8 @@ use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+mod support;
+
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
@@ -133,8 +135,7 @@ impl Sandbox {
 }
 
 fn script(path: &Path, body: &str) -> PathBuf {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::script(path, &format!("#!/bin/sh\n{body}\n"));
     path.to_path_buf()
 }
 

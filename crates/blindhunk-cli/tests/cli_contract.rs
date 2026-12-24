@@ -7,6 +7,9 @@ use blindhunk_cli::native;
 use clap::Parser;
 use serde_json::Value;
 
+#[cfg(unix)]
+mod support;
+
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 
 fn root() -> PathBuf {
@@ -242,12 +245,10 @@ fn every_error_code_has_its_exact_remedy() {
     // `git_failed` needs a git that breaks the plumbing contract: a stub that succeeds silently.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         // Outside `dir`: a git inside the directory being snapshotted is never run.
         let stub_dir = tempfile::tempdir().unwrap();
         let stub = stub_dir.path();
-        fs::write(stub.join("git"), "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(stub.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        support::script(&stub.join("git"), "#!/bin/sh\nexit 0\n");
         let out = Command::new(BIN)
             .env("BLINDHUNK_HOME", tempfile::tempdir().unwrap().path())
             .args(["snapshot", "--json"])
@@ -459,7 +460,6 @@ fn error_codes_documented_in_readme() {
 #[cfg(unix)]
 #[test]
 fn sigint_with_output_creates_no_file() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -467,15 +467,13 @@ fn sigint_with_output_creates_no_file() {
     let tmp = tempfile::tempdir().unwrap();
     let pidfile = scratch.path().join("pids");
     let fake = scratch.path().join("fake-python");
-    fs::write(
+    support::script(
         &fake,
-        format!(
+        &format!(
             "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -c ] && {{ echo 9.2.0; exit 0; }}; done\nsleep 60 &\necho \"$$ $!\" > {}\nwait\n",
             pidfile.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let output = scratch.path().join("report.json");
     let home = tempfile::tempdir().unwrap();
     let child = Command::new(BIN)

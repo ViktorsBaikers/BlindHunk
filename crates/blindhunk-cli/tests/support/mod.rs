@@ -13,6 +13,18 @@ use serde_json::Value;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 
+/// Writes the executable script `path`. A child process writes the file that runs: a write
+/// descriptor held here would be inherited by another test's fork and make it "Text file busy".
+pub fn script(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let draft = tempfile::NamedTempFile::new().unwrap();
+    fs::write(draft.path(), text).unwrap();
+    fs::set_permissions(draft.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut copy = Command::new("cp");
+    let status = copy.arg("-p").arg(draft.path()).arg(path).status();
+    assert!(status.unwrap().success(), "cp to {}", path.display());
+}
+
 /// Gives this test process a temp `BLINDHUNK_HOME`, so an in-process adapter never journals into
 /// the user's data directory. Call before anything in the test reads it.
 pub fn temp_home() {
@@ -318,16 +330,10 @@ pub fn armed_config_repo() -> ConfigRepo {
     r.git(&["add", "b.txt"]);
     r.write("src/lib.rs", "alpha-edit\n");
     let fsmonitor = r.tmp.path().join("fsmonitor.sh");
-    fs::write(
+    script(
         &fsmonitor,
-        format!("#!/bin/sh\ntouch {m}/fsmonitor\nprintf '\\0/'\n"),
-    )
-    .unwrap();
-    fs::set_permissions(
-        &fsmonitor,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+        &format!("#!/bin/sh\ntouch {m}/fsmonitor\nprintf '\\0/'\n"),
+    );
     let configs = [
         ("filter.mark.clean", format!("touch {m}/clean; tr a-z A-Z")),
         ("filter.mark.smudge", format!("touch {m}/smudge; cat")),
@@ -340,8 +346,7 @@ pub fn armed_config_repo() -> ConfigRepo {
     }
     for hook in ["pre-commit", "post-checkout", "post-index-change"] {
         let path = r.path(&format!(".git/hooks/{hook}"));
-        fs::write(&path, format!("#!/bin/sh\ntouch {m}/{hook}\n")).unwrap();
-        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        script(&path, &format!("#!/bin/sh\ntouch {m}/{hook}\n"));
     }
     r.git(&["update-index", "--fsmonitor"]);
     let repo = ConfigRepo { repo: r, markers };
@@ -359,10 +364,7 @@ pub fn twin<T>(build: impl Fn() -> T) -> (T, T) {
 
 /// A directory holding an executable `git` that runs `body`; put it alone on `PATH`.
 pub fn stub_git(body: &str) -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("git");
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    script(&dir.path().join("git"), &format!("#!/bin/sh\n{body}\n"));
     dir
 }
