@@ -680,7 +680,7 @@ const ADDITIVE_OPTIONAL: [(&str, &str); 4] = [
 ];
 
 /// Sets `required` on every object schema; `definition` names the `$defs` entry it belongs to.
-fn require_all_fields(value: &mut Value, definition: &str) {
+pub(crate) fn require_all_fields(value: &mut Value, definition: &str) {
     let Value::Object(map) = value else { return };
     if let Some(props) = map.get("properties").and_then(Value::as_object) {
         let mut required: Vec<&String> = props
@@ -703,7 +703,7 @@ fn require_all_fields(value: &mut Value, definition: &str) {
 }
 
 // Rebuilds objects with keys in sorted order so `serde_json/preserve_order` cannot change the bytes.
-fn sorted(value: Value) -> Value {
+pub(crate) fn sorted(value: Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut entries: Vec<_> = map.into_iter().collect();

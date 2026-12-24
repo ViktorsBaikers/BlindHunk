@@ -29,6 +29,19 @@ pub const MAX_LISTING_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_BLOB_BYTES: u64 = crate::walk::MAX_FILE_BYTES;
 const MAX_STDERR_BYTES: u64 = 64 * 1024;
 
+/// What stands behind a name that gives no commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoCommit {
+    /// Nothing is by this name.
+    Absent,
+    /// It is a symbolic ref whose target gives nothing.
+    Dangling,
+    /// It resolves to an ID whose object git cannot give as a commit.
+    NoObject,
+    /// git cannot read what HEAD names, as of a reftable it cannot read.
+    NoHead,
+}
+
 #[derive(Debug)]
 pub enum GitError {
     /// No runnable `git` on `PATH`.
@@ -508,7 +521,7 @@ fn linked_roots(dot_git: &Path, out: &mut Vec<PathBuf>) -> Result<(), GitError> 
 /// outermost ancestor holding `.git` (a nested repository, a submodule or a bogus `.git` below it
 /// all count as the outer tree) or `dir` itself, plus the main work tree of any linked worktree
 /// or submodule along the way. An unreadable or oversized `.git` file is an error.
-fn untrusted_roots(dir: &Path) -> Result<Vec<PathBuf>, GitError> {
+pub fn untrusted_roots(dir: &Path) -> Result<Vec<PathBuf>, GitError> {
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
     let mut roots = Vec::new();
     let mut outermost = None;
@@ -537,7 +550,7 @@ fn untrusted_roots(dir: &Path) -> Result<Vec<PathBuf>, GitError> {
 }
 
 /// `path` with `.` and `..` resolved by name alone, symlinks untouched.
-fn lexical(path: &Path) -> PathBuf {
+pub fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -899,6 +912,24 @@ impl Git {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Why [`Git::rev_parse_commit`] gives no commit for `rev`.
+    pub fn why_no_commit(&self, rev: &str) -> Result<NoCommit, GitError> {
+        if self.run(&rev_verify_args(rev), b"")?.status.success() {
+            return Ok(NoCommit::NoObject);
+        }
+        // With one name `symbolic-ref` only reads.
+        let symref = ["symbolic-ref", "-q", "--", rev].map(String::from);
+        if self.run(&symref, b"")?.status.success() {
+            return Ok(NoCommit::Dangling);
+        }
+        // An unreadable reftable is silent but here: HEAD is symbolic (0) or detached (1).
+        let head = self.run(&["symbolic-ref", "-q", "HEAD"].map(String::from), b"")?;
+        Ok(match head.status.code() {
+            Some(0 | 1) => NoCommit::Absent,
+            _ => NoCommit::NoHead,
+        })
     }
 
     /// What git says on stderr while it resolves `rev`, `None` when nothing: an ambiguous name, a

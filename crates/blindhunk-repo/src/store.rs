@@ -416,11 +416,16 @@ fn unmarked_reason(dir: &Path) -> Option<&'static str> {
         return Some("is not a directory");
     }
     let marker = dir.join(MARKER);
-    match kind(&marker) {
-        None => Some("has no .blindhunk-store marker"),
-        Some(m) if !m.is_file() => Some("has a .blindhunk-store marker that is not a regular file"),
-        Some(_) if std::fs::read(&marker).is_ok_and(|c| c == MARKER_CONTENT) => None,
-        Some(_) => Some("has a .blindhunk-store marker with other content"),
+    // A marker that cannot be examined or read says nothing about what it holds.
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Some("has no .blindhunk-store marker"),
+        Err(_) => Some("cannot be read"),
+        Ok(m) if !m.is_file() => Some("has a .blindhunk-store marker that is not a regular file"),
+        Ok(_) => match std::fs::read(&marker) {
+            Ok(content) if content == MARKER_CONTENT => None,
+            Ok(_) => Some("has a .blindhunk-store marker with other content"),
+            Err(_) => Some("cannot be read"),
+        },
     }
 }
 

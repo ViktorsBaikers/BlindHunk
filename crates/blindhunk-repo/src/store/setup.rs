@@ -394,6 +394,11 @@ impl SetupView {
             ))),
             DbState::Unverified { reason } => Err(match seen.cause {
                 Some(busy @ StoreError::Busy(_)) => busy,
+                Some(StoreError::Store(_)) if reason == "unfinished_write" => {
+                    StoreError::Store(format!(
+                        "{shown} cannot be read ({reason}): a write was not finished; run the command that was interrupted again"
+                    ))
+                }
                 Some(StoreError::Store(cause)) => {
                     let why = if seen.passing {
                         "the file is damaged, not permitted, or in use by another blindhunk process"

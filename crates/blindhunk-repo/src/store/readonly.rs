@@ -3,7 +3,7 @@
 
 use super::setup::{DB, LOCK, SetupScope, SetupView, USER_DIR};
 use super::{
-    Location, MARKER, StoreError, Unmarked, below_real_parent, leftover_dirs, list_roots, marked,
+    Location, MARKER, StoreError, Unmarked, below_real_parent, leftover_dirs, marked, root_entries,
     unmarked_reason,
 };
 use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
@@ -15,6 +15,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::thread::sleep;
 use std::time::Duration;
 
 const VFS_NAME: &str = "blindhunk-readonly";
@@ -29,7 +30,7 @@ pub enum DbState<T = ()> {
         found: u32,
         latest: u32,
     },
-    /// `wal_without_shm`, `store_changed` or `unreadable`.
+    /// `wal_without_shm`, `store_changed`, `unfinished_write`, `busy` or `unreadable`.
     Unverified {
         reason: &'static str,
     },
@@ -42,6 +43,15 @@ pub struct StoreFile {
     pub path: PathBuf,
     pub mode: u32,
     pub dir: bool,
+}
+
+/// What `ReadOnlyStore::entries` found.
+#[derive(Debug, Default)]
+pub struct Entries {
+    /// What `ReadOnlyStore::files` lists.
+    pub files: Vec<StoreFile>,
+    /// What has the name of a store file or directory and is a symlink or of another type.
+    pub wrong: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -68,6 +78,11 @@ impl ReadOnlyStore {
         marked(&self.location.data) || marked(&self.location.cache)
     }
 
+    /// Whether both the data and the cache directory are marked stores.
+    pub fn complete(&self) -> bool {
+        marked(&self.location.data) && marked(&self.location.cache)
+    }
+
     /// The store directories that are never entered, and why. What a purge leaves behind, or holds
     /// only the journal and a config directory, is not one of them.
     pub fn unmarked(&self) -> Vec<Unmarked> {
@@ -89,7 +104,13 @@ impl ReadOnlyStore {
     /// The store's own directories and files (DEC-024): never a symlink, never anything below
     /// `<cache>/deps` or `<data>/journal`, nothing of an unmarked store directory.
     pub fn files(&self) -> Result<Vec<StoreFile>, StoreError> {
-        let mut out = Vec::new();
+        self.entries().map(|all| all.files).map_err(|(_, e)| e)
+    }
+
+    /// `files`, and apart from it what that leaves out for its type. The error names the path that
+    /// could not be examined.
+    pub fn entries(&self) -> Result<Entries, (PathBuf, StoreError)> {
+        let mut out = Entries::default();
         let data: &[&str] = &["history.sqlite", DB, LOCK];
         for (base, names, is_data) in [
             (&self.location.data, data, true),
@@ -100,10 +121,12 @@ impl ReadOnlyStore {
             }
             push(&mut out, base, true)?;
             push(&mut out, &base.join(MARKER), false)?;
-            if push(&mut out, &base.join("roots"), true)? {
-                for (_, dir) in list_roots(base)? {
-                    push(&mut out, &dir, true)?;
-                    push_named(&mut out, &dir, names)?;
+            let roots = base.join("roots");
+            if push(&mut out, &roots, true)? {
+                for (_, dir, _) in root_entries(base).map_err(|e| (roots.clone(), e))? {
+                    if push(&mut out, &dir, true)? {
+                        push_named(&mut out, &dir, names)?;
+                    }
                 }
             }
             if is_data {
@@ -150,20 +173,24 @@ impl ReadOnlyStore {
     }
 }
 
-/// Adds `path` when it is a directory (`dir`) or a regular file, and says whether it was.
-fn push(out: &mut Vec<StoreFile>, path: &Path, dir: bool) -> Result<bool, StoreError> {
+/// Adds `path` when it is a directory (`dir`) or a regular file, and says whether it was; what is
+/// there as something else goes to `wrong`.
+fn push(out: &mut Entries, path: &Path, dir: bool) -> Result<bool, (PathBuf, StoreError)> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if (dir && m.is_dir()) || (!dir && m.is_file()) => {
-            out.push(StoreFile {
+            out.files.push(StoreFile {
                 path: path.to_owned(),
                 mode: m.mode() & 0o7777,
                 dir,
             });
             Ok(true)
         }
-        Ok(_) => Ok(false),
+        Ok(_) => {
+            out.wrong.push(path.to_owned());
+            Ok(false)
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(StoreError::io(path, &e)),
+        Err(e) => Err((path.to_owned(), StoreError::io(path, &e))),
     }
 }
 
@@ -178,8 +205,8 @@ pub(super) fn is_store_name(name: &OsStr, known: &str) -> bool {
 }
 
 /// The regular files of `dir` that are one of the store files `known`.
-fn push_named(out: &mut Vec<StoreFile>, dir: &Path, known: &[&str]) -> Result<(), StoreError> {
-    let failed = |e| StoreError::io(dir, &e);
+fn push_named(out: &mut Entries, dir: &Path, known: &[&str]) -> Result<(), (PathBuf, StoreError)> {
+    let failed = |e| (dir.to_owned(), StoreError::io(dir, &e));
     for entry in std::fs::read_dir(dir).map_err(failed)? {
         let entry = entry.map_err(failed)?;
         let name = entry.file_name();
@@ -228,6 +255,16 @@ fn examine(path: &Path) -> Result<Option<Files>, String> {
     }))
 }
 
+/// SQLite gives an empty `-shm` it opens the mode of its database, and asks no VFS to do it.
+fn shm_would_change(path: &Path) -> bool {
+    let mut shm = path.as_os_str().to_owned();
+    shm.push("-shm");
+    let mode = |m: std::fs::Metadata| m.mode() & 0o777;
+    std::fs::symlink_metadata(&shm).is_ok_and(|shm| {
+        shm.len() == 0 && std::fs::symlink_metadata(path).is_ok_and(|db| mode(db) != mode(shm))
+    })
+}
+
 pub(super) struct Probe<T> {
     pub state: DbState<T>,
     /// What failed, when `state` is `unreadable`.
@@ -242,6 +279,8 @@ const LOOKS: u32 = 3;
 struct Failed {
     cause: StoreError,
     passing: bool,
+    /// The `DbState::Unverified` reason.
+    reason: &'static str,
 }
 
 impl From<rusqlite::Error> for Failed {
@@ -251,6 +290,13 @@ impl From<rusqlite::Error> for Failed {
                 e.sqlite_error_code(),
                 Some(ErrorCode::ReadOnly | ErrorCode::CannotOpen)
             ),
+            // SQLite waits for a writer that restarted the `-wal` and died before the `-shm` knew.
+            reason: match e.sqlite_error_code() {
+                Some(ErrorCode::FileLockingProtocolFailed) => "unfinished_write",
+                // Another process holds a lock: nothing is wrong with the file.
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "busy",
+                _ => "unreadable",
+            },
             cause: e.into(),
         }
     }
@@ -261,6 +307,7 @@ impl From<StoreError> for Failed {
         Self {
             cause,
             passing: false,
+            reason: "unreadable",
         }
     }
 }
@@ -287,7 +334,7 @@ pub(super) fn probe<T>(
             return seen;
         }
         looks += 1;
-        std::thread::sleep(Duration::from_millis(1));
+        sleep(Duration::from_millis(1));
     }
 }
 
@@ -305,7 +352,7 @@ fn probe_once<T>(
     let unverified = |reason| done(DbState::Unverified { reason });
     let unreadable = |failed: Failed| Probe {
         state: DbState::Unverified {
-            reason: "unreadable",
+            reason: failed.reason,
         },
         cause: Some(failed.cause),
         passing: failed.passing,
@@ -317,6 +364,13 @@ fn probe_once<T>(
     };
     if seen.wal.is_some() && seen.shm.is_none() {
         return unverified("wal_without_shm");
+    }
+    if seen.wal.is_some() && shm_would_change(path) {
+        let why = format!(
+            "{}-shm is empty and not of the database's mode",
+            path.display()
+        );
+        return unreadable(StoreError::Store(why).into());
     }
     before_open();
     // The connection stays open until the check: no writer can remove a sidecar it holds.
@@ -361,7 +415,7 @@ fn connect(path: &Path, live: bool) -> Result<(Connection, u32), Failed> {
     } else {
         "?immutable=1"
     });
-    let conn = Connection::open_with_flags_and_vfs(
+    let mut conn = Connection::open_with_flags_and_vfs(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
@@ -369,6 +423,11 @@ fn connect(path: &Path, live: bool) -> Result<(Connection, u32), Failed> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         VFS_NAME,
     )?;
+    // The default handler sleeps through the VFS, whose sleeps are cut short.
+    conn.busy_handler(Some(|tries| {
+        sleep(Duration::from_millis(10));
+        tries < 500
+    }))?;
     let version = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     // Parses the schema, so a damaged one is reported now.
     conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
@@ -393,11 +452,15 @@ fn register_vfs() -> c_int {
     vfs.pNext = std::ptr::null_mut();
     vfs.xOpen = Some(open_existing);
     vfs.xDelete = Some(refuse_delete);
+    vfs.xSleep = Some(short_sleep);
     // SAFETY: the VFS is leaked, so it outlives every connection; 0 keeps the default VFS.
     unsafe { ffi::sqlite3_vfs_register(Box::leak(Box::new(vfs)), 0) }
 }
 
 /// `xOpen` of the base VFS without `SQLITE_OPEN_CREATE`, except for unnamed temporary files.
+///
+/// An empty `-wal` or `-journal` is given the mode of its database when SQLite opens it; a
+/// subjournal is opened the same way and keeps its own.
 unsafe extern "C" fn open_existing(
     _vfs: *mut ffi::sqlite3_vfs,
     name: ffi::sqlite3_filename,
@@ -407,6 +470,10 @@ unsafe extern "C" fn open_existing(
 ) -> c_int {
     if !name.is_null() {
         flags &= !ffi::SQLITE_OPEN_CREATE;
+        let aligned = ffi::SQLITE_OPEN_WAL | ffi::SQLITE_OPEN_MAIN_JOURNAL;
+        if flags & aligned != 0 {
+            flags = (flags & !aligned) | ffi::SQLITE_OPEN_SUBJOURNAL;
+        }
     }
     let base = BASE_VFS.load(Ordering::Acquire);
     // SAFETY: `register_vfs` stored the registered base VFS before this function could be called.
@@ -415,6 +482,14 @@ unsafe extern "C" fn open_existing(
         Some(open) => unsafe { open(base, name, file, flags, out_flags) },
         None => ffi::SQLITE_CANTOPEN,
     }
+}
+
+/// A reader that finds the `-wal` restarted tries a hundred times for a writer to finish, about ten
+/// seconds in all; no wait of a read-only connection needs that long.
+unsafe extern "C" fn short_sleep(_vfs: *mut ffi::sqlite3_vfs, micros: c_int) -> c_int {
+    let micros = micros.clamp(0, 10_000);
+    sleep(Duration::from_micros(u64::from(micros.unsigned_abs())));
+    micros
 }
 
 /// SQLite deletes the `-wal` of an empty database even on a read-only connection.
@@ -578,5 +653,191 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gone = examine(&dir.path().join("gone"));
         assert!(gone.is_ok(), "{:?}", gone.err());
+    }
+
+    #[test]
+    fn a_read_changes_no_mode_and_no_ctime() {
+        use std::os::unix::fs::PermissionsExt;
+        let count =
+            |c: &Connection, _| c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0));
+        let set = |p: &Path, mode| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // The database, then what lies beside it: each more and each less open than the others.
+        for (main, side) in [(0o644, 0o600), (0o600, 0o664)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("a.sqlite");
+            let live = writer(&db);
+            live.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+            let beside = |s: &str| dir.path().join(format!("a.sqlite{s}"));
+            std::fs::write(beside("-journal"), "").unwrap();
+            let paths = ["", "-wal", "-shm", "-journal"].map(beside);
+            for (i, path) in paths.iter().enumerate() {
+                set(path, if i == 0 { main } else { side });
+            }
+            let look = || -> Vec<(u32, i64, i64)> {
+                paths
+                    .iter()
+                    .map(|p| {
+                        let m = std::fs::metadata(p).unwrap();
+                        (m.mode(), m.ctime(), m.ctime_nsec())
+                    })
+                    .collect()
+            };
+            assert_eq!(std::fs::metadata(&paths[1]).unwrap().len(), 0);
+            for rows in [0, 1] {
+                if rows == 1 {
+                    // The writer's row is in the `-wal` alone.
+                    live.execute("INSERT INTO t VALUES (1)", []).unwrap();
+                }
+                let before = look();
+                // Past the coarse clock of the file system.
+                std::thread::sleep(Duration::from_millis(20));
+                let seen = probe(&db, 1, || (), count).state;
+                assert!(matches!(seen, DbState::Open(n) if n == rows), "{seen:?}");
+                assert_eq!(look(), before, "{main:o} beside {side:o}, {rows} rows");
+            }
+        }
+    }
+
+    /// SQLite gives an empty `-shm` the mode of its database, and no VFS is asked to open it.
+    #[test]
+    fn an_empty_shm_of_another_mode_is_not_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.sqlite");
+        drop(writer(&db));
+        for suffix in ["-wal", "-shm"] {
+            let path = dir.path().join(format!("a.sqlite{suffix}"));
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let seen = look(&db, || ()).state;
+        assert!(
+            matches!(
+                seen,
+                DbState::Unverified {
+                    reason: "unreadable"
+                }
+            ),
+            "{seen:?}"
+        );
+        for suffix in ["-wal", "-shm"] {
+            let path = dir.path().join(format!("a.sqlite{suffix}"));
+            assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o777, 0o640);
+        }
+        // Alone, it is not read; of the database's mode, SQLite has nothing to change.
+        std::fs::remove_file(dir.path().join("a.sqlite-wal")).unwrap();
+        let seen = look(&db, || ()).state;
+        assert!(matches!(seen, DbState::Open(())), "alone: {seen:?}");
+        let shm = dir.path().join("a.sqlite-shm");
+        std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(dir.path().join("a.sqlite-wal"), "").unwrap();
+        let wal = dir.path().join("a.sqlite-wal");
+        std::fs::set_permissions(wal, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let seen = look(&db, || ()).state;
+        assert!(matches!(seen, DbState::Open(())), "same mode: {seen:?}");
+    }
+
+    /// A writer that restarted the `-wal` and died before the `-shm` knew: SQLite waits for one
+    /// that will never come.
+    #[test]
+    fn an_unfinished_write_is_said_at_once_and_not_as_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, copy) = (dir.path().join("a.sqlite"), dir.path().join("b.sqlite"));
+        let live = writer(&db);
+        live.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut bytes = std::fs::read(dir.path().join(format!("a.sqlite{suffix}"))).unwrap();
+            if suffix == "-wal" {
+                bytes.truncate(32);
+                bytes[16] ^= 1;
+            }
+            std::fs::write(dir.path().join(format!("b.sqlite{suffix}")), bytes).unwrap();
+        }
+        let start = std::time::Instant::now();
+        let seen = look(&copy, || ()).state;
+        assert!(
+            matches!(
+                seen,
+                DbState::Unverified {
+                    reason: "unfinished_write"
+                }
+            ),
+            "{seen:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_database_that_another_process_holds_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.sqlite");
+        let live = writer(&db);
+        live.execute_batch("PRAGMA locking_mode=EXCLUSIVE; INSERT INTO t VALUES (1)")
+            .unwrap();
+        // On a thread of its own: a wait without a limit fails here instead of hanging.
+        let (send, done) = std::sync::mpsc::channel();
+        let path = db.clone();
+        std::thread::spawn(move || send.send(look(&path, || ()).state));
+        let seen = done
+            .recv_timeout(Duration::from_secs(30))
+            .expect("no limit");
+        assert!(
+            matches!(seen, DbState::Unverified { reason: "busy" }),
+            "{seen:?}"
+        );
+        // The setup view still says that the store is busy.
+        let refused = SetupView { path: db }.pending();
+        assert!(matches!(refused, Err(StoreError::Busy(_))), "{refused:?}");
+    }
+
+    #[test]
+    fn the_setup_view_names_the_cure_of_an_unfinished_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, copy) = (dir.path().join("a.sqlite"), dir.path().join("b.sqlite"));
+        let live = writer(&db);
+        live.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut bytes = std::fs::read(dir.path().join(format!("a.sqlite{suffix}"))).unwrap();
+            if suffix == "-wal" {
+                bytes.truncate(32);
+                bytes[16] ^= 1;
+            }
+            std::fs::write(dir.path().join(format!("b.sqlite{suffix}")), bytes).unwrap();
+        }
+        let refused = SetupView { path: copy.clone() }.pending().unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            StoreError::Store(format!(
+                "{} cannot be read (unfinished_write): a write was not finished; run the command that was interrupted again",
+                copy.display()
+            ))
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn a_writer_that_holds_the_lock_for_a_moment_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.sqlite");
+        let live = writer(&db);
+        live.execute_batch("PRAGMA locking_mode=EXCLUSIVE; INSERT INTO t VALUES (1)")
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            live.execute_batch("PRAGMA locking_mode=NORMAL; INSERT INTO t VALUES (2)")
+                .unwrap();
+            live
+        });
+        let seen = look(&db, || ()).state;
+        assert!(matches!(seen, DbState::Open(())), "{seen:?}");
+        drop(release.join().unwrap());
     }
 }

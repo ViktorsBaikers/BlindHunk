@@ -1,0 +1,304 @@
+{
+  "$defs": {
+    "Applied": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/ApplyResult"
+        }
+      },
+      "required": [
+        "id",
+        "result"
+      ],
+      "type": "object"
+    },
+    "ApplyResult": {
+      "enum": [
+        "applied",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "Domain": {
+      "properties": {
+        "denominator": {
+          "description": "All items.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Item"
+          },
+          "type": "array"
+        },
+        "name": {
+          "$ref": "#/$defs/DomainName"
+        },
+        "numerator": {
+          "description": "Items that are `available`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unknown": {
+          "description": "Items that are not `determined`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "denominator",
+        "items",
+        "name",
+        "numerator",
+        "unknown"
+      ],
+      "type": "object"
+    },
+    "DomainName": {
+      "description": "The domains, in the order the report lists them.",
+      "enum": [
+        "vcs",
+        "packages",
+        "languages",
+        "manifests",
+        "runners",
+        "baselines",
+        "permissions",
+        "policy",
+        "adapters",
+        "hooks"
+      ],
+      "type": "string"
+    },
+    "Fix": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "handoff": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/FixKind"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "remedy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action",
+        "handoff",
+        "id",
+        "kind",
+        "paths",
+        "remedy",
+        "route"
+      ],
+      "type": "object"
+    },
+    "FixKind": {
+      "enum": [
+        "mechanical",
+        "install",
+        "design"
+      ],
+      "type": "string"
+    },
+    "Item": {
+      "description": "One thing doctor looked for. Every item that is not `available` has a `remedy`.",
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "determined": {
+          "description": "`false`: doctor cannot tell without running something or reading what it may not.",
+          "type": "boolean"
+        },
+        "digest": {
+          "description": "Of what was read at `path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "line": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remedy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "detail",
+        "determined",
+        "digest",
+        "id",
+        "line",
+        "path",
+        "reason",
+        "remedy",
+        "status",
+        "version"
+      ],
+      "type": "object"
+    },
+    "Root": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RootKind"
+        },
+        "path": {
+          "type": "string"
+        },
+        "root_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "path",
+        "root_id"
+      ],
+      "type": "object"
+    },
+    "RootKind": {
+      "enum": [
+        "git",
+        "directory"
+      ],
+      "type": "string"
+    },
+    "Status": {
+      "enum": [
+        "available",
+        "missing",
+        "untrusted",
+        "unverified",
+        "incompatible"
+      ],
+      "type": "string"
+    },
+    "Tier": {
+      "oneOf": [
+        {
+          "const": "inspect",
+          "description": "No project code runs.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "applied": {
+      "description": "`null` unless fixes were applied.",
+      "items": {
+        "$ref": "#/$defs/Applied"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "domains": {
+      "items": {
+        "$ref": "#/$defs/Domain"
+      },
+      "type": "array"
+    },
+    "fixes": {
+      "description": "`null` when the report lists none.",
+      "items": {
+        "$ref": "#/$defs/Fix"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "root": {
+      "$ref": "#/$defs/Root"
+    },
+    "schema_version": {
+      "const": "doctor.v1",
+      "type": "string"
+    },
+    "tier": {
+      "$ref": "#/$defs/Tier"
+    }
+  },
+  "required": [
+    "applied",
+    "domains",
+    "fixes",
+    "root",
+    "schema_version",
+    "tier"
+  ],
+  "title": "DoctorReport",
+  "type": "object"
+}
