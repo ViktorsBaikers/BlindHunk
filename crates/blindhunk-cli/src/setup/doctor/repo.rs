@@ -19,7 +19,7 @@ use blindhunk_runner::plan::RunnerMapping;
 
 use super::Ctx;
 use crate::cli::{CliError, ErrorCode};
-use crate::render::cell;
+use crate::render::clipped;
 use crate::setup::paths::{RepoRoot, RootUnsure};
 use crate::setup::runners;
 
@@ -95,21 +95,12 @@ const BASES: [(&str, &str); 5] = [
     ("master", "refs/heads/master"),
 ];
 
-/// `text` cut to `max` characters and escaped to one line.
-pub(super) fn bounded(text: &str, max: usize) -> String {
-    let mut out = cell(&text.chars().take(max).collect::<String>());
-    if text.chars().nth(max).is_some() {
-        out.push_str("...");
-    }
-    out
-}
-
 pub(super) fn shown_path(path: &Path) -> String {
-    bounded(&path.to_string_lossy(), MAX_PATH)
+    clipped(&path.to_string_lossy(), MAX_PATH)
 }
 
 pub(super) fn git_failed(e: GitError) -> CliError {
-    CliError::new(ErrorCode::GitFailed, bounded(&e.to_string(), MAX_TEXT))
+    CliError::new(ErrorCode::GitFailed, clipped(&e.to_string(), MAX_TEXT))
 }
 
 fn gone(e: &io::Error) -> bool {
@@ -165,7 +156,7 @@ impl Asked {
         }
         run(&self.git).map_err(|e| {
             self.late.set(matches!(e, GitError::TimedOut(_)));
-            bounded(&e.to_string(), MAX_TEXT)
+            clipped(&e.to_string(), MAX_TEXT)
         })
     }
 }
@@ -265,7 +256,7 @@ fn vcs(root: &RepoRoot) -> Item {
         },
         RootUnsure::NotAWorkTree { why, .. } => Item {
             determined: false,
-            detail: Some(bounded(why, MAX_TEXT)),
+            detail: Some(clipped(why, MAX_TEXT)),
             remedy,
             ..item(Status::Unverified)
         },
@@ -531,7 +522,7 @@ impl Listing {
             let all = match walk::list_names(&root.join(&prefix)) {
                 Ok(all) => all,
                 Err(e) if prefix.is_empty() => {
-                    let why = format!("cannot be listed: {}", bounded(&e.to_string(), MAX_TEXT));
+                    let why = format!("cannot be listed: {}", clipped(&e.to_string(), MAX_TEXT));
                     listing.gap = Some(incomplete(why, readable(root)));
                     return listing;
                 }
@@ -616,7 +607,7 @@ impl Listing {
             .into_iter()
             .take(MAX_ITEMS)
             .map(|path| {
-                let path = bounded(path, MAX_PATH);
+                let path = clipped(path, MAX_PATH);
                 Item {
                     path: Some(path.clone()),
                     ..Item::new(path, Status::Available)
@@ -713,11 +704,11 @@ fn tool(program: &str, install: &str, found: Lookup) -> Item {
 /// A user mapping: by its program file, unless the program is a path in an image.
 fn mapping(mapping: &RunnerMapping) -> Item {
     let item = |status| Item {
-        path: Some(bounded(&mapping.program, MAX_PATH)),
+        path: Some(clipped(&mapping.program, MAX_PATH)),
         version: Some("unknown".to_owned()),
         ..Item::new(format!("mapping:{}", mapping.id), status)
     };
-    let remedy = Some(bounded(&mapping.remedy, MAX_TEXT));
+    let remedy = Some(clipped(&mapping.remedy, MAX_TEXT));
     let undecided = |detail| Item {
         determined: false,
         detail: Some(detail),
@@ -738,7 +729,7 @@ fn mapping(mapping: &RunnerMapping) -> Item {
             remedy,
             ..item(Status::Missing)
         },
-        Err(e) => undecided(bounded(&e.to_string(), MAX_TEXT)),
+        Err(e) => undecided(clipped(&e.to_string(), MAX_TEXT)),
     }
 }
 
@@ -762,7 +753,7 @@ fn mappings(config_dir: &Path) -> Vec<Item> {
     };
     vec![Item {
         determined,
-        detail: Some(bounded(&failed.message, MAX_PATH)),
+        detail: Some(clipped(&failed.message, MAX_PATH)),
         path: Some(file),
         remedy: Some(remedy),
         ..Item::new("user-runners.toml", status)
@@ -827,7 +818,7 @@ fn tools(ctx: &Ctx, root: &Path, top: &Path) -> Vec<Item> {
             .collect()
         }
         Err(e) => {
-            let why = bounded(&e.to_string(), MAX_TEXT);
+            let why = clipped(&e.to_string(), MAX_TEXT);
             each.map(|(program, _)| Item {
                 version: Some("unknown".to_owned()),
                 ..unknown(program, why.clone(), FIX_GIT)
@@ -845,7 +836,7 @@ fn runners(ctx: &Ctx, root: &Path, top: &Path) -> Vec<Item> {
             Some(dir.as_path())
         }
         Err(e) => {
-            let why = bounded(&e.to_string(), MAX_TEXT);
+            let why = clipped(&e.to_string(), MAX_TEXT);
             items.push(unknown("user-runners.toml", why, SET_HOME));
             None
         }

@@ -125,8 +125,8 @@ fn purge_text(r: &PurgeReport) -> String {
     }
     for s in &p.pending {
         let what = match s.reason {
-            None if s.lost_log => "log beside an emptied setup database".into(),
             None => "pending install".into(),
+            Some(purge::LOG_BESIDE_EMPTIED) => "log beside an emptied setup database".into(),
             Some(reason) => format!("setup database not read ({reason})"),
         };
         let _ = writeln!(
@@ -140,12 +140,12 @@ fn purge_text(r: &PurgeReport) -> String {
     let waiting = |scope| {
         p.pending
             .iter()
-            .any(|s| s.reason.is_none() && !s.lost_log && s.scope == scope)
+            .any(|s| s.reason.is_none() && s.scope == scope)
     };
     let lost: Vec<String> = p
         .pending
         .iter()
-        .filter(|s| s.lost_log)
+        .filter(|s| s.reason == Some(purge::LOG_BESIDE_EMPTIED))
         .map(|s| format!("`{}-wal`", cell(&s.database)))
         .collect();
     let repairs: Vec<&str> = [

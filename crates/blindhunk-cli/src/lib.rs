@@ -398,10 +398,7 @@ pub fn run() -> ExitCode {
             args.format(),
         ),
         Command::Install(args) => {
-            let result = match args.action {
-                None => setup::install::execute(args, &mut out, &mut err),
-                Some(_) => setup::lifecycle::execute(args, &mut out, &mut err),
-            };
+            let result = setup::lifecycle::execute(args, &mut out, &mut err);
             (
                 result.map_err(|e| named(e, args.command_name())),
                 args.format(),
@@ -409,10 +406,8 @@ pub fn run() -> ExitCode {
         }
         Command::Config(args) => {
             let result = match args.action {
-                ConfigAction::Explain { .. } => {
-                    setup::config_cmd::explain(args, &mut out, &mut err)
-                }
-                ConfigAction::Approve => setup::config_cmd::approve(args, &mut out, &mut err),
+                ConfigAction::Explain { .. } => setup::config_cmd::explain(args, &mut out),
+                ConfigAction::Approve => setup::config_cmd::approve(args, &mut out),
             };
             (
                 result.map_err(|e| named(e, args.command_name())),

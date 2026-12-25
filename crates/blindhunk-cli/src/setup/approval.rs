@@ -11,6 +11,7 @@ use blindhunk_repo::store::setup::{SetupScope, SetupView};
 use blindhunk_repo::store::{Location, Store, StoreError};
 
 use super::config::{self, ConfigError, Effective, Layer, LayerSource, LayerValues};
+use super::journal::store_error;
 use super::paths::{self, RepoRoot, git_failed, refuse_unsure_root};
 use crate::cli::{CliError, ErrorCode};
 use crate::render::cell;
@@ -212,13 +213,6 @@ fn failed(code: ErrorCode, message: String) -> ConfigError {
     }
 }
 
-/// A store error with its paths escaped, also for JSON.
-fn store_error(e: StoreError) -> CliError {
-    let mut error = CliError::from(e);
-    error.message = cell(&error.message);
-    error
-}
-
 fn store_failed(e: StoreError) -> ConfigError {
     let e = store_error(e);
     failed(e.code, e.message)
@@ -267,11 +261,6 @@ pub(super) fn repo_layer(
         Err(e) => Some(cell(&e.to_string())),
     };
     (RepoState::Untrusted { digest, why }, None)
-}
-
-/// The state of the repository file of `root` against `view`, the root's setup database.
-pub fn state(root: &RepoRoot, view: Option<&SetupView>) -> RepoState {
-    repo_layer(root, view, || ()).0
 }
 
 /// The effective configuration of `root` under the trusted `policy`, and what its repository
@@ -499,6 +488,10 @@ mod tests {
         let none = inner.join("no-config");
         let error = effective_in(&git_root(&inner), None, &none, &data, || ()).unwrap_err();
         assert_eq!(error.code, ErrorCode::GitFailed);
+    }
+
+    fn state(root: &RepoRoot, view: Option<&SetupView>) -> RepoState {
+        repo_layer(root, view, || ()).0
     }
 
     #[test]

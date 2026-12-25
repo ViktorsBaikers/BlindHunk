@@ -68,7 +68,8 @@ fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     Ok(options.open(path)?.into())
 }
 
-fn openat(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+/// Opens `name` of `dir` read-only; a link is not followed.
+pub fn openat(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
     let flags = flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
     // SAFETY: `name` is NUL-terminated and `dir` is an open descriptor; the new descriptor is owned
     // only when the call succeeded.
@@ -80,7 +81,8 @@ fn openat(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd>
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn lstat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+/// The entry `name` of `dir`, a link not followed.
+pub fn lstat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
     let mut st = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `name` is NUL-terminated, `dir` is open and `st` is writable for one `stat`.
     let rc = unsafe {

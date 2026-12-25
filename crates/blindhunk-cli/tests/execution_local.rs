@@ -2,6 +2,8 @@
 
 mod support;
 
+use support::{root, sh_script as script, survivors, wait_for};
+
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -28,13 +30,6 @@ const MATRIX: [(&str, u32, u32, &[&str]); 9] = [
     ("restored@corrected", 7, 7, &[]),
 ];
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
-}
-
 fn blindhunk(tmp: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.args(args)
@@ -45,24 +40,6 @@ fn blindhunk(tmp: &Path, args: &[&str]) -> Command {
 
 fn run(tmp: &Path, args: &[&str]) -> Output {
     blindhunk(tmp, args).output().expect("spawn blindhunk")
-}
-
-fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    support::script(&path, &format!("#!/bin/sh\n{body}\n"));
-    path
-}
-
-/// The line `path` holds once a child has written it.
-fn wait_for(path: &Path) -> String {
-    let end = Instant::now() + Duration::from_secs(60);
-    loop {
-        match fs::read_to_string(path) {
-            Ok(text) if text.ends_with('\n') => return text,
-            _ => assert!(Instant::now() < end, "{} never written", path.display()),
-        }
-        sleep(Duration::from_millis(20));
-    }
 }
 
 fn signal(name: &str, pid: &str) -> bool {
@@ -170,22 +147,6 @@ fn tree(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
             out.push((e.path(), fs::read(e.path()).unwrap()));
         }
     }
-}
-
-/// Live processes whose working directory or command line names `dir`.
-fn survivors(dir: &Path) -> Vec<String> {
-    let needle = dir.display().to_string();
-    fs::read_dir("/proc")
-        .unwrap()
-        .filter_map(|e| {
-            let proc = e.ok()?.path();
-            let pid = proc.file_name()?.to_str()?.parse::<u32>().ok()?;
-            let cmdline =
-                String::from_utf8_lossy(&fs::read(proc.join("cmdline")).ok()?).replace('\0', " ");
-            let cwd = fs::read_link(proc.join("cwd")).unwrap_or_default();
-            (cwd.starts_with(dir) || cmdline.contains(&needle)).then(|| format!("{pid} {cmdline}"))
-        })
-        .collect()
 }
 
 #[test]

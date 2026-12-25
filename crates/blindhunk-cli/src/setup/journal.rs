@@ -705,24 +705,23 @@ fn shown_paths(rows: &[FileRow]) -> Vec<String> {
 /// The scope root that a file row was journaled below, when this build knows its target.
 pub(super) fn root_of(row: &FileRow) -> Option<&Path> {
     let path = Path::new(&row.path);
-    let targets = registry::get(&row.adapter)?.targets;
-    let target = targets.iter().find(|t| path.ends_with(t.path))?;
+    let target = registry::get(&row.adapter)?.target_at(path)?;
     path.ancestors()
         .nth(Path::new(target.path).components().count())
 }
 
-/// `recovery_pending` while a transaction of the journal of `scope` is pending; `files` reads its
-/// rows, `root` is the scope root of this run and `locked` says that no installer can be running.
-/// `go` is the directory that `repair` has to run in, when a `repair` here opens another journal.
+/// `recovery_pending` while one of `transactions`, the journal of `scope`, is pending; `files`
+/// reads its rows, `root` is the scope root of this run and `locked` says that no installer can
+/// be running. `go` is the directory that `repair` has to run in, when a `repair` here opens another journal.
 pub(super) fn refuse_if_pending(
-    pending: &[Txn],
+    transactions: &[Txn],
     files: impl Fn(&str) -> Result<Vec<FileRow>, StoreError>,
     scope: Scope,
     root: &Path,
     locked: bool,
     go: Option<&Path>,
 ) -> Result<(), CliError> {
-    let Some(txn) = pending.first() else {
+    let Some(txn) = transactions.iter().find(|t| t.state == TxnState::Pending) else {
         return Ok(());
     };
     let rows = files(&txn.id).map_err(store_error)?;

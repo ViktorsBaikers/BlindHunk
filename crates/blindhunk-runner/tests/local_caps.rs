@@ -9,6 +9,7 @@ mod support;
 
 use blindhunk_runner::execute;
 use blindhunk_runner::outcome::{Cap, CapRecord, CapStatus, Termination};
+#[cfg(target_os = "linux")]
 use blindhunk_runner::plan::Plan;
 use support::{context, sh};
 

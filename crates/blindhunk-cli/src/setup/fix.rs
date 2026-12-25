@@ -16,7 +16,7 @@ use blindhunk_repo::store::setup::{SetupScope, TxnState};
 use blindhunk_repo::store::{Location, Store, StoreError};
 
 use super::doctor::repo::{journal_remedy, unopened, unread_named};
-use super::journal::repair_command;
+use super::journal::{repair_command, store_error};
 use super::lifecycle;
 use super::paths::RepoRoot;
 use super::registry::Scope;
@@ -79,20 +79,9 @@ fn unlisted(id: &str, mut error: CliError, remedy: Option<String>) -> Listed {
     let mut all = listed(id, Vec::new(), action, Todo::StoreDirs);
     // Else the remedy that the printed error has, also the one of its code alone.
     error.command.get_or_insert("doctor");
-    let mut said = Vec::new();
-    error.print(true, &mut said);
-    let said = serde_json::from_slice::<serde_json::Value>(&said).ok();
-    let printed = said.and_then(|v| v["error"]["remedy"].as_str().map(str::to_owned));
-    all.fix.remedy = remedy.or(printed);
+    all.fix.remedy = remedy.or_else(|| Some(error.resolved_remedy()));
     all.todo = Todo::Unlisted(Box::new(error));
     all
-}
-
-/// The error of the store, printable.
-fn told(error: StoreError) -> CliError {
-    let mut error = CliError::from(error);
-    error.message = cell(&error.message);
-    error
 }
 
 /// The error of a store or journal that cannot be read: its remedy is static, and the listed fix
@@ -236,7 +225,7 @@ pub fn apply(
 }
 
 fn make_store(data: &Location) -> Result<(), CliError> {
-    let store = ReadOnlyStore::open(data).map_err(told)?;
+    let store = ReadOnlyStore::open(data).map_err(store_error)?;
     if keyed(data) && store.complete() {
         return Ok(());
     }
@@ -246,7 +235,7 @@ fn make_store(data: &Location) -> Result<(), CliError> {
             "the store is not made: `{path}` is not what it was or has to be, and is left alone"
         )));
     }
-    Store::open(data).map(drop).map_err(told)
+    Store::open(data).map(drop).map_err(store_error)
 }
 
 fn repair_args(scope: Scope, yes: bool, format: Format) -> InstallArgs {
@@ -290,10 +279,10 @@ fn pending(data: &Location, scope: Scope, root_id: &str) -> Result<bool, CliErro
         Scope::Project => SetupScope::Project(root_id),
         Scope::User => SetupScope::User,
     };
-    let Some(view) = ReadOnlyStore::open(data).map_err(told)?.setup(scope) else {
+    let Some(view) = ReadOnlyStore::open(data).map_err(store_error)?.setup(scope) else {
         return Ok(false);
     };
-    let all = view.transactions().map_err(told)?;
+    let all = view.transactions().map_err(store_error)?;
     Ok(all.iter().any(|txn| txn.state == TxnState::Pending))
 }
 
@@ -358,7 +347,7 @@ fn private(dir: bool) -> u32 {
 /// The store's own directories and files that others than the user can reach, or that the user
 /// cannot; a directory stands before what it holds. Then what cannot be read, and is not listed.
 fn loose(data: &Location) -> Result<(Vec<StoreFile>, Vec<PathBuf>), CliError> {
-    let store = ReadOnlyStore::open(data).map_err(|e| unreadable(told(e)))?;
+    let store = ReadOnlyStore::open(data).map_err(|e| unreadable(store_error(e)))?;
     // What cannot be read is skipped by the listing, so it is told instead.
     let unread = store.unmarked().into_iter();
     let unread = unread.filter(|dir| dir.reason == "cannot be read");

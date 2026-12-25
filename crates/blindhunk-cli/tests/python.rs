@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 mod support;
 
+use support::{bh_work_entries, root, sh_script as script, shape};
+
 use blindhunk_cli::demo;
 use blindhunk_cli::fixture::{self, FixtureSource, Source};
 use blindhunk_cli::runtime::{self, Runtime, python::Python};
@@ -28,13 +30,6 @@ const MATRIX: [(&str, u32, u32, &[&str]); 9] = [
     ("restored@candidate", 6, 7, &["test_zero"]),
     ("restored@corrected", 7, 7, &[]),
 ];
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
-}
 
 fn fixture_dir() -> PathBuf {
     root().join("fixtures/retry/python")
@@ -82,25 +77,6 @@ fn python_demo() -> (Output, Report) {
     require_pytest();
     let tmp = tempfile::tempdir().unwrap();
     demo("python", tmp.path(), &[])
-}
-
-fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    support::script(&path, &format!("#!/bin/sh\n{body}\n"));
-    path
-}
-
-fn bh_work_entries(dir: &Path) -> usize {
-    fs::read_dir(dir)
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("bh-work-")
-        })
-        .count()
 }
 
 #[test]
@@ -189,23 +165,6 @@ fn python_matrix_from_junit_matches_prd() {
         );
     }
     assert_eq!(bh_work_entries(tmp.path()), 0);
-}
-
-fn shape(r: &Report) -> Vec<String> {
-    r.stages
-        .iter()
-        .map(|s| {
-            let findings: Vec<_> = s
-                .findings
-                .iter()
-                .map(|f| {
-                    let case = f.witness.as_ref().map(|w| w.case_id.as_str());
-                    (f.rule.as_str(), f.certainty, case)
-                })
-                .collect();
-            format!("{} {:?} {findings:?}", s.stage, s.verdict.state)
-        })
-        .collect()
 }
 
 #[test]

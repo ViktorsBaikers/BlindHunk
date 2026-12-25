@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 mod support;
 
+use support::sh_script as script;
+
 use blindhunk_cli::runtime::runner::{self, Invocation};
 use blindhunk_core::report::{ErrorClass, ExitKind, Report};
 
@@ -48,12 +50,6 @@ fn wait_for(path: &Path) -> String {
         assert!(Instant::now() < end, "{} never written", path.display());
         sleep(Duration::from_millis(20));
     }
-}
-
-fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    support::script(&path, &format!("#!/bin/sh\n{body}\n"));
-    path
 }
 
 fn bh_entries(dir: &Path) -> Vec<String> {

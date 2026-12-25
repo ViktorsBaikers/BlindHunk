@@ -1218,6 +1218,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     fn running(needle: &str) -> Vec<u32> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir("/proc").unwrap().flatten() {

@@ -247,16 +247,20 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use blindhunk_core::report::{
-        CheckStatus, ErrorClass, ExitKind, Observation, State, TrustTier,
-    };
+    #[cfg(target_os = "linux")]
+    use blindhunk_core::report::State;
+    use blindhunk_core::report::{CheckStatus, ErrorClass, ExitKind, Observation, TrustTier};
     use blindhunk_runner::outcome::{Cap, RunObserver, Termination};
     use blindhunk_runner::plan::{Arg, Caps, Input, Plan, PlanKind, RunnerMapping, Tier};
+    #[cfg(target_os = "linux")]
     use serde_json::Value;
 
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::fixture::{self, Fixture, FixtureSource, Source};
-    use crate::runtime::{self, ProbeResult, Runtime, blank, finish};
+    use crate::runtime::{self, blank, finish};
+    #[cfg(target_os = "linux")]
+    use crate::runtime::{ProbeResult, Runtime};
 
     /// Copies how `result` ended onto `obs`. An inconclusive or cancelled ending also sets the status;
     /// after a clean exit the caller counts the tests and `finish`es the observation.
@@ -294,8 +298,10 @@ mod tests {
     }
 
     /// Every cell and probe is refused by a runner that sits on an unsupported platform.
+    #[cfg(target_os = "linux")]
     struct Unsupported;
 
+    #[cfg(target_os = "linux")]
     impl Unsupported {
         fn observe(production: &str, suite: Option<&str>) -> blindhunk_core::report::Observation {
             let mut ctx = runtime::context();
@@ -307,6 +313,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Runtime for Unsupported {
         fn kind(&self) -> blindhunk_core::report::RuntimeKind {
             blindhunk_core::report::RuntimeKind::PythonPytest

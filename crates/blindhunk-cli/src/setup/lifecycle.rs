@@ -3,7 +3,7 @@
 //!
 //! Every write is gated on the region that the net state records, so what the user edited stays.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -18,16 +18,17 @@ use blindhunk_repo::walk;
 use super::block::{self, Located, shown};
 use super::config::{Effective, requested_capabilities};
 use super::guard::{
-    Guarded, ScopeRoot, denied, guard_unpublished, io_failed, refuse_unwritable, scope_guard,
+    Guarded, ScopeRoot, guard_unpublished, io_failed, refuse_too_large, refuse_unwritable,
+    scope_guard,
 };
 use super::install::{
     Action, Files, Host, Plan, Planned, Report, Session, announce, before_plan, conclude,
-    configured, guard_store, in_file, journal_of, kept, pause_before_apply, run_flags, select,
-    settled, with_flags, would_write,
+    configured, guard_store, in_file, journal_of, kept, run_flags, select, settled, with_flags,
+    would_write,
 };
 use super::journal::{
-    BlockChange, Change, Left, Net, apply, is_block, recover_pending, refuse_if_pending,
-    remove_empty_dir, replay, root_of, same_block, store_error,
+    BlockChange, Change, Net, is_block, refuse_if_pending, remove_empty_dir, replay, root_of,
+    same_block, store_error,
 };
 use super::parse::check_would_be;
 use super::paths;
@@ -38,7 +39,7 @@ use crate::render::{cell, shell_word};
 
 mod repair;
 pub(super) use repair::repair_files;
-use repair::stuck;
+use repair::{Applied, stuck};
 
 /// One transaction of the journal with its rows.
 struct Entry {
@@ -64,6 +65,16 @@ pub(super) enum Gate<'e> {
     Edited(String),
 }
 
+const DIFFERS: &str = "the file differs from the one that the journal records";
+
+/// How a note names the block or separate file of `row`.
+fn named(row: &FileRow) -> String {
+    match row.block.as_str() {
+        "" => "the file".to_owned(),
+        block => format!("block `{}`", shown(&format!("{}:{block}", row.adapter))),
+    }
+}
+
 /// Looks for the block `adapter:block` in `bytes` as one of the `expected` regions.
 pub(super) fn region_gate<'e>(
     bytes: &[u8],
@@ -77,10 +88,7 @@ pub(super) fn region_gate<'e>(
         Located::Unverified(why) => Gate::Edited(why),
         Located::Present(found) => {
             let end = found.lines.end;
-            match expected
-                .iter()
-                .find(|region| bytes[..end].ends_with(region))
-            {
+            match expected.iter().find(|region| found.ends(bytes, region)) {
                 Some(&region) => Gate::Ours { region, end },
                 None => Gate::Edited(format!(
                     "block `{}` differs from the one the journal records",
@@ -159,12 +167,7 @@ fn other_scope(action: InstallAction, session: &Session) -> Result<Vec<FileRow>,
         let transactions = view.transactions().map_err(store_error)?;
         // `repair` of each scope has to work while the other one is pending too.
         if action != InstallAction::Repair {
-            let pending: Vec<Txn> = transactions
-                .iter()
-                .filter(|t| t.state == TxnState::Pending)
-                .cloned()
-                .collect();
-            refuse_if_pending(&pending, |txn| view.files(txn), other, from, false, go)?;
+            refuse_if_pending(&transactions, |txn| view.files(txn), other, from, false, go)?;
         }
         let net = replay(&transactions, |txn| view.files(txn)).map_err(store_error)?;
         Ok(net.installed)
@@ -194,14 +197,9 @@ fn read_journal(
         Ok(found.map_or_else(Vec::new, |e| e.rows.clone()))
     };
     if action != InstallAction::Repair {
-        let pending: Vec<Txn> = transactions
-            .iter()
-            .filter(|t| t.state == TxnState::Pending)
-            .cloned()
-            .collect();
         let locked = session.locked.is_some();
         let base = &session.base.path;
-        refuse_if_pending(&pending, rows, session.scope, base, locked, None)?;
+        refuse_if_pending(&transactions, rows, session.scope, base, locked, None)?;
     }
     let net = replay(&transactions, rows).map_err(store_error)?;
     let other = other_scope(action, session)?;
@@ -459,10 +457,10 @@ impl<'a> Plans<'a> {
         })
     }
 
-    fn format(&self, adapter: &str, file: &File) -> Option<(Format, Strategy)> {
-        let targets = self.entry(adapter)?.targets;
-        let target = targets.iter().find(|t| file.at.path.ends_with(t.path))?;
-        Some((target.format, target.strategy))
+    /// The entry of `adapter` and the format of its target that `file` is.
+    fn target_of(&self, adapter: &str, file: &File) -> Option<(&'a AdapterEntry, Format)> {
+        let entry = self.entry(adapter)?;
+        Some((entry, entry.target_at(&file.at.path)?.format))
     }
 
     /// The regions that a file may hold for `row` without being the user's: the recorded one, the
@@ -500,10 +498,7 @@ impl<'a> Plans<'a> {
     /// The block lines, or for a separate file the content, that this build writes for `row`.
     fn written(&self, row: &FileRow, file: &File) -> Option<Vec<u8>> {
         let entry = self.entry(&row.adapter)?;
-        let target = entry
-            .targets
-            .iter()
-            .find(|t| file.at.path.ends_with(t.path))?;
+        let target = entry.target_at(&file.at.path)?;
         if target.strategy == Strategy::SeparateFile {
             let content: String = target.blocks.iter().map(|b| b.body).collect();
             return Some(content.into_bytes());
@@ -516,12 +511,9 @@ impl<'a> Plans<'a> {
 
     /// Takes over `region`, which the file holds, as what the journal records for `row`.
     fn adopt(file: &mut File, row: &FileRow, version: u32, region: Vec<u8>) {
-        let what = match row.block.as_str() {
-            "" => "the file".to_owned(),
-            block => format!("block `{}`", shown(&format!("{}:{block}", row.adapter))),
-        };
         file.notes.push(format!(
-            "{what} holds this already; only the journal is brought up to it"
+            "{} holds this already; only the journal is brought up to it",
+            named(row)
         ));
         file.records.push(FileRow {
             adapter_version: version,
@@ -539,7 +531,7 @@ impl<'a> Plans<'a> {
     /// What becomes of the block or separate file of `row` that the gate refuses for `why`.
     fn refused(&self, file: &mut File, row: &'a FileRow, why: String) {
         let written = self.written(row, file);
-        let format = self.format(&row.adapter, file).map(|(format, _)| format);
+        let format = self.target_of(&row.adapter, file).map(|(_, format)| format);
         let digest = file_digest(file.working());
         // Whether the file holds what this build writes, and whether `update` would take it over.
         let (current, older) = match (&written, format) {
@@ -623,12 +615,9 @@ impl<'a> Plans<'a> {
     }
 
     fn gone(&self, file: &mut File, row: &FileRow) {
-        let what = match row.block.as_str() {
-            "" => "the file".to_owned(),
-            block => format!("block `{}`", shown(&format!("{}:{block}", row.adapter))),
-        };
         file.notes.push(format!(
-            "{what} is not there; `blindhunk install repair{}` creates it again",
+            "{} is not there; `blindhunk install repair{}` creates it again",
+            named(row),
             self.flags
         ));
     }
@@ -638,10 +627,7 @@ impl<'a> Plans<'a> {
         if self.other(row).is_some() {
             return self.release(file, row);
         }
-        let Some(entry) = self.entry(&row.adapter) else {
-            return;
-        };
-        let Some((format, _)) = self.format(&row.adapter, file) else {
+        let Some((entry, format)) = self.target_of(&row.adapter, file) else {
             return;
         };
         if row.block.is_empty() {
@@ -650,8 +636,7 @@ impl<'a> Plans<'a> {
                 return self.gone(file, row);
             };
             if !self.ours(row, &file_digest(&bytes), false) {
-                let why = "the file differs from the one that the journal records";
-                return self.refused(file, row, why.into());
+                return self.refused(file, row, DIFFERS.into());
             }
             file.change(entry.id, row.adapter_version, "", Vec::new());
             file.regions(Some(bytes), None);
@@ -678,10 +663,7 @@ impl<'a> Plans<'a> {
 
     /// Puts `lines`, the region of another version, in place of the recorded block of `row`.
     fn swap(&self, file: &mut File, row: &'a FileRow, lines: &[u8], version: u32, older: bool) {
-        let Some(entry) = self.entry(&row.adapter) else {
-            return;
-        };
-        let Some((format, _)) = self.format(&row.adapter, file) else {
+        let Some((entry, format)) = self.target_of(&row.adapter, file) else {
             return;
         };
         let target = block_lines(lines, format);
@@ -779,7 +761,7 @@ impl<'a> Plans<'a> {
         }
         let block = file.blocks.first().filter(|_| !delete && !file.separate);
         let target = block.and_then(|b| self.entry(b.adapter));
-        let target = target.and_then(|e| e.targets.iter().find(|t| file.at.path.ends_with(t.path)));
+        let target = target.and_then(|e| e.target_at(&file.at.path));
         if let Some(target) = target
             && let Err(error) = check_would_be(file.working(), target.format)
         {
@@ -794,12 +776,7 @@ impl<'a> Plans<'a> {
         let mut intended = file.before.clone();
         if !file.blocks.is_empty() {
             let bytes = file.bytes.filter(|_| !delete);
-            if let Some(bytes) = &bytes
-                && u64::try_from(bytes.len()).map_or(true, |len| len > walk::MAX_FILE_BYTES)
-            {
-                let why = "would be larger than 16 MiB, so it could not be read again";
-                return Err(denied(&file.at.path, why));
-            }
+            refuse_too_large(&file.at.path, bytes.as_deref())?;
             refuse_unwritable(&file.at)?;
             intended = bytes.as_deref().map(file_digest);
             let has = |prev: bool, new: bool| {
@@ -818,17 +795,12 @@ impl<'a> Plans<'a> {
             self.trusts |= file.blocks.iter().any(|b| {
                 b.new_region.is_some()
                     && self.entry(b.adapter).is_some_and(|e| {
-                        let trusted =
-                            |t: &Target| !t.trust_files.is_empty() || !t.trust_keys.is_empty();
                         e.targets
                             .iter()
-                            .any(|t| file.at.path.ends_with(t.path) && trusted(t))
+                            .any(|t| file.at.path.ends_with(t.path) && t.needs_trust())
                     })
             });
-            let (mode, dir_mode) = match self.session.scope {
-                Scope::Project => (0o644, 0o755),
-                Scope::User => (0o600, 0o700),
-            };
+            let (mode, dir_mode) = self.session.scope.modes();
             // A file that was deleted comes back with the mode it had.
             let recorded = net.committed.iter().rev().find(|r| r.path == name);
             self.changes.push(Change {
@@ -922,7 +894,7 @@ impl<'a> Plans<'a> {
                     .copied()
                     .filter(|r| r.adapter == entry.id && r.path == name)
                     .collect();
-                let target = entry.targets.iter().find(|t| path.ends_with(t.path));
+                let target = entry.target_at(&path);
                 match target {
                     Some(t) if t.strategy == Strategy::SeparateFile => {
                         self.update_whole(&mut file, entry, t, own.first().copied());
@@ -1018,8 +990,7 @@ impl<'a> Plans<'a> {
                 } else if self.ours(row, &digest, true) {
                     Self::write_whole(file, entry.id, entry.version, content);
                 } else {
-                    file.kept =
-                        Some("the file differs from the one that the journal records".into());
+                    file.kept = Some(DIFFERS.into());
                 }
             }
             (None, Some(bytes)) => {
@@ -1208,10 +1179,7 @@ impl<'a> Plans<'a> {
     fn revert_row(&mut self, file: &mut File, row: &'a FileRow) {
         let mut installed = self.journal.net.installed.iter();
         let now = installed.find(|r| same_block(r, row));
-        let Some(entry) = self.entry(&row.adapter) else {
-            return;
-        };
-        let Some((format, _)) = self.format(&row.adapter, file) else {
+        let Some((entry, format)) = self.target_of(&row.adapter, file) else {
             return;
         };
         file.separate |= row.block.is_empty();
@@ -1235,8 +1203,7 @@ impl<'a> Plans<'a> {
                         Self::adopt(file, now, version, prev.clone());
                     }
                 } else if !self.ours(now, &file_digest(bytes), false) {
-                    let why = "the file differs from the one that the journal records";
-                    self.refused(file, now, why.into());
+                    self.refused(file, now, DIFFERS.into());
                 } else {
                     Self::write_whole(file, entry.id, version, prev.clone());
                 }
@@ -1372,6 +1339,10 @@ fn as_applied<'p>(files: impl Iterator<Item = &'p Planned>) -> String {
     text
 }
 
+fn trust(trusts: bool) -> &'static str {
+    if trusts { "expected" } else { "none" }
+}
+
 /// The note of how many files a plan processes and keeps, when it keeps one.
 fn count(actions: &[Planned]) -> Option<String> {
     let held = actions.iter().filter(|a| a.user_modified).count();
@@ -1429,7 +1400,6 @@ fn run(
     // The notes before the count are still true after the apply.
     let lasting = notes.len();
     notes.extend(count(&plans.actions));
-    let trust = |trusts| if trusts { "expected" } else { "none" };
     let mut plan = Plan {
         hosts,
         scope: session.scope,
@@ -1457,109 +1427,22 @@ fn run(
     // A journal that `--yes` would change is something to apply although no file changes.
     let nothing = !writes && plans.records.is_empty() && pending.is_empty();
     announce(args, out, err, &before, named, writes, nothing)?;
-    let mut txn_id = None;
-    let mut aborted = Vec::new();
     let mut faults = std::mem::take(&mut plans.stuck);
-    let mut stays = Vec::new();
-    // What the text says after the apply beyond its transactions.
-    let mut after_apply = String::new();
-    // What the pending files were put back to, without what is created afterwards.
-    let mut put_back = Vec::new();
-    // The error of the journal or of the write that ended the apply half-way.
-    let mut broken = None;
-    if let Some((store, _lock)) = &session.locked {
-        pause_before_apply();
-        let db = store.setup(session.journal()).map_err(store_error)?;
-        // The files are put back first, then the transaction is marked aborted.
-        faults.clear();
-        let mut repaired = false;
-        let mut reverts = std::mem::take(&mut plans.reverts);
-        for txn in &pending {
-            if broken.is_some() {
-                break;
-            }
-            let mut stuck = false;
-            for (root, rows) in &txn.parts {
-                let Some(root) = root else { continue };
-                for (path, fault) in recover_pending(root, rows) {
-                    if fault.left == Left::Removed {
-                        continue;
-                    }
-                    stuck |= fault.left == Left::Stuck;
-                    // Also one that was edited after the preview read it.
-                    let edited = fault.left == Left::Edited;
-                    let now = plans.open(root, &path, None).ok().map(|file| file.before);
-                    let path = cell(&path);
-                    for action in reverts.iter_mut().filter(|a| a.path == path) {
-                        // A fault can come after the write: then the file holds what was meant.
-                        let written = now.as_ref().is_some_and(|n| *n == action.intended_digest);
-                        if written && !edited {
-                            continue;
-                        }
-                        action.user_modified |= edited;
-                        if edited || now.is_some() {
-                            action.unread = now.is_none();
-                            action.current_digest = now.clone().flatten();
-                        }
-                        action.action = Action::None;
-                        action.intended_digest.clone_from(&action.current_digest);
-                        action.note = Some(fault.error.message.clone());
-                    }
-                    if !edited {
-                        faults.push(*fault.error);
-                    }
-                }
-            }
-            if stuck {
-                stays.push(cell(&txn.id));
-            } else if let Err(error) = db.abort(&txn.id) {
-                broken = Some(store_error(error));
-            } else {
-                aborted.push(cell(&txn.id));
-                repaired |= txn.parts.iter().any(|(root, _)| root.is_some());
-            }
-        }
-        // Planned again from what the files hold now, and reported so.
-        if action == InstallAction::Repair {
-            plans.unpublished.clear();
-            plans.actions = reverts;
-            put_back.clone_from(&plans.actions);
-            plans.trusts = false;
-            if stays.is_empty() && broken.is_none() {
-                plans.missing(&pending, &HashMap::new());
-            }
-            faults.append(&mut plans.stuck);
-            let done = std::mem::replace(&mut plan.actions, std::mem::take(&mut plans.actions));
-            let what = |a: &Planned| (a.path.clone(), a.action, a.intended_digest.clone());
-            // While a file is stuck this is all that says what was written.
-            let written = |a: &&Planned| a.action != Action::None;
-            let differs = !done.iter().map(what).eq(plan.actions.iter().map(what));
-            if !stays.is_empty() {
-                after_apply = as_applied(plan.actions.iter().filter(written));
-            } else if differs {
-                after_apply = as_applied(plan.actions.iter());
-            }
-            plan.changes = std::mem::take(&mut plans.changes);
-            plan.host_trust_prompt = trust(plans.trusts);
-            plan.notes.truncate(lasting);
-            plan.notes.extend(count(&plan.actions));
-        }
-        let writes = !plan.changes.is_empty() || !plans.records.is_empty();
-        if broken.is_none() && stays.is_empty() && (writes || repaired) {
-            let records = &plans.records;
-            let of = rollback_of.as_deref();
-            match apply(&db, session.scope, &plan.changes, records, kind, of) {
-                Ok(txn) => {
-                    for note in prune(&session.base, &journal.net, &plan.changes) {
-                        let _ = writeln!(after_apply, "note: {note}");
-                        plan.notes.push(note);
-                    }
-                    txn_id = Some(txn);
-                }
-                Err(error) => broken = Some(error),
-            }
-        }
-    }
+    let Applied {
+        txn_id,
+        aborted,
+        stays,
+        mut after_apply,
+        put_back,
+        broken,
+    } = plans.apply_locked(
+        &mut plan,
+        &pending,
+        kind,
+        rollback_of.as_deref(),
+        lasting,
+        &mut faults,
+    )?;
     // The pending files stay as they were put back, so that is told beside the error.
     if broken.is_some() {
         plan.actions = put_back;

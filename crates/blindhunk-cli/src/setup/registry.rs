@@ -3,6 +3,7 @@
 use blindhunk_repo::classify::Pattern;
 use serde::Serialize;
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Support {
@@ -49,6 +50,14 @@ impl Scope {
             Self::User => "user",
         }
     }
+
+    /// The modes of a file and of a directory that an install of this scope creates.
+    pub fn modes(self) -> (u32, u32) {
+        match self {
+            Self::Project => (0o644, 0o755),
+            Self::User => (0o600, 0o700),
+        }
+    }
 }
 
 /// The body of one block; for a separate file, the whole content.
@@ -69,6 +78,13 @@ pub struct Target {
     pub trust_keys: &'static [&'static str],
 }
 
+impl Target {
+    /// Whether the host asks its user to trust what is written there.
+    pub fn needs_trust(&self) -> bool {
+        !self.trust_files.is_empty() || !self.trust_keys.is_empty()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AdapterEntry {
     pub id: &'static str,
@@ -81,6 +97,13 @@ pub struct AdapterEntry {
     pub targets: &'static [Target],
     pub hook_events: &'static [&'static str],
     pub capabilities: &'static [Capability],
+}
+
+impl AdapterEntry {
+    /// The target whose path `path` ends with.
+    pub fn target_at(&self, path: &Path) -> Option<&'static Target> {
+        self.targets.iter().find(|t| path.ends_with(t.path))
+    }
 }
 
 const AGENTS_MD: &[Target] = &[agents_target(&[Block {

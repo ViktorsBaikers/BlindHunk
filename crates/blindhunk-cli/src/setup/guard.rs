@@ -10,6 +10,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use blindhunk_repo::walk;
+
 use super::registry;
 use crate::cli::{CliError, ErrorCode};
 use crate::render::cell;
@@ -153,6 +155,16 @@ pub(super) fn denied(path: &Path, why: &str) -> CliError {
         ErrorCode::IoError,
         format!("`{}` {why}", cell(&path.display().to_string())),
     )
+}
+
+/// Refuses to write `bytes`, which would be more than [`walk::read_bytes`] takes.
+pub(super) fn refuse_too_large(path: &Path, bytes: Option<&[u8]>) -> Result<(), CliError> {
+    let over = |b: &[u8]| u64::try_from(b.len()).map_or(true, |len| len > walk::MAX_FILE_BYTES);
+    if bytes.is_some_and(over) {
+        let why = "would be larger than 16 MiB, so it could not be read again";
+        return Err(denied(path, why));
+    }
+    Ok(())
 }
 
 /// The real directories above `rel` below the canonical `root`, how many of the last ones are

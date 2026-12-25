@@ -182,7 +182,8 @@ fn undo(
         let format = block_format(&row.adapter, rel)
             .ok_or_else(|| "it was edited, and it holds no managed blocks".to_owned())?;
         let found = block::locate(&bytes, format, &row.adapter, &row.block);
-        let ends_with = |region: &[u8]| matches!(&found, Located::Present(at) if bytes[..at.lines.end].ends_with(region));
+        let ends_with =
+            |region: &[u8]| matches!(&found, Located::Present(at) if at.ends(&bytes, region));
         bytes = match (&row.prev_region, &row.new_region) {
             (None, Some(new)) => {
                 if found == Located::Absent {

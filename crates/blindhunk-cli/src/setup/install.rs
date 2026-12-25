@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use blindhunk_repo::identity::file_digest;
 use blindhunk_repo::store::readonly::ReadOnlyStore;
-use blindhunk_repo::store::setup::{FileRow, InstallLock, SetupScope, Txn, TxnKind, TxnState};
+use blindhunk_repo::store::setup::{FileRow, InstallLock, SetupScope, Txn, TxnKind};
 use blindhunk_repo::store::{Location, Store, StoreError};
 use blindhunk_repo::walk;
 use serde::Serialize;
@@ -21,7 +21,7 @@ use super::approval::{self, RepoState, show, show_aside};
 use super::block::{self, Located, shown};
 use super::config::{Effective, requested_capabilities};
 use super::guard::{
-    Guarded, Refusal, ScopeRoot, denied, guard_target, io_failed, refuse_unwritable,
+    Guarded, Refusal, ScopeRoot, guard_target, io_failed, refuse_too_large, refuse_unwritable,
 };
 use super::journal::{
     BlockChange, Change, apply, refuse_if_pending, repair_flag, replay, store_error,
@@ -463,10 +463,7 @@ fn targets(
             }
         }
     }
-    let (mode, dir_mode) = match scope {
-        Scope::Project => (0o644, 0o755),
-        Scope::User => (0o600, 0o700),
-    };
+    let (mode, dir_mode) = scope.modes();
     let mut actions = Vec::new();
     let mut changes = Vec::new();
     for (rel, owners) in files {
@@ -482,13 +479,7 @@ fn targets(
         } else {
             managed(written, flags, &at, &owners, current.as_ref())?
         };
-        let too_large = outcome.bytes.as_ref().is_some_and(|bytes| {
-            u64::try_from(bytes.len()).map_or(true, |len| len > walk::MAX_FILE_BYTES)
-        });
-        if too_large {
-            let why = "would be larger than 16 MiB, so it could not be read again";
-            return Err(denied(&at.path, why).into());
-        }
+        refuse_too_large(&at.path, outcome.bytes.as_deref())?;
         if outcome.bytes.is_some() {
             refuse_unwritable(&at)?;
         }
@@ -601,7 +592,7 @@ pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Resu
     let trusts = hosts
         .iter()
         .flat_map(|e| e.targets)
-        .any(|t| !t.trust_files.is_empty() || !t.trust_keys.is_empty());
+        .any(Target::needs_trust);
     Ok(Plan {
         hosts: hosts
             .iter()
@@ -728,12 +719,7 @@ fn refuse_pending_else_written(
     locked: bool,
 ) -> Result<Written, CliError> {
     let transactions = transactions.map_err(store_error)?;
-    let pending: Vec<Txn> = transactions
-        .iter()
-        .filter(|t| t.state == TxnState::Pending)
-        .cloned()
-        .collect();
-    refuse_if_pending(&pending, &files, scope, root, locked, None)?;
+    refuse_if_pending(&transactions, &files, scope, root, locked, None)?;
     let net = replay(&transactions, files).map_err(store_error)?;
     Ok(written(&net.committed, &net.installed))
 }
@@ -998,10 +984,7 @@ pub(super) fn before_plan<H, C, J>(
     let cwd = std::env::current_dir().map_err(|e| io_failed("read", Path::new("."), &e))?;
     let root = paths::repo_root(&cwd).map_err(|e| paths::git_failed(&e))?;
     paths::refuse_unsure_root(&root)?;
-    let scope = match args.scope {
-        ScopeArg::Project => Scope::Project,
-        ScopeArg::User => Scope::User,
-    };
+    let scope = scope_of(args);
     let hosts = hosts(scope)?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let base = paths::scope_root(scope, &root, home.as_deref())

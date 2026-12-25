@@ -52,6 +52,9 @@ pub struct PurgeRoot {
     pub bytes: u64,
 }
 
+/// The `reason` of an emptied database with a log beside it: what the log holds cannot be read.
+pub const LOG_BESIDE_EMPTIED: &str = "log_beside_emptied_database";
+
 /// A scope whose setup database holds a pending install, or could not be read to tell.
 #[derive(Debug, Serialize)]
 pub struct PendingScope {
@@ -63,9 +66,6 @@ pub struct PendingScope {
     /// Why the database was not read; absent when it holds a pending transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
-    /// A log lies beside an emptied database: what it holds cannot be read.
-    #[serde(skip)]
-    pub lost_log: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -214,9 +214,8 @@ fn pending_in(
     root_id: Option<&str>,
 ) -> Option<PendingScope> {
     // What cannot be examined here is named by the read.
-    let lost = lost_log(&view.path).unwrap_or(false);
-    let reason = if lost {
-        None
+    let reason = if lost_log(&view.path).unwrap_or(false) {
+        Some(LOG_BESIDE_EMPTIED)
     } else {
         match read.db(&view.path, SetupView::latest(), has_pending) {
             DbState::Absent | DbState::Open(false) => return None,
@@ -230,7 +229,6 @@ fn pending_in(
         root_id: root_id.map(str::to_owned),
         database: view.path.to_string_lossy().into_owned(),
         reason,
-        lost_log: lost,
     })
 }
 
@@ -1049,8 +1047,7 @@ mod tests {
             for scope in [PurgeScope::Root(ROOT), PurgeScope::All] {
                 let plan = plan(&w.at, scope).unwrap();
                 assert_eq!(plan.pending.len(), 1, "{:?}", plan.pending);
-                assert_eq!(plan.pending[0].reason, None);
-                assert!(plan.pending[0].lost_log);
+                assert_eq!(plan.pending[0].reason, Some(LOG_BESIDE_EMPTIED));
                 let before = w.bytes();
                 // `install repair` refuses this state too: the way out is to keep the log.
                 let out = "move the `-wal` beside it aside and keep it";

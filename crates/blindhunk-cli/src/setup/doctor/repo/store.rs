@@ -11,10 +11,9 @@ use blindhunk_repo::store::readonly::{DbState, ReadOnlyStore};
 use blindhunk_repo::store::setup::SETUP_MIGRATIONS;
 use blindhunk_repo::store::{Location, StoreError};
 
-use super::{
-    MAX_PATH, MAX_TEXT, SET_HOME, access, bounded, gone, readable, rerun, shown_path, unknown,
-};
+use super::{MAX_PATH, MAX_TEXT, SET_HOME, access, gone, readable, rerun, shown_path, unknown};
 use crate::cli::{CliError, ErrorCode};
+use crate::render::clipped;
 use crate::setup::journal::repair_command;
 use crate::setup::registry::Scope;
 
@@ -43,7 +42,7 @@ fn recovery(db: &Path) -> String {
             let id = dir.file_name().unwrap_or_default().to_string_lossy();
             let step = format!(
                 "in the directory of {}, run `blindhunk snapshot --capture-task-start` if it is a git work tree, else the command that was interrupted there; only if that fails, ",
-                bounded(&id, MAX_TEXT)
+                clipped(&id, MAX_TEXT)
             );
             (step, "its run history and task starts")
         }
@@ -58,7 +57,7 @@ fn recovery(db: &Path) -> String {
             let step = if id == "user" {
                 "run `blindhunk install repair --scope user --yes`, which also ends an unfinished install and creates deleted blocks again; only if that fails, ".to_owned()
             } else {
-                let id = bounded(&id, MAX_TEXT);
+                let id = clipped(&id, MAX_TEXT);
                 format!(
                     "in the directory of {id}, run `blindhunk install repair --yes`, which also ends an unfinished install and creates deleted blocks again; only if that fails, "
                 )
@@ -267,7 +266,7 @@ fn unexaminable(path: &Path, detail: Option<String>) -> Item {
 pub(super) fn permissions(location: &Result<Location, StoreError>) -> Item {
     let location = match location {
         Ok(location) => location,
-        Err(e) => return unknown("store", bounded(&e.to_string(), MAX_PATH), SET_HOME),
+        Err(e) => return unknown("store", clipped(&e.to_string(), MAX_PATH), SET_HOME),
     };
     let store = match ReadOnlyStore::open(location) {
         Ok(store) => store,
@@ -275,7 +274,7 @@ pub(super) fn permissions(location: &Result<Location, StoreError>) -> Item {
             let (dir, remedy) = unopened(location);
             return Item {
                 remedy: Some(remedy),
-                ..unexaminable(dir, Some(bounded(&e.to_string(), MAX_PATH)))
+                ..unexaminable(dir, Some(clipped(&e.to_string(), MAX_PATH)))
             };
         }
     };
@@ -291,7 +290,7 @@ pub(super) fn permissions(location: &Result<Location, StoreError>) -> Item {
                 ..unexaminable(&named, None)
             };
         }
-        let path = bounded(&unmarked.path, MAX_PATH);
+        let path = clipped(&unmarked.path, MAX_PATH);
         // The directory may hold databases.
         let mut what = format!(
             "close other blindhunk processes, then fix BLINDHUNK_HOME or move {path} aside"
@@ -318,7 +317,7 @@ pub(super) fn permissions(location: &Result<Location, StoreError>) -> Item {
     }
     let entries = store.entries();
     if let Some((path, e)) = entries.unread.first() {
-        return unexaminable(path, Some(bounded(&e.to_string(), MAX_PATH)));
+        return unexaminable(path, Some(clipped(&e.to_string(), MAX_PATH)));
     }
     let loose = entries.files.iter().find_map(|file| {
         let private = if file.dir { 0o700 } else { 0o600 };

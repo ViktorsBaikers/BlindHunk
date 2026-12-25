@@ -1,21 +1,29 @@
-//! What `install repair` plans: the files of the pending transactions, then what is missing.
+//! What `install repair` plans, the files of the pending transactions and then what is missing,
+//! and the apply under the lock, which every action of the lifecycle goes through.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::rc::Rc;
 
 use blindhunk_repo::identity::file_digest;
-use blindhunk_repo::store::setup::{FileRow, TxnState};
+use blindhunk_repo::store::setup::{FileRow, TxnKind, TxnState};
 use serde_json::json;
 
-use super::{File, Gate, Plans, before_plan, paths, read_journal, region_gate};
+use super::{
+    DIFFERS, File, Gate, Plans, as_applied, before_plan, count, paths, prune, read_journal,
+    region_gate, trust,
+};
 use crate::cli::{CliError, ErrorCode, InstallAction, InstallArgs};
 use crate::render::cell;
 use crate::setup::block::shown;
 use crate::setup::guard::{ScopeRoot, io_failed};
-use crate::setup::install::{Action, Planned, with_flags};
-use crate::setup::journal::{Left, by_file, by_root, is_block, plan_revert, root_of, unpublished};
+use crate::setup::install::{Action, Plan, Planned, pause_before_apply, with_flags};
+use crate::setup::journal::{
+    Left, apply, by_file, by_root, is_block, plan_revert, recover_pending, root_of, store_error,
+    unpublished,
+};
 use crate::setup::registry::{self, Scope};
 
 /// A transaction that `repair` finds pending.
@@ -25,7 +33,140 @@ pub(super) struct Pending {
     pub(super) parts: Vec<(Option<Rc<ScopeRoot>>, Vec<FileRow>)>,
 }
 
+/// What the apply under the lock did.
+#[derive(Default)]
+pub(super) struct Applied {
+    pub(super) txn_id: Option<String>,
+    pub(super) aborted: Vec<String>,
+    /// The pending transactions that stay so.
+    pub(super) stays: Vec<String>,
+    /// What the text says after the apply beyond its transactions.
+    pub(super) after_apply: String,
+    /// What the pending files were put back to, without what is created afterwards.
+    pub(super) put_back: Vec<Planned>,
+    /// The error of the journal or of the write that ended the apply half-way.
+    pub(super) broken: Option<CliError>,
+}
+
 impl<'a> Plans<'a> {
+    /// Applies `plan` under the install lock, without which it does nothing: the files of the
+    /// `pending` transactions are put back, those are marked aborted, `repair` plans again and
+    /// then writes. `faults` become what stays stuck; `lasting` counts the notes of the plan that
+    /// stay true.
+    pub(super) fn apply_locked(
+        &mut self,
+        plan: &mut Plan,
+        pending: &[Pending],
+        kind: TxnKind,
+        rollback_of: Option<&str>,
+        lasting: usize,
+        faults: &mut Vec<CliError>,
+    ) -> Result<Applied, CliError> {
+        let session = self.session;
+        let mut done = Applied::default();
+        let Some((store, _lock)) = &session.locked else {
+            return Ok(done);
+        };
+        pause_before_apply();
+        let db = store.setup(session.journal()).map_err(store_error)?;
+        // The files are put back first, then the transaction is marked aborted.
+        faults.clear();
+        let mut repaired = false;
+        let mut reverts = std::mem::take(&mut self.reverts);
+        for txn in pending {
+            if done.broken.is_some() {
+                break;
+            }
+            let mut stuck = false;
+            for (root, rows) in &txn.parts {
+                let Some(root) = root else { continue };
+                for (path, fault) in recover_pending(root, rows) {
+                    if fault.left == Left::Removed {
+                        continue;
+                    }
+                    stuck |= fault.left == Left::Stuck;
+                    // Also one that was edited after the preview read it.
+                    let edited = fault.left == Left::Edited;
+                    let now = self.open(root, &path, None).ok().map(|file| file.before);
+                    let path = cell(&path);
+                    for action in reverts.iter_mut().filter(|a| a.path == path) {
+                        // A fault can come after the write: then the file holds what was meant.
+                        let written = now.as_ref().is_some_and(|n| *n == action.intended_digest);
+                        if written && !edited {
+                            continue;
+                        }
+                        action.user_modified |= edited;
+                        if edited || now.is_some() {
+                            action.unread = now.is_none();
+                            action.current_digest = now.clone().flatten();
+                        }
+                        action.action = Action::None;
+                        action.intended_digest.clone_from(&action.current_digest);
+                        action.note = Some(fault.error.message.clone());
+                    }
+                    if !edited {
+                        faults.push(*fault.error);
+                    }
+                }
+            }
+            if stuck {
+                done.stays.push(cell(&txn.id));
+            } else if let Err(error) = db.abort(&txn.id) {
+                done.broken = Some(store_error(error));
+            } else {
+                done.aborted.push(cell(&txn.id));
+                repaired |= txn.parts.iter().any(|(root, _)| root.is_some());
+            }
+        }
+        // Planned again from what the files hold now, and reported so.
+        if self.command == InstallAction::Repair {
+            self.unpublished.clear();
+            self.actions = reverts;
+            done.put_back.clone_from(&self.actions);
+            self.trusts = false;
+            if done.stays.is_empty() && done.broken.is_none() {
+                self.missing(pending, &HashMap::new());
+            }
+            faults.append(&mut self.stuck);
+            let before = std::mem::replace(&mut plan.actions, std::mem::take(&mut self.actions));
+            let what = |a: &Planned| (a.path.clone(), a.action, a.intended_digest.clone());
+            // While a file is stuck this is all that says what was written.
+            let written = |a: &&Planned| a.action != Action::None;
+            let differs = !before.iter().map(what).eq(plan.actions.iter().map(what));
+            if !done.stays.is_empty() {
+                done.after_apply = as_applied(plan.actions.iter().filter(written));
+            } else if differs {
+                done.after_apply = as_applied(plan.actions.iter());
+            }
+            plan.changes = std::mem::take(&mut self.changes);
+            plan.host_trust_prompt = trust(self.trusts);
+            plan.notes.truncate(lasting);
+            plan.notes.extend(count(&plan.actions));
+        }
+        let writes = !plan.changes.is_empty() || !self.records.is_empty();
+        if done.broken.is_none() && done.stays.is_empty() && (writes || repaired) {
+            let records = &self.records;
+            match apply(
+                &db,
+                session.scope,
+                &plan.changes,
+                records,
+                kind,
+                rollback_of,
+            ) {
+                Ok(txn) => {
+                    for note in prune(&session.base, &self.journal.net, &plan.changes) {
+                        let _ = writeln!(done.after_apply, "note: {note}");
+                        plan.notes.push(note);
+                    }
+                    done.txn_id = Some(txn);
+                }
+                Err(error) => done.broken = Some(error),
+            }
+        }
+        Ok(done)
+    }
+
     /// What `repair` does to the files of the pending transactions, without doing it: the content
     /// that each file gets goes into `planned`.
     fn pending(
@@ -229,10 +370,7 @@ impl<'a> Plans<'a> {
     }
 
     fn recreate_row(&self, file: &mut File, row: &'a FileRow) {
-        let Some(entry) = self.entry(&row.adapter) else {
-            return;
-        };
-        let Some((format, _)) = self.format(&row.adapter, file) else {
+        let Some((entry, format)) = self.target_of(&row.adapter, file) else {
             return;
         };
         let Some(region) = row.new_region.as_deref() else {
@@ -243,8 +381,7 @@ impl<'a> Plans<'a> {
             match &file.bytes {
                 None => Self::write_whole(file, entry.id, row.adapter_version, region.to_vec()),
                 Some(bytes) if !self.ours(row, &file_digest(bytes), true) => {
-                    let why = "the file differs from the one that the journal records";
-                    self.refused(file, row, why.into());
+                    self.refused(file, row, DIFFERS.into());
                 }
                 Some(_) => {}
             }

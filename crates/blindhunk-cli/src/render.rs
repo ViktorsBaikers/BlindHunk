@@ -69,6 +69,15 @@ pub fn cell(s: &str) -> String {
     escape(s).replace('\n', "\\u{a}")
 }
 
+/// `text` cut to `max` characters and escaped to one line.
+pub(crate) fn clipped(text: &str, max: usize) -> String {
+    let mut out = cell(&text.chars().take(max).collect::<String>());
+    if text.chars().nth(max).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Writes `body` to `out`, treating a closed pipe as delivered.
 pub fn write_report(out: &mut dyn Write, body: &str, what: &str, code: u8) -> Result<u8, CliError> {
     match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {

@@ -458,8 +458,8 @@ impl CliError {
         }
     }
 
-    /// One JSON object, or one plain line plus the remedy.
-    pub fn print(&self, json: bool, err: &mut dyn Write) {
+    /// The remedy as it is printed, naming the command of this run.
+    pub(crate) fn resolved_remedy(&self) -> String {
         let flags = self.flags.as_ref().map_or("", |f| f.as_str());
         let run = quoted_command(self.command, flags);
         let mut remedy = match (self.pending, self.remedy) {
@@ -473,6 +473,12 @@ impl CliError {
         if self.command == Some("prepare") {
             remedy = crate::prepare::as_called(&remedy);
         }
+        remedy
+    }
+
+    /// One JSON object, or one plain line plus the remedy.
+    pub fn print(&self, json: bool, err: &mut dyn Write) {
+        let remedy = self.resolved_remedy();
         let _ = if json {
             let body = json!({"error": {
                 "code": self.code.as_str(),

@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 mod support;
 
+use support::{copy_tree, sh_script as script};
+
 use blindhunk_cli::fixture::{self, Fixture, FixtureSource, Source};
 use blindhunk_cli::runtime::runner::{self, Invocation};
 use blindhunk_cli::runtime::{self, Runtime, python::Python, typescript::Typescript};
@@ -21,12 +23,6 @@ const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 const WALL: Duration = Duration::from_secs(60);
 const PY_HEAD: &str = "for a in \"$@\"; do [ \"$a\" = -c ] && { echo 9.2.0; exit 0; }; done\n";
 const NODE_HEAD: &str = "[ \"$1\" = --version ] && { echo v26.15.1; exit 0; }\n";
-
-fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    support::script(&path, &format!("#!/bin/sh\n{body}\n"));
-    path
-}
 
 /// A vitest package directory whose `vitest.mjs` is `body`; `out` is the report path.
 fn fake_vitest(dir: &Path, body: &str) -> PathBuf {
@@ -366,19 +362,6 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
             files(&entry.path(), out);
         } else if entry.file_type().unwrap().is_file() {
             out.push(entry.path());
-        }
-    }
-}
-
-fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
         }
     }
 }

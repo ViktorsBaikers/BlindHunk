@@ -18,10 +18,13 @@ use std::process::Output;
 use blindhunk_cli::setup::block::{insert, render};
 use blindhunk_cli::setup::registry::{self, Format};
 use blindhunk_repo::identity::{file_digest, root_id};
+use blindhunk_repo::store::Store;
 use blindhunk_repo::store::setup::{FileRow, SetupScope, TxnKind};
-use blindhunk_repo::store::{Location, Store};
 use serde_json::{Value, json};
-use setup_support::{Env, command, copy_fixture, doctor_mixed, git, manifest, repo_root, run};
+use setup_support::{
+    Env, base, command, copy_fixture, counts, doctor_mixed, domain, git, item, items, location,
+    manifest, pairs, repo_root, run,
+};
 
 const SETTINGS: &str = ".fixturehost/settings.toml";
 const TRUST: &str = ".fixturehost/trust.json";
@@ -73,46 +76,6 @@ fn text(env: &Env, cwd: &Path) -> (String, String) {
     (text, last)
 }
 
-fn domain<'a>(report: &'a Value, name: &str) -> &'a Value {
-    report["domains"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["name"] == name)
-        .unwrap()
-}
-
-fn items(report: &Value, name: &str) -> Vec<(String, String)> {
-    let text = |v: &Value| v.as_str().unwrap().to_owned();
-    domain(report, name)["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| (text(&i["id"]), text(&i["status"])))
-        .collect()
-}
-
-fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
-    all.iter()
-        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
-        .collect()
-}
-
-fn item<'a>(report: &'a Value, name: &str, id: &str) -> &'a Value {
-    domain(report, name)["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["id"] == id)
-        .unwrap_or_else(|| panic!("no `{id}` in {name}: {}", domain(report, name)))
-}
-
-fn counts(report: &Value, name: &str) -> (u64, u64, u64) {
-    let d = domain(report, name);
-    let n = |field: &str| d[field].as_u64().unwrap();
-    (n("numerator"), n("denominator"), n("unknown"))
-}
-
 /// Asserts status, `determined`, reason and remedy of one item.
 fn expect(
     report: &Value,
@@ -144,17 +107,6 @@ fn expect(
 fn write(path: &Path, content: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, content).unwrap();
-}
-
-fn location(env: &Env) -> Location {
-    Location {
-        data: env.blindhunk_home.join("data"),
-        cache: env.blindhunk_home.join("cache"),
-    }
-}
-
-fn base(env: &Env) -> PathBuf {
-    env.root.path().canonicalize().unwrap()
 }
 
 fn project_id(repo: &Path) -> String {
@@ -420,7 +372,10 @@ fn discovery_opens_only_probe_paths() {
         .collect();
 
     // Nothing is installed, so the trust state is not asked. `blindhunk.json` is not there.
+    #[cfg(target_os = "linux")]
     let (first, log) = recorded(&env, &repo);
+    #[cfg(not(target_os = "linux"))]
+    let (_, log) = recorded(&env, &repo);
     assert_eq!(log, below(&[CODEX, SETTINGS, SEPARATE]));
     assert!(log.is_subset(&probes), "{log:?}");
     #[cfg(target_os = "linux")]
@@ -436,6 +391,7 @@ fn discovery_opens_only_probe_paths() {
     let (_, log) = recorded(&env, &repo);
     assert_eq!(log, below(&[CODEX, SETTINGS, SEPARATE, TRUST]));
     assert!(log.is_subset(&probes), "{log:?}");
+    #[cfg(target_os = "linux")]
     let only = below(&[".codex", CODEX, ".fixturehost", SETTINGS, TRUST]);
     #[cfg(target_os = "linux")]
     assert_eq!(opened(&env.home, || drop(report(&env, &repo))), only);

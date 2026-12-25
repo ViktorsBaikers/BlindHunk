@@ -17,17 +17,14 @@ use std::time::{Duration, Instant};
 
 mod support;
 
+#[cfg(feature = "test-hooks")]
+use support::survivors;
+use support::{root, wait_for};
+
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 const DEMO: [&str; 4] = ["demo", "--runtime", "python", "--json"];
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
-}
 
 struct Sandbox {
     _dir: tempfile::TempDir,
@@ -190,37 +187,10 @@ fn sleeper(dir: &Path) -> (PathBuf, PathBuf) {
     (script(&dir.join("python"), &body), pids)
 }
 
-fn wait_for(path: &Path) -> String {
-    let end = Instant::now() + Duration::from_secs(60);
-    loop {
-        match fs::read_to_string(path) {
-            Ok(text) if text.ends_with('\n') => return text,
-            _ => assert!(Instant::now() < end, "{} never written", path.display()),
-        }
-        sleep(Duration::from_millis(20));
-    }
-}
-
 fn alive(pid: &str) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     let state = stat.rsplit(')').next().unwrap_or_default().trim_start();
     !state.is_empty() && !state.starts_with('Z')
-}
-
-/// Live processes whose working directory or command line names `dir`.
-fn survivors(dir: &Path) -> Vec<String> {
-    let needle = dir.display().to_string();
-    fs::read_dir("/proc")
-        .unwrap()
-        .filter_map(|e| {
-            let proc = e.ok()?.path();
-            let pid = proc.file_name()?.to_str()?.parse::<u32>().ok()?;
-            let cmdline =
-                String::from_utf8_lossy(&fs::read(proc.join("cmdline")).ok()?).replace('\0', " ");
-            let cwd = fs::read_link(proc.join("cwd")).unwrap_or_default();
-            (cwd.starts_with(dir) || cmdline.contains(&needle)).then(|| format!("{pid} {cmdline}"))
-        })
-        .collect()
 }
 
 /// The `bh-work-*` directories in `tmp`: run scratches and the CLI's staging directories.

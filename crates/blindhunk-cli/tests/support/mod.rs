@@ -7,8 +7,10 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, SystemTime};
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime};
 
+use blindhunk_core::report::Report;
 use serde_json::Value;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
@@ -367,4 +369,93 @@ pub fn stub_git(body: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     script(&dir.path().join("git"), &format!("#!/bin/sh\n{body}\n"));
     dir
+}
+
+/// Copies the directory `from` to `to`.
+pub fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The root of this repository.
+pub fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+/// Writes the `sh` script `name` of `dir` that runs `body`.
+pub fn sh_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    script(&path, &format!("#!/bin/sh\n{body}\n"));
+    path
+}
+
+/// The line `path` holds once a child has written it.
+pub fn wait_for(path: &Path) -> String {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        match fs::read_to_string(path) {
+            Ok(text) if text.ends_with('\n') => return text,
+            _ => assert!(Instant::now() < end, "{} never written", path.display()),
+        }
+        sleep(Duration::from_millis(20));
+    }
+}
+
+/// Live processes whose working directory or command line names `dir`.
+pub fn survivors(dir: &Path) -> Vec<String> {
+    let needle = dir.display().to_string();
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| {
+            let proc = e.ok()?.path();
+            let pid = proc.file_name()?.to_str()?.parse::<u32>().ok()?;
+            let cmdline =
+                String::from_utf8_lossy(&fs::read(proc.join("cmdline")).ok()?).replace('\0', " ");
+            let cwd = fs::read_link(proc.join("cwd")).unwrap_or_default();
+            (cwd.starts_with(dir) || cmdline.contains(&needle)).then(|| format!("{pid} {cmdline}"))
+        })
+        .collect()
+}
+
+/// Each stage of `r` with its verdict and findings.
+pub fn shape(r: &Report) -> Vec<String> {
+    r.stages
+        .iter()
+        .map(|s| {
+            let findings: Vec<_> = s
+                .findings
+                .iter()
+                .map(|f| {
+                    let case = f.witness.as_ref().map(|w| w.case_id.as_str());
+                    (f.rule.as_str(), f.certainty, case)
+                })
+                .collect();
+            format!("{} {:?} {findings:?}", s.stage, s.verdict.state)
+        })
+        .collect()
+}
+
+/// The number of work directories below `dir`.
+pub fn bh_work_entries(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("bh-work-")
+        })
+        .count()
 }

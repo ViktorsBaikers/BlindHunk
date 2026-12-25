@@ -14,20 +14,7 @@ use blindhunk_repo::store::setup::{SetupScope, TxnKind};
 use blindhunk_repo::store::{Location, RunManifest, Store};
 use rusqlite::Connection;
 use serde_json::Value;
-use support::{BIN, GitRepo, error_of};
-
-fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
+use support::{BIN, GitRepo, copy_tree, error_of};
 
 /// A temporary `BLINDHUNK_HOME` plus native fixture copies; each copy is its own root.
 struct World {
@@ -1564,6 +1551,11 @@ fn a_log_beside_an_emptied_setup_database_is_told_with_its_way_out() {
     assert!(text.contains(&way), "{text}");
     assert!(!text.contains("install repair"), "{text}");
     assert!(!text.contains("rerun with --yes"), "{text}");
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    assert_eq!(
+        p["pending"][0]["reason"], "log_beside_emptied_database",
+        "{p}"
+    );
     let needles = ["move the `-wal` beside it aside and keep it"];
     let message = assert_refused(&w, &["data", "purge", "--all", "--yes", "--json"], &needles);
     assert!(!message.contains("install repair"), "{message}");

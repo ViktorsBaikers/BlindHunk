@@ -11,23 +11,10 @@ use std::process::{Command, Output};
 use blindhunk_core::report::{CacheStatus, CacheStore, Freshness, IdentityKind, Report};
 use blindhunk_repo::identity;
 use serde_json::Value;
-use support::{BIN, GitRepo};
+use support::{BIN, GitRepo, copy_tree};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
 }
 
 /// A scratch directory with the native fixture copied to `copy/` and an empty `home/`.

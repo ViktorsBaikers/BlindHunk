@@ -5,7 +5,7 @@
 //! and `replace` return the region bytes, and `replace` and `remove` take them back.
 
 use super::registry::{Format, is_id};
-use crate::render::cell;
+use crate::render::clipped;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -23,6 +23,13 @@ pub struct Region {
     /// The start marker line through the end marker line and its line end; no separator.
     pub lines: Range<usize>,
     pub body: Range<usize>,
+}
+
+impl Region {
+    /// Whether `recorded`, a recorded region, ends in `bytes` where this block ends.
+    pub(crate) fn ends(&self, bytes: &[u8], recorded: &[u8]) -> bool {
+        bytes[..self.lines.end].ends_with(recorded)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,12 +60,7 @@ pub fn eol(bytes: &[u8]) -> &'static str {
 
 /// Text from a file, cut and escaped for a message.
 pub(crate) fn shown(text: &str) -> String {
-    const MAX: usize = 80;
-    let mut out = cell(&text.chars().take(MAX).collect::<String>());
-    if text.chars().nth(MAX).is_some() {
-        out.push_str("...");
-    }
-    out
+    clipped(text, 80)
 }
 
 struct Line<'a> {
@@ -471,7 +473,7 @@ fn recorded(bytes: &[u8], format: Format, region: &[u8]) -> Result<(Range<usize>
     let marker = &own.marker;
     let id = format!("{}:{}", marker.adapter, marker.block);
     match locate(bytes, format, &marker.adapter, &marker.block) {
-        Located::Present(found) if bytes[..found.lines.end].ends_with(region) => {
+        Located::Present(found) if found.ends(bytes, region) => {
             Ok((found.lines.end - region.len()..found.lines.end, own))
         }
         Located::Present(_) => Err(format!("block `{id}` differs from the recorded one")),

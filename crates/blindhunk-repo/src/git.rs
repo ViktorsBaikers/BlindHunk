@@ -405,6 +405,16 @@ struct Checked {
     case_sensitive: bool,
 }
 
+/// The directory named `.git` that `dir` is: what an ancestor of `given` so named really is, which
+/// shows links and mounts, else `dir` by its own name.
+pub fn dot_git_named<'a>(given: &'a Path, dir: &'a Path) -> Option<&'a Path> {
+    let is_dot_git = |path: &Path| path.file_name() == Some(OsStr::new(".git"));
+    let named = given
+        .ancestors()
+        .find(|path| is_dot_git(path) && path.canonicalize().is_ok_and(|real| real == dir));
+    named.or_else(|| is_dot_git(dir).then_some(dir))
+}
+
 /// Whether `dir` has a `.git` entry that Git stops at: anything but an empty directory.
 pub fn holds_dot_git(dir: &Path) -> bool {
     let dot_git = dir.join(".git");
@@ -803,16 +813,10 @@ impl Git {
         // or what a `.git` of the path as given really is. The latter shows links, and mounts that
         // would end the search below. The system resolves `..`, never the name alone.
         let given = std::path::absolute(&self.given).map_err(GitError::Io)?;
-        let is_dot_git = |path: &Path| path.file_name() == Some(OsStr::new(".git"));
         let inside = cwd
             .ancestors()
             .take_while(|dir| !holds_dot_git(dir))
-            .find_map(|dir| {
-                let named = given.ancestors().find(|path| {
-                    is_dot_git(path) && path.canonicalize().is_ok_and(|real| real == dir)
-                });
-                named.or_else(|| is_dot_git(dir).then_some(dir))
-            });
+            .find_map(|dir| dot_git_named(&given, dir));
         if let Some(dot_git) = inside {
             return Err(GitError::UnusableDotGit {
                 path: dot_git.to_owned(),

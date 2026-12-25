@@ -1,16 +1,16 @@
 //! Where the user configuration and the two install scopes are.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use blindhunk_repo::git::{Git, GitError, holds_dot_git};
+use blindhunk_repo::git::{Git, GitError, dot_git_named, holds_dot_git};
 use blindhunk_repo::identity;
 use blindhunk_repo::record::RootKind;
 use blindhunk_repo::store::StoreError;
 
 use super::registry::Scope;
 use crate::cli::{CliError, ErrorCode};
-use crate::render::cell;
+use crate::render::{cell, clipped};
 use crate::snapshot_cmd::DUBIOUS_OWNERSHIP_REMEDY;
 
 /// Why a directory root may be the wrong root; commands that write refuse it (DEC-033).
@@ -31,19 +31,10 @@ pub struct RepoRoot {
     pub root_unsure: Option<RootUnsure>,
 }
 
-/// Text of git may quote the repository: bounded and escaped for a message.
-fn bounded(text: &str) -> String {
-    const MAX: usize = 500;
-    let mut out = cell(&text.chars().take(MAX).collect::<String>());
-    if text.chars().nth(MAX).is_some() {
-        out.push_str("...");
-    }
-    out
-}
-
 /// The error of a Git failure in a setup command.
 pub(super) fn git_failed(e: &GitError) -> CliError {
-    let mut error = CliError::new(ErrorCode::GitFailed, bounded(&e.to_string()));
+    // Text of git may quote the repository.
+    let mut error = CliError::new(ErrorCode::GitFailed, clipped(&e.to_string(), 500));
     if let GitError::Failed { stderr, .. } = e
         && stderr.contains("detected dubious ownership")
     {
@@ -64,7 +55,7 @@ pub(super) fn refuse_unsure_root(root: &RepoRoot) -> Result<(), CliError> {
         Some(RootUnsure::NotAWorkTree { dot_git, why }) => format!(
             "git finds no work tree at `{}`: {}",
             shown(dot_git),
-            bounded(why)
+            clipped(why, 500)
         ),
     };
     Err(CliError::new(ErrorCode::GitFailed, message))
@@ -151,17 +142,11 @@ fn root_of(
 /// does: one that `path` lies in, also when only `given` shows the link into it, else the first
 /// one at or above.
 fn dot_git_of(path: &Path, given: &Path) -> Option<PathBuf> {
-    let is_dot_git = |at: &Path| at.file_name() == Some(OsStr::new(".git"));
     path.ancestors().find_map(|dir| {
         if holds_dot_git(dir) {
             return Some(dir.join(".git"));
         }
-        let named = given
-            .ancestors()
-            .find(|at| is_dot_git(at) && at.canonicalize().is_ok_and(|real| real == dir));
-        named
-            .or_else(|| is_dot_git(dir).then_some(dir))
-            .map(Path::to_owned)
+        dot_git_named(given, dir).map(Path::to_owned)
     })
 }
 

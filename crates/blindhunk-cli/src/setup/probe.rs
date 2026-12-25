@@ -1,12 +1,12 @@
 //! The only reader of home files, limited to the declared probe paths.
 
 use super::registry::{declares_probe, is_denied};
+use blindhunk_repo::walk::{lstat_at, openat};
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -109,28 +109,13 @@ fn io_error(e: io::Error) -> ProbeError {
     }
 }
 
-fn openat(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
-    let flags = flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-    // SAFETY: `name` is NUL-terminated and `dir` is an open descriptor.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call succeeded, so `fd` is a fresh descriptor nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
 /// Why `name` could not be opened: the error number alone does not tell a link from a file that
 /// stands where a directory should.
 fn refusal(dir: &OwnedFd, name: &CStr, kind: libc::c_int, error: io::Error) -> ProbeError {
-    let mut st = MaybeUninit::<libc::stat>::uninit();
-    let flags = libc::AT_SYMLINK_NOFOLLOW;
-    // SAFETY: `name` is NUL-terminated, `dir` is open and `st` is writable for one `stat`.
-    if unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), flags) } != 0 {
+    let Ok(st) = lstat_at(dir, name) else {
         return io_error(error);
-    }
-    // SAFETY: `fstatat` returned 0, so it filled `st`.
-    let found = unsafe { st.assume_init() }.st_mode & libc::S_IFMT;
+    };
+    let found = st.st_mode & libc::S_IFMT;
     let wanted = if kind & libc::O_DIRECTORY != 0 {
         libc::S_IFDIR
     } else {

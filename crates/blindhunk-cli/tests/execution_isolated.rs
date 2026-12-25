@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 mod support;
 
+use support::{root, sh_script as script};
+
 use blindhunk_cli::cli::{Cli, CliError, ErrorCode};
 use blindhunk_cli::fixture::{self, FixtureSource};
 use blindhunk_cli::prepare;
@@ -31,13 +33,6 @@ const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 const REMEDY: &str = "blindhunk demo prepare --runtime python --apply";
 const DOCKER_STEP: &str = "install or start Docker so that docker version succeeds, then run ";
 const FETCH: &str = include_str!("fixtures/python/fetch/test_fetch.py");
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
-}
 
 /// The home the `prepare-isolated-home` action provisions.
 fn prepared_home() -> PathBuf {
@@ -263,12 +258,6 @@ fn text(bytes: &[u8]) -> String {
 fn report(out: &Output, code: i32) -> Report {
     assert_eq!(out.status.code(), Some(code), "{}", text(&out.stderr));
     serde_json::from_slice(&out.stdout).unwrap()
-}
-
-fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    support::script(&path, &format!("#!/bin/sh\n{body}\n"));
-    path
 }
 
 fn bh_work(dir: &Path) -> Vec<String> {

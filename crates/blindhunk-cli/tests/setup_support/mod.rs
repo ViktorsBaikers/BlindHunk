@@ -15,6 +15,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use blindhunk_repo::store::Location;
+use serde_json::Value;
+
 pub const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 
 /// Whether `said` is a text plan, as a `--yes --json` that writes puts it on standard error:
@@ -352,4 +355,62 @@ pub fn command(env: &Env, cwd: &Path, args: &[&str]) -> Command {
 
 pub fn run(env: &Env, cwd: &Path, args: &[&str]) -> Output {
     command(env, cwd, args).output().expect("spawn blindhunk")
+}
+
+/// The domain `name` of the doctor report.
+pub fn domain<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == name)
+        .unwrap()
+}
+
+/// The ID and status of each item of the domain `name`.
+pub fn items(report: &Value, name: &str) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    domain(report, name)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (text(&i["id"]), text(&i["status"])))
+        .collect()
+}
+
+/// `all` as owned pairs.
+pub fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
+    all.iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect()
+}
+
+/// The item `id` of the domain `name`.
+pub fn item<'a>(report: &'a Value, name: &str, id: &str) -> &'a Value {
+    domain(report, name)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id)
+        .unwrap_or_else(|| panic!("no `{id}` in {name}: {}", domain(report, name)))
+}
+
+/// The numerator, denominator and unknown count of the domain `name`.
+pub fn counts(report: &Value, name: &str) -> (u64, u64, u64) {
+    let d = domain(report, name);
+    let n = |field: &str| d[field].as_u64().unwrap();
+    (n("numerator"), n("denominator"), n("unknown"))
+}
+
+/// The store of `env`.
+pub fn location(env: &Env) -> Location {
+    Location {
+        data: env.blindhunk_home.join("data"),
+        cache: env.blindhunk_home.join("cache"),
+    }
+}
+
+/// The canonical root of `env`.
+pub fn base(env: &Env) -> PathBuf {
+    env.root.path().canonicalize().unwrap()
 }

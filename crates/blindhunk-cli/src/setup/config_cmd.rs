@@ -48,11 +48,7 @@ fn rows(effective: &Effective) -> impl Iterator<Item = Row<'_>> {
     })
 }
 
-pub fn explain(
-    args: &ConfigArgs,
-    out: &mut dyn Write,
-    _err: &mut dyn Write,
-) -> Result<u8, CliError> {
+pub fn explain(args: &ConfigArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     let policy = match &args.action {
         ConfigAction::Explain { policy } => policy.as_deref(),
         ConfigAction::Approve => None,
@@ -136,11 +132,7 @@ fn line(text: &mut String, Row { key, entry }: &Row<'_>) {
     text.push('\n');
 }
 
-pub fn approve(
-    args: &ConfigArgs,
-    out: &mut dyn Write,
-    _err: &mut dyn Write,
-) -> Result<u8, CliError> {
+pub fn approve(args: &ConfigArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     let root = repo_root()?;
     let data = Location::from_env()?;
     let text = args.format() == Format::Text;

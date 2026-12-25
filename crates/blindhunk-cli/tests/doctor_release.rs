@@ -8,7 +8,7 @@ use std::fs;
 use std::process::Command;
 
 use serde_json::{Value, json};
-use setup_support::{Env, command, doctor_mixed, repo_root, run};
+use setup_support::{Env, command, doctor_mixed, pairs, repo_root, run};
 
 fn report(mut cmd: Command) -> Value {
     let out = cmd.output().unwrap();
@@ -27,12 +27,6 @@ fn items(report: &Value, name: &str) -> Vec<(String, String)> {
         .iter()
         .map(|i| (text(&i["id"]), text(&i["status"])))
         .filter(|(id, _)| !id.starts_with("fixture-"))
-        .collect()
-}
-
-fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
-    all.iter()
-        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
         .collect()
 }
 

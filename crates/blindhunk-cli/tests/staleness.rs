@@ -2,6 +2,10 @@
 //! Needs the pause hooks: `cargo test -p blindhunk-cli --features test-hooks`.
 #![cfg(feature = "test-hooks")]
 
+mod support;
+
+use support::copy_tree;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -13,19 +17,6 @@ use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 const OLD_SUITE: &str = "suites/old/retries.bhxt";
-
-fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
 
 struct Paused {
     _tmp: tempfile::TempDir,

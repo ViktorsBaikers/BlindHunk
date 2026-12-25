@@ -17,7 +17,10 @@ use blindhunk_repo::snapshot::{Selection, resolve};
 use blindhunk_repo::store::setup::SetupScope;
 use blindhunk_repo::store::{Location, Store};
 use serde_json::{Value, json};
-use setup_support::{Env, command, copy_fixture, doctor_mixed, git, manifest, repo_root, run};
+use setup_support::{
+    Env, base, command, copy_fixture, counts, doctor_mixed, git, item, items, location, manifest,
+    pairs, repo_root, run,
+};
 
 const DOMAINS: [&str; 10] = [
     "vcs",
@@ -72,46 +75,6 @@ fn report_with_path(env: &Env, cwd: &Path, path: &str) -> Value {
     parse(&cmd.env("PATH", path).output().unwrap())
 }
 
-fn domain<'a>(report: &'a Value, name: &str) -> &'a Value {
-    report["domains"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["name"] == name)
-        .unwrap()
-}
-
-fn items(report: &Value, name: &str) -> Vec<(String, String)> {
-    let text = |v: &Value| v.as_str().unwrap().to_owned();
-    domain(report, name)["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| (text(&i["id"]), text(&i["status"])))
-        .collect()
-}
-
-fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
-    all.iter()
-        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
-        .collect()
-}
-
-fn item<'a>(report: &'a Value, name: &str, id: &str) -> &'a Value {
-    domain(report, name)["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["id"] == id)
-        .unwrap_or_else(|| panic!("no `{id}` in {name}: {}", domain(report, name)))
-}
-
-fn counts(report: &Value, name: &str) -> (u64, u64, u64) {
-    let d = domain(report, name);
-    let n = |field: &str| d[field].as_u64().unwrap();
-    (n("numerator"), n("denominator"), n("unknown"))
-}
-
 /// Asserts status, `determined` and remedy of one item.
 fn expect(
     report: &Value,
@@ -133,17 +96,6 @@ fn write(path: &Path, content: &str, mode: u32) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, content).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-fn location(env: &Env) -> Location {
-    Location {
-        data: env.blindhunk_home.join("data"),
-        cache: env.blindhunk_home.join("cache"),
-    }
-}
-
-fn base(env: &Env) -> PathBuf {
-    env.root.path().canonicalize().unwrap()
 }
 
 #[test]

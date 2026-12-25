@@ -29,7 +29,7 @@ use super::paths::{self, RepoRoot};
 use super::registry::{self, AdapterEntry, Scope};
 use crate::cli::{CliError, DoctorArgs, ErrorCode, Format, PrepareArgs};
 use crate::prepare::Runtime;
-use crate::render::{cell, shell_word, write_report};
+use crate::render::{cell, clipped, shell_word, write_report};
 
 /// What the report is made from. Only [`execute`] takes it from the process.
 pub struct Ctx {
@@ -472,7 +472,7 @@ fn domains(ctx: &Ctx, root: &RepoRoot, root_id: &str, seen: &[Domain]) -> Found 
 
 /// `text` of the repository or a host file, bounded and escaped to one line.
 fn short(text: &str) -> String {
-    repo::bounded(text, 512)
+    clipped(text, 512)
 }
 
 /// The write-ahead log that holds what the missing or empty setup database in `of` lacks, and why
