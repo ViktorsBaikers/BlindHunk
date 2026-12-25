@@ -10,6 +10,8 @@ use blindhunk_repo::identity;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::setup::parse::from_toml;
+
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 }
@@ -403,8 +405,8 @@ struct RequirementsFile {
     cases: Vec<Case>,
 }
 
-fn parse<T: serde::de::DeserializeOwned>(file: &Source) -> Result<T, FixtureError> {
-    toml::from_str(&file.text).or_else(|e| err(format!("{}: {e}", file.path)))
+fn parse<T: serde::de::DeserializeOwned + Send>(file: &Source) -> Result<T, FixtureError> {
+    from_toml(&file.text).or_else(|e| err(format!("{}: {e}", file.path)))
 }
 
 fn dir_name(runtime: RuntimeKind) -> &'static str {

@@ -1,6 +1,7 @@
 use blindhunk_repo::classify::Class;
 use blindhunk_repo::identity::root_id;
 use blindhunk_repo::store::fingerprint::env_fingerprint;
+use blindhunk_repo::store::readonly::ReadOnlyStore;
 use blindhunk_repo::store::{
     Location, RunManifest, Store, StoreError, StoreOptions, TaskEntry, TaskStart,
 };
@@ -172,6 +173,74 @@ fn store_permissions_owner_only() {
         std::fs::read(home.path().join("data/key")).unwrap().len(),
         32
     );
+}
+
+#[test]
+fn a_link_or_another_type_at_a_store_file_is_refused_before_anything_changes() {
+    let chmod = |p: &Path, m| std::fs::set_permissions(p, PermissionsExt::from_mode(m)).unwrap();
+    let marker: &[u8] = b"blindhunk-store v1\n";
+    for (name, content) in [
+        ("data/key", &[7; 32][..]),
+        ("data/.blindhunk-store", marker),
+        ("cache/.blindhunk-store", marker),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        drop(Store::open(&loc(home.path())).unwrap());
+        let at = home.path().join(name);
+        let outside = home.path().join("outside");
+        std::fs::write(&outside, content).unwrap();
+        chmod(&outside, 0o644);
+        // An open that changes anything tightens this again.
+        chmod(&home.path().join("data"), 0o755);
+        let refused = |what: &str| {
+            let e = Store::open(&loc(home.path())).err().expect(name);
+            assert_eq!(e.code(), "store_error");
+            let want = format!("{} is {what}; move it aside", at.display());
+            assert_eq!(e.to_string(), want);
+            assert_eq!(mode(&home.path().join("data")), 0o755, "{name}");
+        };
+        std::fs::remove_file(&at).unwrap();
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        refused("a symlink");
+        assert_eq!(std::fs::read(&outside).unwrap(), content);
+        assert_eq!(mode(&outside), 0o644, "{name}");
+        std::fs::remove_file(&outside).unwrap();
+        refused("a symlink");
+        assert!(!outside.exists(), "{name}");
+        std::fs::remove_file(&at).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        refused("not a regular file");
+    }
+}
+
+#[test]
+fn entries_goes_on_past_what_it_cannot_examine() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Store::open(&loc(home.path())).unwrap();
+    let (id, path) = root("a");
+    drop(store.history(&id, "a", &path).unwrap());
+    drop(store.cache_db(&id, "a", &path).unwrap());
+    let closed = home.path().join("data/roots").join(&id);
+    let chmod = |m| std::fs::set_permissions(&closed, PermissionsExt::from_mode(m)).unwrap();
+    let read = ReadOnlyStore::open(&loc(home.path())).unwrap();
+    chmod(0o000);
+    let all = read.entries();
+    let failed = read.files();
+    chmod(0o700);
+    let unread: Vec<&Path> = all.unread.iter().map(|(p, _)| p.as_path()).collect();
+    assert_eq!(unread, [closed.as_path()]);
+    // What stands after it is listed all the same.
+    for beside in ["data/key", "cache/.blindhunk-store"] {
+        let at = home.path().join(beside);
+        assert!(all.files.iter().any(|file| file.path == at), "{beside}");
+    }
+    let cache = home
+        .path()
+        .join("cache/roots")
+        .join(&id)
+        .join("cache.sqlite");
+    assert!(all.files.iter().any(|file| file.path == cache));
+    assert_eq!(failed.unwrap_err().to_string(), all.unread[0].1.to_string());
 }
 
 #[test]

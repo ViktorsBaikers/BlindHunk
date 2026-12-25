@@ -1244,10 +1244,10 @@ fn permissions(location: &Result<Location, StoreError>) -> Item {
             ..store_item(Status::Untrusted)
         };
     }
-    let entries = match store.entries() {
-        Ok(entries) => entries,
-        Err((path, e)) => return unexaminable(&path, Some(bounded(&e.to_string(), MAX_PATH))),
-    };
+    let entries = store.entries();
+    if let Some((path, e)) = entries.unread.first() {
+        return unexaminable(path, Some(bounded(&e.to_string(), MAX_PATH)));
+    }
     let loose = entries.files.iter().find_map(|file| {
         let private = if file.dir { 0o700 } else { 0o600 };
         (file.mode != private).then_some((file, private))

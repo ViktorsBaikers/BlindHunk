@@ -2046,6 +2046,11 @@ fn assert_no_purge_by(w: &World, alias: &str, needles: &[&str]) {
     let yes = ["data", "purge", "--root", alias, "--yes", "--json"];
     for args in [&preview[..], &yes] {
         assert_refused(w, args, needles);
+        let remedy = error_of(&w.run(args))["remedy"].to_string();
+        assert!(
+            remedy.contains("pass a full root ID as `--root`"),
+            "{remedy}"
+        );
     }
 }
 
@@ -2352,6 +2357,7 @@ fn a_root_purge_refuses_while_its_own_directory_is_not_a_real_one() {
         ("both halves", &["data", "cache"][..]),
         ("a file", &["data"][..]),
         ("linked roots", &["data"][..]),
+        ("roots as a file", &["data"][..]),
     ] {
         let w = World::new();
         let root = w.root_of(&w.demo("app"));
@@ -2359,14 +2365,16 @@ fn a_root_purge_refuses_while_its_own_directory_is_not_a_real_one() {
         let aside = w.out("aside");
         fs::create_dir(&aside).unwrap();
         let mut named = Vec::new();
+        // A `roots` that is no directory would hold any root.
+        let holds_all = how.contains("roots");
         for half in halves {
             let mut entry = w.home.join(half).join("roots");
-            if how != "linked roots" {
+            if !holds_all {
                 entry.push(&root);
             }
             let behind = aside.join(half);
             fs::rename(&entry, &behind).unwrap();
-            if how == "a file" {
+            if how.ends_with("a file") {
                 fs::write(&entry, "a file").unwrap();
             } else {
                 symlink(&behind, &entry).unwrap();
@@ -2377,8 +2385,7 @@ fn a_root_purge_refuses_while_its_own_directory_is_not_a_real_one() {
         let needles = [named[0].to_str().unwrap(), "is not a real directory"];
         let purge = ["data", "purge", "--json", "--root"];
         let mut refused = vec![root.as_str()];
-        // A linked `roots` would hold any root.
-        if how == "linked roots" {
+        if holds_all {
             refused.push(&other);
         }
         for id in refused {
@@ -2386,7 +2393,7 @@ fn a_root_purge_refuses_while_its_own_directory_is_not_a_real_one() {
                 assert_refused(&w, &[&purge[..], &[id], yes].concat(), &needles);
             }
         }
-        if how != "linked roots" {
+        if !holds_all {
             let out = w.json(&[&purge[..], &[&other, "--yes"]].concat());
             assert_eq!(out["applied"], true, "{how}: {out}");
         }
@@ -2395,6 +2402,32 @@ fn a_root_purge_refuses_while_its_own_directory_is_not_a_real_one() {
             assert!(fs::symlink_metadata(&entry).is_ok(), "{how}: {entry:?}");
         }
     }
+}
+
+/// A store directory that is not ours is never looked into: the preview lists it as such and says
+/// nothing of the link it holds.
+#[test]
+fn a_root_purge_names_an_unmarked_store_directory_not_what_it_links() {
+    let w = World::new();
+    let root = w.root_of(&w.demo("app"));
+    let data = w.home.join("data");
+    let entry = data.join("roots").join(&root);
+    let behind = w.out("behind");
+    fs::rename(&entry, &behind).unwrap();
+    symlink(&behind, &entry).unwrap();
+    fs::remove_file(data.join(".blindhunk-store")).unwrap();
+    let plan = w.json(&["data", "purge", "--root", &root, "--json"]);
+    assert_eq!(
+        plan["unmarked"][0]["path"],
+        data.to_str().unwrap(),
+        "{plan}"
+    );
+    let needles = [data.to_str().unwrap(), "has no .blindhunk-store marker"];
+    assert_refused(
+        &w,
+        &["data", "purge", "--root", &root, "--yes", "--json"],
+        &needles,
+    );
 }
 
 /// The store lies below a symlinked directory: it reads and purges like any other.
@@ -2513,6 +2546,7 @@ fn the_preview_offers_no_deletion_while_a_database_or_lock_file_is_not_permitted
         assert!(!text.contains("rerun with --yes"), "{case}: {text}");
         assert!(text.ends_with("\nnothing deleted\n"), "{case}: {text}");
         assert_eq!(one.contains("rerun with --yes"), user, "{case}: {one}");
+        assert_eq!(one.ends_with("\nnothing deleted\n"), !user, "{case}: {one}");
         let elsewhere = String::from_utf8(elsewhere.stdout).unwrap();
         assert!(
             elsewhere.contains("rerun with --yes"),

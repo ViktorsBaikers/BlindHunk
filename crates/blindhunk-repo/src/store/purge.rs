@@ -194,17 +194,31 @@ fn denied(path: &Path) -> bool {
     may != 0 && std::io::Error::last_os_error().kind() == ErrorKind::PermissionDenied
 }
 
+/// Whether a `-wal` that holds something lies beside an emptied database. SQLite drops it at the
+/// next open that may write, so it cannot be asked and counts as a pending install.
+fn lost_log(db: &Path) -> Result<bool, StoreError> {
+    let mut log = db.as_os_str().to_owned();
+    log.push("-wal");
+    Ok(lstat(db)?.is_some_and(|m| m.is_file() && m.len() == 0)
+        && lstat(Path::new(&log))?.is_some_and(|m| m.len() > 0))
+}
+
 /// The preview's entry for one scope, read without changing anything.
 fn pending_in(
     read: &ReadOnlyStore,
     view: &SetupView,
     root_id: Option<&str>,
 ) -> Option<PendingScope> {
-    let reason = match read.db(&view.path, SetupView::latest(), has_pending) {
-        DbState::Absent | DbState::Open(false) => return None,
-        DbState::Open(true) => None,
-        DbState::Unverified { reason } => Some(reason),
-        DbState::Newer { .. } => Some("newer_schema"),
+    // What cannot be examined here is named by the read.
+    let reason = if lost_log(&view.path).unwrap_or(false) {
+        None
+    } else {
+        match read.db(&view.path, SetupView::latest(), has_pending) {
+            DbState::Absent | DbState::Open(false) => return None,
+            DbState::Open(true) => None,
+            DbState::Unverified { reason } => Some(reason),
+            DbState::Newer { .. } => Some("newer_schema"),
+        }
     };
     Some(PendingScope {
         scope: if root_id.is_some() { "project" } else { "user" },
@@ -472,6 +486,11 @@ fn lock_databases(
             let Some(found) = lstat(&db)?.filter(Metadata::is_file) else {
                 continue;
             };
+            // Asked before the lock, whose open would drop that log.
+            if *prefix == DB && lost_log(&db)? {
+                pending.push(describe(plan, dir, &db));
+                continue;
+            }
             let conn = lock(&db)?;
             if let Some(conn) = conn.as_ref().filter(|_| *prefix == DB) {
                 match has_pending(conn) {
@@ -993,6 +1012,39 @@ mod tests {
         );
         for db in ["history.sqlite", "setup.sqlite", "cache.sqlite"] {
             assert!(at(db) < at("install.lock"), "{db}: {gone:?}");
+        }
+    }
+
+    /// SQLite drops the `-wal` of an empty database at the open that would lock it.
+    #[test]
+    fn a_log_beside_an_emptied_setup_database_holds_a_pending_install() {
+        for shm_left in [false, true] {
+            let w = world();
+            let db = w.store.setup(SetupScope::Project(ROOT)).unwrap();
+            db.begin(TxnKind::Install, None, &[]).unwrap();
+            let left = ["", "-wal", "-shm"].map(|suffix| {
+                let file = w.root(ROOT).join(format!("setup.sqlite{suffix}"));
+                (std::fs::read(&file).unwrap(), file)
+            });
+            drop(db);
+            let [(_, database), (log, log_at), (index, index_at)] = left;
+            std::fs::write(database, "").unwrap();
+            std::fs::write(log_at, log).unwrap();
+            if shm_left {
+                std::fs::write(index_at, index).unwrap();
+            }
+            for scope in [PurgeScope::Root(ROOT), PurgeScope::All] {
+                let plan = plan(&w.at, scope).unwrap();
+                assert_eq!(plan.pending.len(), 1, "{:?}", plan.pending);
+                assert_eq!(plan.pending[0].reason, None);
+                let before = w.bytes();
+                let refused = apply(&plan).unwrap_err().to_string();
+                assert!(
+                    refused.starts_with("refusing to purge: an install is pending in the project"),
+                    "{refused}"
+                );
+                assert_eq!(w.bytes(), before, "-shm left: {shm_left}");
+            }
         }
     }
 

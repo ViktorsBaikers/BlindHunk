@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::demo::StageKind;
 use crate::fixture::{FixtureError, Source};
+use crate::setup::parse::from_toml;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,7 +100,7 @@ pub fn compare(
     observations: &[Observation],
     stages: &[Stage],
 ) -> Result<Comparison, FixtureError> {
-    let mut file: ExpectedFile = toml::from_str(&expected.text)
+    let mut file: ExpectedFile = from_toml(&expected.text)
         .map_err(|e| FixtureError::new(format!("{}: {e}", expected.path)))?;
     if let Some(bad) = file
         .stages

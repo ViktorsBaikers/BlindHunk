@@ -3,7 +3,9 @@
 use super::block::{Region, markers, shown};
 use super::registry::Format;
 use crate::cli::{CliError, ErrorCode};
-use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    DeserializeOwned, DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -55,6 +57,20 @@ pub(crate) fn too_deep(text: &str) -> bool {
         }
     }
     false
+}
+
+/// `toml::from_str` for a file of any shape: on the parser's stack, and one that nests past
+/// [`MAX_DEPTH`] is never converted.
+pub(crate) fn from_toml<T: DeserializeOwned + Send>(text: &str) -> Result<T, String> {
+    on_parser_stack(|| {
+        if too_deep(text) {
+            return Err(format!(
+                "nests more than {MAX_DEPTH} levels of keys, tables and arrays"
+            ));
+        }
+        toml::from_str(text).map_err(|e| e.to_string())
+    })
+    .map_err(|e| format!("cannot be parsed: {e}"))?
 }
 
 fn invalid(message: impl Into<String>) -> CliError {

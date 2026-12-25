@@ -7,14 +7,21 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use blindhunk_repo::store::purge::{self, Applied, PurgePlan, PurgeScope};
-use blindhunk_repo::store::{Location, RootError, export, publish_new};
+use blindhunk_repo::store::{ALIAS_REFUSED, Location, RootError, export, publish_new};
 use serde::Serialize;
 
 use crate::cli::{CliError, DataArgs, DataCommand, ErrorCode, ExportArgs, Format, PurgeArgs};
 use crate::render::{cell, write_report};
 
 fn root_err(e: RootError) -> CliError {
-    CliError::from_root(e, "root")
+    let by_alias = matches!(&e, RootError::Store(e) if e.to_string().starts_with(ALIAS_REFUSED));
+    let mut error = CliError::from_root(e, "root");
+    if by_alias {
+        error.remedy = Some(
+            "pass a full root ID as `--root` to `blindhunk data`; `blindhunk data purge --all` lists the roots and deletes nothing",
+        );
+    }
+    error
 }
 
 fn io_err(path: &Path, e: &std::io::Error) -> CliError {

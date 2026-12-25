@@ -23,6 +23,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// How the refusal of an alias selector starts: the way out of it is a root ID.
+pub const ALIAS_REFUSED: &str = "cannot select by the alias";
 const MARKER: &str = ".blindhunk-store";
 const MARKER_CONTENT: &[u8] = b"blindhunk-store v1\n";
 
@@ -99,6 +101,20 @@ fn private_dir(dir: &Path) -> Result<(), StoreError> {
         .create(dir)
         .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
         .map_err(|e| StoreError::io(dir, &e))
+}
+
+/// Refuses a link or another type in the place of the store file `path`: following it would change
+/// the mode of a file outside the store.
+fn refuse_unfit(path: &Path) -> Result<(), StoreError> {
+    let what = match std::fs::symlink_metadata(path) {
+        Ok(at) if at.is_symlink() => "a symlink",
+        Ok(at) if !at.is_file() => "not a regular file",
+        _ => return Ok(()),
+    };
+    Err(StoreError::Store(format!(
+        "{} is {what}; move it aside",
+        path.display()
+    )))
 }
 
 /// 16 lowercase hex characters from the OS RNG.
@@ -196,12 +212,16 @@ impl Store {
     }
 
     pub fn open_with(location: &Location, options: StoreOptions) -> Result<Self, StoreError> {
+        let key_path = location.data.join("key");
+        let markers = [&location.data, &location.cache].map(|dir| dir.join(MARKER));
+        for path in markers.iter().chain([&key_path]) {
+            refuse_unfit(path)?;
+        }
         for dir in [&location.data, &location.cache] {
             private_dir(dir)?;
             private_dir(&dir.join("roots"))?;
             create_once(&dir.join(MARKER), || Ok(MARKER_CONTENT.to_vec()))?;
         }
-        let key_path = location.data.join("key");
         create_once(&key_path, || {
             let mut fresh = [0u8; 32];
             getrandom::fill(&mut fresh)
@@ -771,7 +791,7 @@ fn pick(
     let may_be_alias = !valid_root_id(selector) || found.iter().any(records);
     if !doubts.is_empty() && may_be_alias {
         return Err(StoreError::Store(format!(
-            "cannot select by the alias `{}`: {}, so it may not name one root alone; pass a root ID",
+            "{ALIAS_REFUSED} `{}`: {}, so it may not name one root alone; pass a root ID",
             selector.escape_debug(),
             doubts.join("; ")
         ))

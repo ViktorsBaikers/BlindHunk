@@ -958,3 +958,20 @@ fn a_log_beside_no_database_is_neither_written_over_nor_passed_over() {
         assert_eq!(db.exists(), emptied);
     }
 }
+
+#[test]
+fn a_linked_key_is_refused_and_its_target_left_as_it_was() {
+    let env = Env::new();
+    let repo = repo(&env, "");
+    ok(run(&env, &repo, APPROVE));
+    let key = env.blindhunk_home.join("data/key");
+    let outside = env.root.path().join("outside");
+    fs::rename(&key, &outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&outside, &key).unwrap();
+    let before = manifest(env.root.path());
+    let refusal = error(run(&env, &repo, APPROVE), 3, "store_error");
+    let want = format!("{} is a symlink; move it aside", key.display());
+    assert!(message(&refusal).ends_with(&want), "{refusal}");
+    assert_eq!(manifest(env.root.path()), before);
+}

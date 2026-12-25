@@ -502,6 +502,38 @@ fn unknown_variant_is_a_typed_fixture_error() {
     );
 }
 
+/// The parser drops what it has read by recursion: on a small stack that aborts the process.
+#[test]
+fn a_deeply_nested_fixture_file_is_an_error_not_an_abort() {
+    let (_tmp, copy) = temp_copy();
+    let contract = fs::read_dir(copy.join("contracts")).unwrap().next();
+    let contract = contract.unwrap().unwrap().path();
+    for file in [
+        copy.join("fixture.toml"),
+        copy.join("expected.toml"),
+        copy.join("requirements.toml"),
+        contract,
+    ] {
+        let good = fs::read_to_string(&file).unwrap();
+        // The parser limits a key and the values to 80 levels each, not both together.
+        let key = ["a"; 79].join(".");
+        let both = format!(
+            "x = {}1{}",
+            format!("{{{key} = ").repeat(79),
+            "}".repeat(79)
+        );
+        for body in ["[".repeat(100_000), format!("{good}\n{both}\n")] {
+            fs::write(&file, body).unwrap();
+            let out = demo_dir(&copy, &[]);
+            assert_eq!(out.status.code(), Some(3), "{}: {out:?}", file.display());
+            let message = error_json(&out)["message"].as_str().unwrap().to_owned();
+            let name = file.file_name().unwrap().to_str().unwrap();
+            assert!(message.contains(name), "{message}");
+        }
+        fs::write(&file, good).unwrap();
+    }
+}
+
 #[test]
 fn fixture_dir_root_must_be_a_utf8_directory() {
     let (tmp, _copy) = temp_copy();

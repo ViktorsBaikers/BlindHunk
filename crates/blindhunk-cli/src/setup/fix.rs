@@ -344,7 +344,7 @@ fn out_of_place(data: &Location, store: &ReadOnlyStore) -> Option<PathBuf> {
     if unfit(&key, |at| at.is_file() && at.len() == 32) {
         return Some(key);
     }
-    let wrong = store.entries().map(|all| all.wrong).unwrap_or_default();
+    let wrong = store.entries().wrong;
     wrong.into_iter().find(|path| {
         let in_roots = path.parent().is_some_and(|dir| dir.ends_with("roots"));
         path.is_symlink() && (in_roots || path.ends_with("user"))
@@ -365,96 +365,20 @@ fn loose(data: &Location) -> Result<(Vec<StoreFile>, Vec<PathBuf>), CliError> {
     let mut closed: Vec<PathBuf> = unread
         .map(|dir| unread_named(Path::new(&dir.path)))
         .collect();
-    // The listing of the store ends at the first path that it cannot examine.
-    let mut files = store
-        .files()
-        .unwrap_or_else(|_| files_beside(data, &mut closed));
+    let entries = store.entries();
+    for (path, _) in entries.unread {
+        match path.symlink_metadata() {
+            Ok(_) => closed.push(path),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // Not even its name can be examined: the directory that holds it is what is closed.
+            Err(_) => closed.extend(path.parent().map(Path::to_owned)),
+        }
+    }
+    let mut files = entries.files;
     files.retain(|file| file.mode != private(file.dir) && !closed.contains(&file.path));
     closed.sort();
     closed.dedup();
     Ok((files, closed))
-}
-
-/// What `ReadOnlyStore::files` lists, passing over each directory that cannot be read, which is
-/// added to `closed`.
-fn files_beside(data: &Location, closed: &mut Vec<PathBuf>) -> Vec<StoreFile> {
-    let mut files = Vec::new();
-    // Whether it is listed: a link is not, so nothing is looked for behind one.
-    let mut see = |path: PathBuf, dir: bool, closed: &mut Vec<PathBuf>| {
-        match path.symlink_metadata() {
-            Ok(at) if (dir && at.is_dir()) || (!dir && at.is_file()) => {
-                let mode = at.permissions().mode() & 0o7777;
-                files.push(StoreFile { path, mode, dir });
-                return true;
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(_) => closed.extend(path.parent().map(Path::to_owned)),
-        }
-        false
-    };
-    let held = |dir: &Path, closed: &mut Vec<PathBuf>| {
-        let all = std::fs::read_dir(dir);
-        let all = all.and_then(|all| all.map(|e| e.map(|e| e.path())).collect());
-        all.unwrap_or_else(|e: io::Error| {
-            if e.kind() != ErrorKind::NotFound {
-                closed.push(dir.to_owned());
-            }
-            Vec::<PathBuf>::new()
-        })
-    };
-    // A database stands with its sidecars and backups, the lock alone.
-    let named = |path: &Path, known: &[&str]| {
-        let name = path.file_name().map_or(&[][..], |n| n.as_bytes());
-        known.iter().any(|known| {
-            name == known.as_bytes()
-                || (known.ends_with(".sqlite") && name.starts_with(known.as_bytes()))
-        })
-    };
-    let root_id = |path: &PathBuf| {
-        let name = path.file_name().and_then(|n| n.to_str());
-        let id = name.and_then(|n| n.strip_prefix("BH-ROOT-"));
-        id.is_some_and(|h| {
-            h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
-    };
-    let below_data: &[&str] = &["history.sqlite", "setup.sqlite", "install.lock"];
-    for (base, names, is_data) in [
-        (&data.data, below_data, true),
-        (&data.cache, &["cache.sqlite"][..], false),
-    ] {
-        let marker = base.join(".blindhunk-store");
-        // As the store judges it: a marker that is a link marks nothing.
-        let marked = marker.symlink_metadata().is_ok_and(|at| at.is_file())
-            && std::fs::read(&marker).is_ok_and(|m| m == b"blindhunk-store v1\n");
-        if !marked || !see(base.clone(), true, closed) {
-            continue;
-        }
-        see(marker, false, closed);
-        let roots = base.join("roots");
-        if see(roots.clone(), true, closed) {
-            for root in held(&roots, closed).into_iter().filter(root_id) {
-                if !see(root.clone(), true, closed) {
-                    continue;
-                }
-                for file in held(&root, closed).into_iter().filter(|f| named(f, names)) {
-                    see(file, false, closed);
-                }
-            }
-        }
-        if !is_data {
-            continue;
-        }
-        see(base.join("key"), false, closed);
-        let user = base.join("user");
-        if see(user.clone(), true, closed) {
-            let known = ["setup.sqlite", "install.lock"];
-            for file in held(&user, closed).into_iter().filter(|f| named(f, &known)) {
-                see(file, false, closed);
-            }
-        }
-    }
-    files
 }
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {

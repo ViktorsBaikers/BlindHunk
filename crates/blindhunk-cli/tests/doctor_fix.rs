@@ -1051,6 +1051,23 @@ fn wal_without_shm(db: &Path) {
     let _ = fs::remove_file(db.with_file_name("setup.sqlite-shm"));
 }
 
+/// What a writer killed while it restarted the `-wal` leaves: a new header that the `-shm` does not
+/// know.
+fn unfinished_write(db: &Path) {
+    let writer = rusqlite::Connection::open(db).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE z (x); INSERT INTO z VALUES (1)")
+        .unwrap();
+    let [wal, shm] = ["-wal", "-shm"].map(|end| beside(db, end));
+    let mut kept = [db, &wal, &shm].map(|path| fs::read(path).unwrap());
+    drop(writer);
+    kept[1].truncate(32);
+    kept[1][16] ^= 1;
+    for (path, bytes) in [db, &wal, &shm].into_iter().zip(kept) {
+        put_bytes(path, &bytes);
+    }
+}
+
 fn put_bytes(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
     chmod(path, 0o600);
@@ -1077,6 +1094,7 @@ fn link_away(env: &Env, path: &Path) -> PathBuf {
 fn the_remedy_of_a_journal_that_cannot_be_read_fits_its_cause() {
     for (state, says) in [
         ("wal", "only if that fails, "),
+        ("unfinished", "only if that fails, "),
         ("damaged", "only if that fails, "),
         ("newer", "upgrade blindhunk"),
         ("busy", "close other blindhunk processes, then rerun"),
@@ -1103,11 +1121,18 @@ fn the_remedy_of_a_journal_that_cannot_be_read_fits_its_cause() {
             };
             let install = ["install", "--host", host, "--scope", scope, "--yes"];
             ok(&run(&env, &repo, &install));
+            let approvals = |db: &Path| -> i64 {
+                let conn = rusqlite::Connection::open(db).unwrap();
+                let count = "SELECT count(*) FROM approvals";
+                conn.query_row(count, [], |row| row.get(0)).unwrap()
+            };
+            let approved = (state == "wal" || state == "unfinished").then(|| approvals(&db));
             let dir = db.parent().unwrap().to_owned();
             let wal = db.with_file_name("setup.sqlite-wal");
             let mut holder = None;
             match state {
                 "wal" => wal_without_shm(&db),
+                "unfinished" => unfinished_write(&db),
                 "newer" => {
                     let conn = rusqlite::Connection::open(&db).unwrap();
                     conn.pragma_update(None, "user_version", 99).unwrap();
@@ -1157,17 +1182,43 @@ fn the_remedy_of_a_journal_that_cannot_be_read_fits_its_cause() {
             assert_eq!(remedy, field(&item, "remedy"), "{state} {scope}");
             assert!(remedy.contains(says), "{state} {scope}: {remedy}");
             assert!(!remedy.contains("chown"), "{remedy}");
-            if state == "wal" || state == "damaged" {
+            if state == "wal" || state == "unfinished" || state == "damaged" {
                 let flag = if scope == "user" { " --scope user" } else { "" };
                 let repair = format!("`blindhunk install repair{flag} --yes`");
                 assert!(remedy.contains(&repair), "{state} {scope}: {remedy}");
             }
-            if state == "wal" {
+            if let Some(approved) = approved {
+                // The preview fails, names the repair, and works after it; a configuration that
+                // waits for approval is not approved.
+                let config = "schema_version = 1\n[repair]\nmax_iterations = 1\n";
+                fs::write(repo.join(".blindhunk.toml"), config).unwrap();
+                let reason = if state == "wal" {
+                    "(wal_without_shm)"
+                } else {
+                    "(unfinished_write)"
+                };
+                let flag = if scope == "user" { " --scope user" } else { "" };
+                let repair = format!("run `blindhunk install repair{flag} --yes`");
+                let preview = ["install", "--host", host, "--scope", scope];
+                let out = run(&env, &repo, &preview);
+                assert_eq!(out.status.code(), Some(3), "{state} {scope}: {out:?}");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(said.contains(reason), "{state} {scope}: {said}");
+                assert!(said.contains(&repair), "{state} {scope}: {said}");
                 ok(&run(
                     &env,
                     &repo,
                     &["install", "repair", "--scope", scope, "--yes"],
                 ));
+                ok(&run(&env, &repo, &preview));
+                assert_eq!(approvals(&db), approved, "{state} {scope}");
+                // Approvals are in the journal of the project, which the user's repair leaves alone.
+                let project = project_db(&env, &repo);
+                assert!(
+                    project == db || !project.exists(),
+                    "{state}: {}",
+                    project.display()
+                );
                 let after = ok(&run(&env, &repo, &["doctor", "--fix"]));
                 assert!(!after.contains("cannot list"), "{after}");
                 assert!(!after.contains(&id), "{after}");

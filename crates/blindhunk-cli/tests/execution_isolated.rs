@@ -5,8 +5,9 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -18,7 +19,8 @@ use blindhunk_cli::fixture::{self, FixtureSource};
 use blindhunk_cli::prepare;
 use blindhunk_cli::runtime::{self, Runtime, python::Python, typescript::Typescript};
 use blindhunk_core::report::{
-    CapStatus, CheckStatus, ErrorClass, RefusalCode, Report, RuntimeKind, Stage, TrustTier,
+    CapStatus, CheckStatus, ErrorClass, Observation, RefusalCode, Report, RuntimeKind, Stage,
+    TrustTier,
 };
 use blindhunk_repo::store::Location;
 use blindhunk_runner::oci::{PREPARED_STAMP, images};
@@ -96,6 +98,103 @@ fn finished(out: Output) -> Output {
     out
 }
 
+/// Whether `reason` ends in the product's words for one Docker call that got no answer in its 30 s.
+fn stalled(reason: &str) -> bool {
+    reason
+        .trim_end()
+        .strip_suffix(" ran past 30 s")
+        .and_then(|head| head.rsplit_once("docker "))
+        .is_some_and(|(_, call)| !call.is_empty() && call.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// A cell that the runner itself failed, not the code under test.
+fn broke(obs: &Observation) -> bool {
+    matches!(
+        obs.error_class,
+        Some(ErrorClass::RunnerUnavailable | ErrorClass::Internal)
+    )
+}
+
+/// The reason of a run that a stalled Docker call ended. Each `error:` line and each cell the
+/// runner failed must name one: beside any other failure nothing is tolerated.
+fn stalled_run(out: &Output) -> Option<String> {
+    let err = text(&out.stderr);
+    let report = serde_json::from_slice::<Report>(&out.stdout).ok();
+    let cells = report
+        .iter()
+        .flat_map(|r| &r.observations)
+        .filter(|o| broke(o))
+        .map(|o| o.remedy.as_deref().unwrap_or_default());
+    let reasons: Vec<&str> = err
+        .lines()
+        .filter_map(|l| l.strip_prefix("error: "))
+        .chain(cells)
+        .collect();
+    let all = reasons.iter().all(|r| stalled(r));
+    reasons.first().filter(|_| all).map(|r| (*r).to_owned())
+}
+
+/// Runs `step` until no stalled Docker call ends it, 3 attempts at most. A tolerated attempt is
+/// told past libtest's capture: such a pass must not look like a first one.
+fn past_stalls<T>(mut step: impl FnMut() -> Result<T, String>) -> T {
+    for attempt in 1..=3 {
+        match step() {
+            Ok(done) => return done,
+            Err(reason) => {
+                let line = format!("TOLERATED: Docker stall, attempt {attempt} of 3: {reason}\n");
+                io::stderr().write_all(line.as_bytes()).unwrap();
+            }
+        }
+    }
+    panic!("a Docker call stalled in all 3 attempts");
+}
+
+/// `step` of the adapter `rt`, past stalls. An adapter keeps its first discovery, so a stalled
+/// attempt is followed by one of a new adapter.
+fn observe<R>(rt: &mut R, new: &impl Fn() -> R, step: impl Fn(&R) -> Observation) -> Observation {
+    past_stalls(|| {
+        let obs = step(rt);
+        match obs.remedy.as_deref().filter(|r| broke(&obs) && stalled(r)) {
+            Some(reason) => {
+                *rt = new();
+                Err(reason.to_owned())
+            }
+            None => Ok(obs),
+        }
+    })
+}
+
+#[test]
+fn only_a_stalled_docker_call_is_tolerated() {
+    let rm = "cannot remove the container bh-run-612bb8fed69dc6ee: docker rm ran past 30 s";
+    let run = |stderr: String| Output {
+        status: ExitStatus::from_raw(2 << 8),
+        stdout: Vec::new(),
+        stderr: stderr.into_bytes(),
+    };
+    let left = format!("warning: left behind: {rm}\n");
+    let npm = format!("error: prepare failed at step 2/3 (npm ci): {rm}\n");
+    for err in [
+        format!("{left}{npm}remedy: fix what is named above\n"),
+        format!("{left}error: python runner unavailable: {rm}\n"),
+    ] {
+        assert!(stalled_run(&run(err.clone())).is_some(), "{err}");
+    }
+    for other in [
+        "the cleanup deadline of a stopped run passed",
+        "the df calls ran past their shared 30 s",
+        "docker rm ran past 1 s",
+        "docker rm ran past 30 s and npm ci failed",
+        "docker removal of container 137692a7c8ed is already in progress",
+        "npm error code EINTEGRITY",
+    ] {
+        assert!(!stalled(other), "{other}");
+        let beside = format!("{npm}error: {other}\n");
+        assert_eq!(stalled_run(&run(beside.clone())), None, "{beside}");
+    }
+    assert_eq!(stalled_run(&run(left)), None, "no reason is named");
+}
+
 fn blindhunk(tmp: &Path, home: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.args(args)
@@ -153,10 +252,11 @@ fn owned_by(pid: u32) -> Vec<String> {
 
 /// Runs to the end and asserts that nothing of the run is left.
 fn run_clean(tmp: &Path, home: &Path, args: &[&str]) -> Output {
-    clean(tmp, &mut blindhunk(tmp, home, args))
+    clean(tmp, &mut blindhunk(tmp, home, args)).unwrap()
 }
 
-fn clean(tmp: &Path, command: &mut Command) -> Output {
+/// `Err` is the stalled Docker call that ended the run, which names what it left itself.
+fn clean(tmp: &Path, command: &mut Command) -> Result<Output, String> {
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -165,9 +265,12 @@ fn clean(tmp: &Path, command: &mut Command) -> Output {
         .unwrap();
     let pid = child.id();
     let out = finished(child.wait_with_output().unwrap());
+    if let Some(reason) = stalled_run(&out) {
+        return Err(reason);
+    }
     assert_eq!(owned_by(pid), Vec::<String>::new(), "{}", text(&out.stderr));
     assert_eq!(bh_work(tmp), Vec::<String>::new());
-    out
+    Ok(out)
 }
 
 fn lockfile(runtime: &str) -> PathBuf {
@@ -838,45 +941,64 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
     // A lockfile over a crashed prepare's leftovers and a wrong stamp, twice at once.
     assert_pulled(images::PYTHON.reference);
     let packages = packages();
-    let (url, asked) = registry(packages.files.clone());
-    let source = tempfile::tempdir().unwrap();
-    requirements(source.path(), &url, &packages);
-    let lock = fs::read(source.path().join("requirements-dev.txt")).unwrap();
-    let home = tmp.path().join("home");
-    let cache = home.join("cache");
+    let (tmp, lock, asked, both) = past_stalls(|| {
+        let (url, asked) = registry(packages.files.clone());
+        let source = tempfile::tempdir().unwrap();
+        requirements(source.path(), &url, &packages);
+        let lock = fs::read(source.path().join("requirements-dev.txt")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let key = prepare::deps_key(images::PYTHON.reference, &lock);
+        let deps = prepare::deps_dir(&home.join("cache"), prepare::Runtime::Python, &key);
+        let parent = deps.parent().unwrap();
+        fs::create_dir_all(parent.join(".tmp-crashed/venv")).unwrap();
+        fs::create_dir_all(&deps).unwrap();
+        fs::write(deps.join(PREPARED_STAMP), "another image\n0000\n").unwrap();
+        // Held until both wait for it, so the second cannot merely start after the first has ended.
+        let held = fs::File::create(parent.join(".lock")).unwrap();
+        held.lock().unwrap();
+        let lock_file = parent.join(".lock").canonicalize().unwrap();
+        let mut children = [(), ()].map(|()| {
+            applying(tmp.path(), &home, "python", source.path())
+                .spawn()
+                .unwrap()
+        });
+        let end = Instant::now() + Duration::from_secs(60);
+        while !children.iter().all(|c| has_open(c.id(), &lock_file)) {
+            if Instant::now() >= end {
+                for child in &mut children {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                panic!("a preparation never reached its lock");
+            }
+            sleep(Duration::from_millis(20));
+        }
+        drop(held);
+        let both = children.map(|child| {
+            let pid = child.id();
+            (pid, finished(child.wait_with_output().unwrap()))
+        });
+        let ended = |out: &Output| out.status.success() || stalled_run(out).is_some();
+        if both.iter().all(|(_, out)| ended(out))
+            && let Some(reason) = both.iter().find_map(|(_, out)| stalled_run(out))
+        {
+            return Err(reason);
+        }
+        for (pid, out) in &both {
+            assert_eq!(
+                owned_by(*pid),
+                Vec::<String>::new(),
+                "{}",
+                text(&out.stderr)
+            );
+        }
+        Ok((tmp, lock, asked, both.map(|(_, out)| out)))
+    });
+    let cache = tmp.path().join("home/cache");
     let key = prepare::deps_key(images::PYTHON.reference, &lock);
     let deps = prepare::deps_dir(&cache, prepare::Runtime::Python, &key);
     let parent = deps.parent().unwrap();
-    fs::create_dir_all(parent.join(".tmp-crashed/venv")).unwrap();
-    fs::create_dir_all(&deps).unwrap();
-    fs::write(deps.join(PREPARED_STAMP), "another image\n0000\n").unwrap();
-    // Held until both wait for it, so the second cannot merely start after the first has ended.
-    let held = fs::File::create(parent.join(".lock")).unwrap();
-    held.lock().unwrap();
-    let lock_file = parent.join(".lock").canonicalize().unwrap();
-    let mut children = [(), ()].map(|()| {
-        applying(tmp.path(), &home, "python", source.path())
-            .spawn()
-            .unwrap()
-    });
-    let end = Instant::now() + Duration::from_secs(60);
-    while !children.iter().all(|c| has_open(c.id(), &lock_file)) {
-        if Instant::now() >= end {
-            for child in &mut children {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            panic!("a preparation never reached its lock");
-        }
-        sleep(Duration::from_millis(20));
-    }
-    drop(held);
-    let both = children.map(|child| {
-        let pid = child.id();
-        let out = finished(child.wait_with_output().unwrap());
-        assert_eq!(owned_by(pid), Vec::<String>::new(), "{}", text(&out.stderr));
-        out
-    });
     for out in &both {
         assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     }
@@ -907,13 +1029,16 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
     assert_eq!(pip_list(&deps), ["bhone", "bhtwo"].map(String::from).into());
 
     // Served bytes that do not match the pinned hash are not installed, and nothing is stamped.
-    let (url, asked) = registry(tampered(&packages));
-    requirements(source.path(), &url, &packages);
-    let home = tmp.path().join("tampered");
-    let out = clean(
-        tmp.path(),
-        &mut applying(tmp.path(), &home, "python", source.path()),
-    );
+    let (tmp, asked, out) = past_stalls(|| {
+        let (url, asked) = registry(tampered(&packages));
+        let source = tempfile::tempdir().unwrap();
+        requirements(source.path(), &url, &packages);
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let mut command = applying(tmp.path(), &home, "python", source.path());
+        let out = clean(tmp.path(), &mut command)?;
+        Ok((tmp, asked, out))
+    });
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
     let err = text(&out.stderr);
     assert!(
@@ -921,7 +1046,10 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
         "{err}"
     );
     assert!(!asked.lock().unwrap().is_empty());
-    assert_eq!(entries(&home.join("cache/deps/python")), [".lock"]);
+    assert_eq!(
+        entries(&tmp.path().join("home/cache/deps/python")),
+        [".lock"]
+    );
 }
 
 #[test]
@@ -931,15 +1059,20 @@ fn prepare_typescript_apply_ignores_scripts() {
     }
     assert_pulled(images::NODE.reference);
     let packages = packages();
-    let (url, asked) = registry(packages.files.clone());
     let source = tempfile::tempdir().unwrap();
-    npm_project(source.path(), &url, &packages);
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let out = clean(
-        tmp.path(),
-        &mut applying(tmp.path(), &home, "typescript", source.path()),
-    );
+    // From a fresh home and a fresh registry record on each attempt.
+    let apply = |files: BTreeMap<String, Vec<u8>>| {
+        past_stalls(|| {
+            let (url, asked) = registry(files.clone());
+            npm_project(source.path(), &url, &packages);
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let mut command = applying(tmp.path(), &home, "typescript", source.path());
+            let out = clean(tmp.path(), &mut command)?;
+            Ok((tmp, home, asked, out))
+        })
+    };
+    let (_tmp, home, asked, out) = apply(packages.files.clone());
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(
         text(&out.stderr).contains("prepare: step 2/3: npm ci"),
@@ -963,13 +1096,7 @@ fn prepare_typescript_apply_ignores_scripts() {
     assert_modes(&deps);
     assert_eq!(*asked.lock().unwrap(), [format!("/{TARBALL}")]);
 
-    let (url, asked) = registry(tampered(&packages));
-    npm_project(source.path(), &url, &packages);
-    let home = tmp.path().join("tampered");
-    let out = clean(
-        tmp.path(),
-        &mut applying(tmp.path(), &home, "typescript", source.path()),
-    );
+    let (_tmp, home, asked, out) = apply(tampered(&packages));
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
     let err = text(&out.stderr);
     assert!(
@@ -989,7 +1116,9 @@ fn isolated_network_fetch_is_inconclusive_with_prepare_remedy() {
     let cache = prepared_home().join("cache");
     let load = |kind| fixture::load(kind, "standard", &FixtureSource::Embedded).unwrap();
 
-    let python = Python::isolated(prepare::mapping(prepare::Runtime::Python, &cache).unwrap());
+    let new_python =
+        || Python::isolated(prepare::mapping(prepare::Runtime::Python, &cache).unwrap());
+    let mut python = new_python();
     let fx = load(RuntimeKind::PythonPytest);
     let in_test = "import urllib.request\n\ndef test_x():\n    urllib.request.urlopen('https://pypi.org/simple/', timeout=10)\n";
     for body in [
@@ -1002,7 +1131,9 @@ fn isolated_network_fetch_is_inconclusive_with_prepare_remedy() {
     ] {
         let mut suite = fx.suites[0].clone();
         suite.text = body.to_owned();
-        let obs = python.run_suite(&fx, &fx.productions[0], &suite);
+        let obs = observe(&mut python, &new_python, |rt| {
+            rt.run_suite(&fx, &fx.productions[0], &suite)
+        });
         assert_eq!(obs.status, CheckStatus::Inconclusive, "{obs:?}");
         assert_eq!(obs.error_class, Some(ErrorClass::Dependency), "{obs:?}");
         assert_eq!(obs.remedy.as_deref(), Some(REMEDY));
@@ -1042,26 +1173,33 @@ fn isolated_network_fetch_is_inconclusive_with_prepare_remedy() {
     ] {
         let mut suite = fx.suites[0].clone();
         suite.text = body.to_owned();
-        let obs = python.run_suite(&fx, &fx.productions[0], &suite);
+        let obs = observe(&mut python, &new_python, |rt| {
+            rt.run_suite(&fx, &fx.productions[0], &suite)
+        });
         assert_eq!(obs.error_class, class, "{body}: {obs:?}");
         assert_ne!(obs.remedy.as_deref(), Some(REMEDY), "{body}");
     }
     let mut production = fx.productions[0].clone();
     production.text = "import no_such_module\n\ndef retries(n):\n    return n\n".to_owned();
-    let probe = python.probe(&fx, &production, &fx.probe_args).observation;
+    let probe = observe(&mut python, &new_python, |rt| {
+        rt.probe(&fx, &production, &fx.probe_args).observation
+    });
     assert_eq!(probe.error_class, Some(ErrorClass::Dependency), "{probe:?}");
 
     // A result file the collector refuses is inconclusive, never an empty pass.
     let mut suite = fx.suites[0].clone();
     suite.text = "import atexit, os\n\ndef swap():\n    os.remove('junit.xml')\n    os.symlink('/etc/passwd', 'junit.xml')\n\natexit.register(swap)\n\ndef test_x():\n    pass\n".to_owned();
-    let obs = python.run_suite(&fx, &fx.productions[0], &suite);
+    let obs = observe(&mut python, &new_python, |rt| {
+        rt.run_suite(&fx, &fx.productions[0], &suite)
+    });
     assert_eq!(obs.status, CheckStatus::Inconclusive, "{obs:?}");
     assert_eq!(obs.error_class, Some(ErrorClass::Protocol), "{obs:?}");
     let remedy = obs.remedy.unwrap_or_default();
     assert!(remedy.contains("`junit.xml` was not collected"), "{remedy}");
 
-    let typescript =
-        Typescript::isolated(prepare::mapping(prepare::Runtime::Typescript, &cache).unwrap());
+    let new_typescript =
+        || Typescript::isolated(prepare::mapping(prepare::Runtime::Typescript, &cache).unwrap());
+    let mut typescript = new_typescript();
     let fx = load(RuntimeKind::TypescriptVitest);
     let remedy = "blindhunk demo prepare --runtime typescript --apply";
     for body in [
@@ -1073,7 +1211,9 @@ fn isolated_network_fetch_is_inconclusive_with_prepare_remedy() {
     ] {
         let mut suite = fx.suites[0].clone();
         suite.text = body.to_owned();
-        let obs = typescript.run_suite(&fx, &fx.productions[0], &suite);
+        let obs = observe(&mut typescript, &new_typescript, |rt| {
+            rt.run_suite(&fx, &fx.productions[0], &suite)
+        });
         assert_eq!(obs.status, CheckStatus::Inconclusive, "{body}: {obs:?}");
         assert_eq!(
             obs.error_class,
@@ -1115,16 +1255,18 @@ fn isolated_network_fetch_is_inconclusive_with_prepare_remedy() {
     ] {
         let mut suite = fx.suites[0].clone();
         suite.text = body.to_owned();
-        let obs = typescript.run_suite(&fx, &fx.productions[0], &suite);
+        let obs = observe(&mut typescript, &new_typescript, |rt| {
+            rt.run_suite(&fx, &fx.productions[0], &suite)
+        });
         assert_eq!(obs.error_class, class, "{body}: {obs:?}");
         assert_ne!(obs.remedy.as_deref(), Some(remedy), "{body}");
     }
     let mut production = fx.productions[0].clone();
     production.text =
         "import 'no-such-module';\nexport function retries(n) { return n; }\n".to_owned();
-    let probe = typescript
-        .probe(&fx, &production, &fx.probe_args)
-        .observation;
+    let probe = observe(&mut typescript, &new_typescript, |rt| {
+        rt.probe(&fx, &production, &fx.probe_args).observation
+    });
     assert_eq!(probe.error_class, Some(ErrorClass::Dependency), "{probe:?}");
     assert!(!runtime::cancel_requested());
 }
@@ -1353,9 +1495,14 @@ fn isolated_equals_trusted_local(runtime: &str, image: &str, test: &str) {
     let mut before = Vec::new();
     tree(&checkout.dir, &mut before);
     let started = Instant::now();
-    let mut command = blindhunk(tmp.path(), &home, &args);
-    command.env("PATH", path).current_dir(&checkout.dir);
-    let isolated = report(&clean(tmp.path(), &mut command), 0);
+    let isolated = past_stalls(|| {
+        // The calls are counted below: those of a stalled attempt are not this run's.
+        let _ = fs::remove_file(&log);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut command = blindhunk(tmp.path(), &home, &args);
+        command.env("PATH", &path).current_dir(&checkout.dir);
+        Ok(report(&clean(tmp.path(), &mut command)?, 0))
+    });
     println!("isolated {runtime} demo: {:.1?}", started.elapsed());
     let mut after = Vec::new();
     tree(&checkout.dir, &mut after);
@@ -1441,7 +1588,10 @@ fn demo_reports_each_tier_and_refusal_validate_against_schema() {
         ),
         ("refusal", &JSON[..], none, 2, TrustTier::Isolated, refused),
     ] {
-        let out = run(tmp.path(), &home, args);
+        let out = past_stalls(|| {
+            let out = run(tmp.path(), &home, args);
+            stalled_run(&out).map_or(Ok(out), Err)
+        });
         assert_eq!(
             out.status.code(),
             Some(code),

@@ -52,6 +52,8 @@ pub struct Entries {
     pub files: Vec<StoreFile>,
     /// What has the name of a store file or directory and is a symlink or of another type.
     pub wrong: Vec<PathBuf>,
+    /// What could not be examined or listed, each with why: nothing of it is in `files`.
+    pub unread: Vec<(PathBuf, StoreError)>,
 }
 
 #[derive(Debug)]
@@ -104,12 +106,16 @@ impl ReadOnlyStore {
     /// The store's own directories and files (DEC-024): never a symlink, never anything below
     /// `<cache>/deps` or `<data>/journal`, nothing of an unmarked store directory.
     pub fn files(&self) -> Result<Vec<StoreFile>, StoreError> {
-        self.entries().map(|all| all.files).map_err(|(_, e)| e)
+        let all = self.entries();
+        match all.unread.into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok(all.files),
+        }
     }
 
-    /// `files`, and apart from it what that leaves out for its type. The error names the path that
-    /// could not be examined.
-    pub fn entries(&self) -> Result<Entries, (PathBuf, StoreError)> {
+    /// `files`, and apart from it what that leaves out for its type or because it cannot be
+    /// examined.
+    pub fn entries(&self) -> Entries {
         let mut out = Entries::default();
         let data: &[&str] = &["history.sqlite", DB, LOCK];
         for (base, names, is_data) in [
@@ -119,25 +125,30 @@ impl ReadOnlyStore {
             if !marked(base) {
                 continue;
             }
-            push(&mut out, base, true)?;
-            push(&mut out, &base.join(MARKER), false)?;
+            push(&mut out, base, true);
+            push(&mut out, &base.join(MARKER), false);
             let roots = base.join("roots");
-            if push(&mut out, &roots, true)? {
-                for (_, dir, _) in root_entries(base).map_err(|e| (roots.clone(), e))? {
-                    if push(&mut out, &dir, true)? {
-                        push_named(&mut out, &dir, names)?;
+            if push(&mut out, &roots, true) {
+                match root_entries(base) {
+                    Ok(all) => {
+                        for (_, dir, _) in all {
+                            if push(&mut out, &dir, true) {
+                                push_named(&mut out, &dir, names);
+                            }
+                        }
                     }
+                    Err(e) => out.unread.push((roots, e)),
                 }
             }
             if is_data {
-                push(&mut out, &base.join("key"), false)?;
+                push(&mut out, &base.join("key"), false);
                 let user = base.join(USER_DIR);
-                if push(&mut out, &user, true)? {
-                    push_named(&mut out, &user, &[DB, LOCK])?;
+                if push(&mut out, &user, true) {
+                    push_named(&mut out, &user, &[DB, LOCK]);
                 }
             }
         }
-        Ok(out)
+        out
     }
 
     /// Runs `query` on the database at `path`, whose newest known schema is `latest`, opened by the
@@ -174,8 +185,8 @@ impl ReadOnlyStore {
 }
 
 /// Adds `path` when it is a directory (`dir`) or a regular file, and says whether it was; what is
-/// there as something else goes to `wrong`.
-fn push(out: &mut Entries, path: &Path, dir: bool) -> Result<bool, (PathBuf, StoreError)> {
+/// there as something else goes to `wrong`, what cannot be examined to `unread`.
+fn push(out: &mut Entries, path: &Path, dir: bool) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(m) if (dir && m.is_dir()) || (!dir && m.is_file()) => {
             out.files.push(StoreFile {
@@ -183,15 +194,13 @@ fn push(out: &mut Entries, path: &Path, dir: bool) -> Result<bool, (PathBuf, Sto
                 mode: m.mode() & 0o7777,
                 dir,
             });
-            Ok(true)
+            return true;
         }
-        Ok(_) => {
-            out.wrong.push(path.to_owned());
-            Ok(false)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err((path.to_owned(), StoreError::io(path, &e))),
+        Ok(_) => out.wrong.push(path.to_owned()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => out.unread.push((path.to_owned(), StoreError::io(path, &e))),
     }
+    false
 }
 
 /// Whether `name` is the store file `known`: a database with its sidecars and backups, or the lock
@@ -205,16 +214,18 @@ pub(super) fn is_store_name(name: &OsStr, known: &str) -> bool {
 }
 
 /// The regular files of `dir` that are one of the store files `known`.
-fn push_named(out: &mut Entries, dir: &Path, known: &[&str]) -> Result<(), (PathBuf, StoreError)> {
-    let failed = |e| (dir.to_owned(), StoreError::io(dir, &e));
-    for entry in std::fs::read_dir(dir).map_err(failed)? {
-        let entry = entry.map_err(failed)?;
+fn push_named(out: &mut Entries, dir: &Path, known: &[&str]) {
+    let all = std::fs::read_dir(dir).and_then(|all| all.collect::<std::io::Result<Vec<_>>>());
+    let all = match all {
+        Ok(all) => all,
+        Err(e) => return out.unread.push((dir.to_owned(), StoreError::io(dir, &e))),
+    };
+    for entry in all {
         let name = entry.file_name();
         if known.iter().any(|k| is_store_name(&name, k)) {
-            push(out, &entry.path(), false)?;
+            push(out, &entry.path(), false);
         }
     }
-    Ok(())
 }
 
 /// Which file a database was, and which were its sidecars.
@@ -699,13 +710,16 @@ mod tests {
                     .collect()
             };
             assert_eq!(std::fs::metadata(&paths[1]).unwrap().len(), 0);
+            // Held to the end: closing any descriptor of the `-shm` here drops the writer's locks
+            // on it, and the reader would meet no living writer.
+            let shm = std::fs::File::open(&paths[2]).unwrap();
             for rows in [0, 1] {
                 if rows == 1 {
                     // The writer's row is in the `-wal` alone.
                     live.execute("INSERT INTO t VALUES (1)", []).unwrap();
                 }
                 // A write to a page of the `-shm` shows in its ctime only after a write-back.
-                std::fs::File::open(&paths[2]).unwrap().sync_all().unwrap();
+                shm.sync_all().unwrap();
                 let before = look();
                 // Past the coarse clock of the file system.
                 std::thread::sleep(Duration::from_millis(20));
@@ -827,26 +841,53 @@ mod tests {
     #[test]
     fn the_setup_view_names_the_cure_of_an_unfinished_write() {
         let dir = tempfile::tempdir().unwrap();
-        let (db, copy) = (dir.path().join("a.sqlite"), dir.path().join("b.sqlite"));
+        let db = dir.path().join("a.sqlite");
         let live = writer(&db);
         live.execute("INSERT INTO t VALUES (1)", []).unwrap();
-        for suffix in ["", "-wal", "-shm"] {
-            let mut bytes = std::fs::read(dir.path().join(format!("a.sqlite{suffix}"))).unwrap();
-            if suffix == "-wal" {
-                bytes.truncate(32);
-                bytes[16] ^= 1;
-            }
-            std::fs::write(dir.path().join(format!("b.sqlite{suffix}")), bytes).unwrap();
+        for (scope, cure) in [
+            (
+                "BH-ROOT-0123456789abcdef",
+                "`blindhunk install repair --yes`",
+            ),
+            (USER_DIR, "`blindhunk install repair --scope user --yes`"),
+        ] {
+            let held = dir.path().join(scope);
+            std::fs::create_dir(&held).unwrap();
+            let copy = held.join("b.sqlite");
+            let refusal = |end| {
+                for suffix in ["", "-wal", "-shm"] {
+                    let from = dir.path().join(format!("a.sqlite{suffix}"));
+                    let mut bytes = std::fs::read(from).unwrap();
+                    if suffix == "-wal" {
+                        bytes.truncate(32);
+                        bytes[16] ^= 1;
+                    }
+                    std::fs::write(held.join(format!("b.sqlite{suffix}")), bytes).unwrap();
+                }
+                if end == "wal_without_shm" {
+                    std::fs::remove_file(held.join("b.sqlite-shm")).unwrap();
+                }
+                let refused = SetupView { path: copy.clone() }.pending().unwrap_err();
+                refused.to_string()
+            };
+            let finishes = format!(
+                "run {cure}, which also ends an unfinished install and creates deleted blocks again"
+            );
+            assert_eq!(
+                refusal("unfinished_write"),
+                format!(
+                    "{} cannot be read (unfinished_write): a write was not finished; {finishes}",
+                    copy.display()
+                )
+            );
+            assert_eq!(
+                refusal("wal_without_shm"),
+                format!(
+                    "{} cannot be read without changing it (wal_without_shm); close other blindhunk processes, then retry; if none is running, {finishes}",
+                    copy.display()
+                )
+            );
         }
-        let refused = SetupView { path: copy.clone() }.pending().unwrap_err();
-        assert_eq!(
-            refused.to_string(),
-            StoreError::Store(format!(
-                "{} cannot be read (unfinished_write): a write was not finished; run the command that was interrupted again",
-                copy.display()
-            ))
-            .to_string()
-        );
     }
 
     #[test]

@@ -368,6 +368,16 @@ impl SetupView {
         probe(&self.path, Self::latest(), || (), |_, _| Ok(())).state
     }
 
+    /// The writer that finishes what a killed one left: only a write heals it. It is the repair, as
+    /// for `doctor`: never a command that trusts the repository's configuration.
+    fn cure(&self) -> String {
+        let user = self.path.parent().is_some_and(|d| d.ends_with(USER_DIR));
+        let scope = if user { " --scope user" } else { "" };
+        format!(
+            "run `blindhunk install repair{scope} --yes`, which also ends an unfinished install and creates deleted blocks again"
+        )
+    }
+
     fn read<T: Default>(
         &self,
         mut query: impl FnMut(&Connection) -> rusqlite::Result<T>,
@@ -396,7 +406,8 @@ impl SetupView {
                 Some(busy @ StoreError::Busy(_)) => busy,
                 Some(StoreError::Store(_)) if reason == "unfinished_write" => {
                     StoreError::Store(format!(
-                        "{shown} cannot be read ({reason}): a write was not finished; run the command that was interrupted again"
+                        "{shown} cannot be read ({reason}): a write was not finished; {}",
+                        self.cure()
                     ))
                 }
                 Some(StoreError::Store(cause)) => {
@@ -407,7 +418,12 @@ impl SetupView {
                     };
                     StoreError::Store(format!("{shown} cannot be read ({reason}): {why}: {cause}"))
                 }
-                // The store changed, or a `-wal` has no `-shm`: a later try can succeed.
+                // A `-wal` without its `-shm` may also be what a killed process left.
+                None if reason == "wal_without_shm" => StoreError::Store(format!(
+                    "{shown} cannot be read without changing it ({reason}); close other blindhunk processes, then retry; if none is running, {}",
+                    self.cure()
+                )),
+                // The store changed: a later try can succeed.
                 None => StoreError::Store(format!(
                     "{shown} cannot be read without changing it ({reason}); close other blindhunk processes, then retry"
                 )),
