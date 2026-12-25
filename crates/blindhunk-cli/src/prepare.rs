@@ -519,9 +519,21 @@ mod unix {
             Termination::Exited(code) => {
                 let said = [&result.stderr, &result.stdout].map(|b| String::from_utf8_lossy(b));
                 let said = said.iter().find(|s| !s.trim().is_empty());
-                let lines: Vec<&str> = said.map_or_else(Vec::new, |s| s.trim().lines().collect());
+                let mut lines: Vec<&str> =
+                    said.map_or_else(Vec::new, |s| s.trim().lines().collect());
+                // npm ends on the path of a log inside the container, which is gone by now.
+                lines.retain(|line| {
+                    !line.contains("complete log of this") && !line.contains("_logs/")
+                });
+                let mut tail = lines.split_off(lines.len().saturating_sub(3));
+                let is_code = |line: &&str| {
+                    line.starts_with("npm error code ") || line.starts_with("npm ERR! code ")
+                };
+                if let Some(line) = lines.into_iter().find(is_code) {
+                    tail.insert(0, line);
+                }
                 // Redacted before the cut, which could drop the `@` that marks a login.
-                let tail = redact_url(&lines[lines.len().saturating_sub(3)..].join("\n"));
+                let tail = redact_url(&tail.join("\n"));
                 let tail: String = tail.chars().take(600).collect();
                 Err(format!("`{program}` exited {code}: {tail}"))
             }
@@ -833,6 +845,23 @@ mod tests {
         result.stderr = format!("{} {said}", "x".repeat(578)).into_bytes();
         let why = unix::judge("pip", &result).unwrap_err();
         assert!(why.len() > 500 && !why.contains("hunter2"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_failure_names_its_code() {
+        use blindhunk_runner::outcome::Termination;
+        let mut result = refused_step();
+        result.termination = Termination::Exited(1);
+        for code in ["npm error code EINTEGRITY", "npm ERR! code EINTEGRITY"] {
+            let said = format!(
+                "{code}\nfirst\nsecond\nthird\nnpm error A complete log of this run can be found in:\nnpm error     /tmp/x/.npm/_logs/debug-0.log\n"
+            );
+            result.stderr = said.into_bytes();
+            let why = unix::judge("/usr/local/bin/npm", &result).unwrap_err();
+            let kept = format!("`/usr/local/bin/npm` exited 1: {code}\nfirst\nsecond\nthird");
+            assert_eq!(why, kept);
+        }
     }
 
     #[test]

@@ -307,8 +307,15 @@ What a warning on stderr or an entry in `run.execution.residual_risks` asks of y
   commands again, or remove it yourself. The journal entry stays until then. A timeout, cancel, cap or unmeasured cap
   keeps its cause; a run that would have ended `Exited` or `Signaled` ends in an error instead, and when a container
   cannot be removed, a refused run becomes `internal` too;
-- `journal not recovered: …; fix or delete that directory`: the journal directory cannot be read, or is not a directory
-  only this user can write. Nothing is recovered until it is fixed or deleted;
+- `journal not recovered: …; fix the owner or mode of that directory, or move aside what is not a directory, and never
+  delete it`: the journal directory cannot be read, or is not a directory only this user can write. A file or a dangling
+  link at its path is not mended by owner or mode: move it aside. Nothing is recovered until it is fixed, and the entries
+  of the directory name what earlier runs still hold, so deleting it loses that;
+- `cannot open it`, `cannot examine it`, `cannot lock it` or `cannot read it`, for one journal file: the entry stays, and
+  it may still hold a container `bh-<id>`, a `bh-work-` scratch directory and processes in another pid namespace. Fix
+  what the warning says, or clean those up by hand when no run is using them and delete the file;
+- `cannot delete it: …`: the run of the entry is cleaned up, or never started, but the file stays. Fix the permissions
+  of the journal directory;
 - a journal file of an unknown version, or one that is not this user's alone to write, is left alone: inspect it and
   delete it yourself;
 - `written on another machine, which has to recover it; left alone`: run one of these commands on that machine. A

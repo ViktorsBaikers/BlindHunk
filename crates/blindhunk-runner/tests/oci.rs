@@ -1855,6 +1855,37 @@ fn a_cancelled_create_that_may_still_land_is_told() {
     }
 }
 
+/// DEC-030: a watch that the cleanup deadline cuts short tells the container that may still
+/// land, and does not end the run, so its journal entry stays.
+#[test]
+fn a_watch_cut_short_by_the_cleanup_deadline_keeps_the_entry() {
+    let _watchdog = watchdog();
+    let tmp = tempfile::tempdir().unwrap();
+    let id = run_id("cut-short");
+    let made = tmp.path().join("made");
+    let fake = script(
+        &dir_in(tmp.path(), "bin").join("docker"),
+        &format!(
+            "case \"$1\" in create) : > '{}'; exec sleep 20;; ps) ;; info) echo 8 x;; *) echo x;; esac\n",
+            made.display()
+        ),
+    );
+    let mut ctx = ctx_with(&dir_in(tmp.path(), "temp"), &id, fake);
+    ctx.cancel_cleanup = Duration::ZERO;
+    let ending = Arc::new(Ending::default());
+    ctx.observer = Some(ending.clone());
+    ctx.cancel = Arc::new(move || made.exists());
+    let r = blindhunk_runner::execute(&iso("true"), &ctx);
+    assert_eq!(r.termination, Termination::Cancelled);
+    let may = format!(
+        "left behind: a failed `docker create` may still land as container bh-{id}, \
+         and the next start removes it"
+    );
+    let risks = &r.execution.residual_risks;
+    assert!(risks.contains(&may), "{risks:?}");
+    assert!(!ending.ended.load(Ordering::SeqCst), "the entry was ended");
+}
+
 /// DEC-049 item 14: a `create` that gave no id may still land when its client was killed or ended
 /// with a status above 128, or the run is cancelled by the end of the watch. A plain refusal and a
 /// client that never started leave nothing to come; a container that was listed has landed.

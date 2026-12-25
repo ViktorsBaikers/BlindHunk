@@ -342,7 +342,7 @@ pub fn recover(dir: &Path, ctx: &Context) -> RecoverReport {
         Err(e) => {
             if e.kind() != io::ErrorKind::NotFound {
                 report.warnings.push(format!(
-                    "journal not recovered: {e}; fix or delete that directory"
+                    "journal not recovered: {e}; fix the owner or mode of that directory, or move aside what is not a directory, and never delete it"
                 ));
             }
             return report;
@@ -499,10 +499,13 @@ fn recover_one(
     docker_until: &mut Option<Instant>,
     recovered: &mut u32,
 ) -> Result<(), String> {
-    let gone = |e: io::Error| match e.kind() {
-        io::ErrorKind::NotFound => Ok(()),
-        _ => Err(e.to_string()),
+    // An entry that nothing is read from names nothing; its file name gives the container's name.
+    let may_hold = |why: String| {
+        format!(
+            "{why}; it may still hold a container bh-{id}, a bh-work- scratch directory and processes in another pid namespace"
+        )
     };
+    let not = |what: &str, e: io::Error| may_hold(format!("cannot {what} it: {e}"));
     // No symlink is followed, a FIFO in the file's place does not block, and nothing is created.
     let open = |append| {
         OpenOptions::new()
@@ -517,33 +520,35 @@ fn recover_one(
         _ => Err(e),
     }) {
         Ok(file) => file,
-        Err(e) => return gone(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(not("open", e)),
     };
-    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| not("examine", e))?;
     if !meta.is_file() || meta.uid() != euid() || meta.mode() & 0o022 != 0 {
-        return Err("not a private file of this user; left alone".into());
+        return Err(may_hold(
+            "not a private file of this user; left alone".into(),
+        ));
     }
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(()),
-        Err(TryLockError::Error(e)) => return Err(e.to_string()),
+        Err(TryLockError::Error(e)) => return Err(not("lock", e)),
     }
     let _held = Unlock(&file);
     // Another sweep finished this entry between the open and the lock.
-    if file.metadata().map_err(|e| e.to_string())?.nlink() == 0 {
+    if file.metadata().map_err(|e| not("examine", e))?.nlink() == 0 {
         return Ok(());
     }
     let mut bytes = Vec::new();
     (&file)
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    // No start record to name what is held, but the file name gives the container's name.
-    let unread = |why: &str| format!("{why}; left alone; it may still hold a container bh-{id}");
+        .map_err(|e| not("read", e))?;
+    let unread = |why: &str| may_hold(format!("{why}; left alone"));
     if bytes.len() as u64 > MAX_BYTES {
         return Err(unread("too large"));
     }
-    let records = parse(&bytes)?;
+    let records = parse(&bytes).map_err(may_hold)?;
     let Some(Record::Start(start)) = records.first() else {
         if bytes.contains(&b'\n') {
             return Err(unread("its start record cannot be read"));
@@ -551,7 +556,8 @@ fn recover_one(
         // Cut off before anything could run, or being written right now.
         let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
         if age.is_some_and(|age| age >= GRACE) {
-            return fs::remove_file(path).or_else(gone);
+            // It was cut off before anything ran, so it holds nothing.
+            return remove_entry(path);
         }
         return Ok(());
     };
@@ -668,7 +674,15 @@ fn recover_one(
     match failed {
         Some(why) => Err(held(&why)),
         None if waiting => Ok(()),
-        None => fs::remove_file(path).or_else(gone).map_err(|e| held(&e)),
+        None => remove_entry(path).map_err(|e| held(&e)),
+    }
+}
+
+/// Deletes the entry at `path`, which another sweep may have deleted already.
+fn remove_entry(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(format!("cannot delete it: {e}")),
+        _ => Ok(()),
     }
 }
 

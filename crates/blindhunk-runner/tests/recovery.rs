@@ -542,6 +542,75 @@ fn failed_create_entry_outlives_an_empty_sweep_and_removes_a_late_container() {
     }
 }
 
+/// DEC-030: a warning about an entry that could not be dealt with names what may remain.
+#[test]
+fn recovery_warnings_name_what_may_remain() {
+    let _watchdog = watchdog();
+    let (_tmp, tmp) = temp();
+    let journal = dir_in(&tmp, "journal");
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Not to be opened, twice, and not to be read.
+    dir_in(&journal, "run-dir.jsonl");
+    let closed = Entry::new("run-closed", &tmp).write(&journal, &[]);
+    mode(&closed, 0o000);
+    let entry = Entry::new("run-v2", &tmp);
+    let path = entry.write(&journal, &[]);
+    fs::write(&path, entry.lines(&[]).replace("\"v\":1", "\"v\":2")).unwrap();
+    let shared = Entry::new("run-shared", &tmp).write(&journal, &[]);
+    mode(&shared, 0o666);
+    let report = recover(&journal, &ctx(&tmp));
+    let warnings = &report.warnings;
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    for (id, why) in [
+        ("run-dir", "cannot open it"),
+        ("run-closed", "cannot open it"),
+        ("run-v2", "unknown journal version"),
+        ("run-shared", "not a private file"),
+    ] {
+        let held = format!(
+            "it may still hold a container bh-{id}, a bh-work- scratch directory and processes in another pid namespace"
+        );
+        let named = format!("{id}.jsonl");
+        let said = warnings.iter().find(|w| w.contains(&named)).unwrap();
+        assert!(said.contains(why) && said.contains(&held), "{said}");
+    }
+
+    // Finished, or cut off before anything ran, but not to be deleted.
+    fs::remove_dir(journal.join("run-dir.jsonl")).unwrap();
+    for path in [closed, path, shared] {
+        fs::remove_file(path).unwrap();
+    }
+    Entry::new("run-done", &tmp).write(&journal, &[]);
+    let cut = journal.join("run-cut.jsonl");
+    fs::write(&cut, "{\"v\":1").unwrap();
+    mode(&cut, 0o600);
+    let file = fs::File::options().write(true).open(&cut).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(601))
+        .unwrap();
+    mode(&journal, 0o500);
+    let report = recover(&journal, &ctx(&tmp));
+    let warnings = &report.warnings;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings.iter().all(|w| w.contains("cannot delete it")),
+        "{warnings:?}"
+    );
+
+    // A directory that another user can write is to be fixed, and never deleted.
+    mode(&journal, 0o777);
+    let report = recover(&journal, &ctx(&tmp));
+    let said = &report.warnings[0];
+    assert!(
+        said.ends_with(
+            "fix the owner or mode of that directory, or move aside what is not a directory, and never delete it"
+        ),
+        "{said}"
+    );
+    mode(&journal, 0o700);
+}
+
 #[test]
 fn recovery_treats_journal_files_as_untrusted() {
     let _watchdog = watchdog();
