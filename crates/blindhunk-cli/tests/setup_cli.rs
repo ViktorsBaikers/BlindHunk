@@ -43,6 +43,18 @@ fn setup_support_aborts_on_real_home() {
     setup_support::refuse_real_home(&env.root.path().join("home"), &passwd, Some(&other));
 }
 
+#[test]
+fn a_closed_directory_does_not_outlive_its_env() {
+    let env = Env::new();
+    let root = env.root.path().to_owned();
+    let shut = env.home.join("shut");
+    std::fs::create_dir_all(shut.join("in")).unwrap();
+    let none = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+    std::fs::set_permissions(&shut, none).unwrap();
+    drop(env);
+    assert!(!root.exists(), "{}", root.display());
+}
+
 /// Each setup command line with the error codes its `--help` lists.
 const COMMANDS: [(&[&str], &str); 10] = [
     (&["doctor"], DOCTOR),
@@ -57,7 +69,7 @@ const COMMANDS: [(&[&str], &str); 10] = [
     (&["config", "approve"], CONFIG),
 ];
 const DOCTOR: &str = "invalid_argument unknown_argument conflicting_arguments io_error \
-    config_invalid config_forbidden concurrent_edit user_modified unsafe_path store_error \
+    adapter_unsupported config_invalid concurrent_edit user_modified unsafe_path store_error \
     store_busy git_failed";
 const INIT: &str = "invalid_argument unknown_argument conflicting_arguments output_exists io_error \
     config_invalid config_forbidden config_relaxation_refused unsafe_path store_error store_busy \

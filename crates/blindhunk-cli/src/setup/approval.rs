@@ -183,13 +183,23 @@ pub(super) fn refuse_foreign_data(data: &Location) -> Result<(), CliError> {
 /// Writes to standard output, `out`, what must have been taken in full before a command changes
 /// anything.
 pub(super) fn show(out: &mut dyn Write, text: &str) -> io::Result<()> {
+    show_on(out, libc::STDOUT_FILENO, "output", text)
+}
+
+/// The same on standard error, `err`, where a `--json` command puts its plan.
+pub(super) fn show_aside(err: &mut dyn Write, text: &str) -> io::Result<()> {
+    show_on(err, libc::STDERR_FILENO, "error", text)
+}
+
+fn show_on(to: &mut dyn Write, fd: libc::c_int, name: &str, text: &str) -> io::Result<()> {
     // SAFETY: `F_GETFL` takes no pointer.
-    let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
-    // Rust's `stdout` reports a write to a descriptor that is not open for writing as done.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // Rust's standard streams report a write to a descriptor that is not open for writing as done.
     if !matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR) {
-        return Err(io::Error::other("standard output is not open for writing"));
+        let why = format!("standard {name} is not open for writing");
+        return Err(io::Error::other(why));
     }
-    out.write_all(text.as_bytes()).and_then(|()| out.flush())
+    to.write_all(text.as_bytes()).and_then(|()| to.flush())
 }
 
 /// A failure that no layer of the configuration is at fault for.

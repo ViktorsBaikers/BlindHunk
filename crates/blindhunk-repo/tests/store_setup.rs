@@ -365,6 +365,10 @@ fn corrupt_or_foreign_db_is_unverified() {
     fs::write(side(&file, "-wal"), [1; 100]).unwrap();
     fs::write(side(&file, "-shm"), vec![0; 32768]).unwrap();
     unreadable("an empty database with sidecars", "disk I/O error");
+    let view = w.read().setup(SetupScope::Project(ROOT)).expect("a view");
+    let text = view.pending().unwrap_err().to_string();
+    assert!(text.contains("-wal` aside and keep it"), "{text}");
+    assert!(!text.contains("install repair"), "{text}");
     fs::remove_file(side(&file, "-wal")).unwrap();
     fs::remove_file(side(&file, "-shm")).unwrap();
 

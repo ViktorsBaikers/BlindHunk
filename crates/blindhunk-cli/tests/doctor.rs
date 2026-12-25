@@ -1402,7 +1402,7 @@ fn moved_link(target: &Path, link: &Path) -> String {
     let dir = target.parent().unwrap().display();
     let (from, to) = (target.display(), link.display());
     format!(
-        "copy {dir} elsewhere, then move {from} in place of the link {to}, and {from}-wal and {from}-shm, where they are, to {to}-wal and {to}-shm, then rerun blindhunk doctor"
+        "close other blindhunk processes and copy {dir} elsewhere, then move {from} in place of the link {to}, and {from}-wal and {from}-shm, where they are, to {to}-wal and {to}-shm, then rerun blindhunk doctor"
     )
 }
 
@@ -1874,6 +1874,33 @@ fn what_lies_beside_a_database_link_is_kept_and_moved_aside_first() {
     }
 }
 
+/// SQLite would roll a journal that lies beside the link into the database that takes its place.
+#[test]
+fn a_journal_beside_a_database_link_is_moved_aside_too() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let db = history(&env, &repo);
+    let other = base(&env).join("other");
+    fs::create_dir(&other).unwrap();
+    let target = other.join("h.sqlite");
+    fs::rename(&db, &target).unwrap();
+    symlink(&target, &db).unwrap();
+    write(&beside(&db, "-journal"), "x", 0o600);
+    let at = db.display();
+    let three = format!("{at}-wal, {at}-shm and {at}-journal");
+    let two = format!("move {at}-wal and {at}-shm, where they are, aside");
+    let remedy =
+        moved_over(&target, &db).replacen(&two, &format!("move {three}, where they are, aside"), 1);
+    expect_store(&report(&env, &repo), "untrusted", &db, &remedy);
+
+    fs::remove_file(&db).unwrap();
+    symlink("nowhere", &db).unwrap();
+    let remedy = format!(
+        "close other blindhunk processes, then move {three}, where they are, and the link {at} aside, then rerun blindhunk doctor"
+    );
+    expect_store(&report(&env, &repo), "untrusted", &db, &remedy);
+}
+
 /// A capture makes a new database where the link was, and SQLite deletes a `-wal` it finds there.
 #[test]
 fn what_lies_beside_a_dead_database_link_is_moved_aside_with_it() {
@@ -1982,8 +2009,13 @@ fn the_log_beside_a_journal_link_stays_with_it() {
     let held = db.parent().unwrap().display();
     let (dir, from, at) = (other.display(), target.display(), db.display());
     let remedy = format!(
-        "close other blindhunk processes and copy {dir} and {held} elsewhere, then move {from} in place of the link {at} and leave {at}-wal and {at}-shm where they are; only if the database cannot be read with them, go back to the copies and move those two aside first, then rerun blindhunk doctor"
+        "close other blindhunk processes and copy {dir} and {held} elsewhere, then move {from} in place of the link {at} and leave {at}-wal and {at}-shm where they are; only if the database cannot be read with them, run `blindhunk install repair --yes`, and only if that fails too, go back to the copies and move those two aside first, then rerun blindhunk doctor"
     );
+    expect_store(&report(&env, &repo), "untrusted", &db, &remedy);
+    // A rollback journal beside the link is not the moved database's.
+    write(&beside(&db, "-journal"), "x", 0o600);
+    let step = format!("elsewhere, then move {at}-journal aside, then move {from} in place");
+    let remedy = remedy.replacen(&format!("elsewhere, then move {from} in place"), &step, 1);
     expect_store(&report(&env, &repo), "untrusted", &db, &remedy);
 }
 
@@ -2891,6 +2923,45 @@ fn a_tag_of_a_base_name_decides_nothing() {
     for name in ["main", "origin/main"] {
         expect(&report, "baselines", name, "available", true, None);
     }
+}
+
+/// For a ref that is not there `rev-parse` takes a branch or tag that spells its full name.
+#[test]
+fn a_ref_that_spells_a_base_name_is_no_base() {
+    for kind in ["branch", "tag"] {
+        let env = Env::new();
+        let repo = base(&env).join("plain");
+        fs::create_dir(&repo).unwrap();
+        git(&env, &repo, &["init", "-q", "-b", "work"]);
+        git(&env, &repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        git(&env, &repo, &[kind, "refs/heads/main"]);
+        let report = report(&env, &repo);
+        expect(&report, "baselines", "base", "missing", true, Some(NO_BASE));
+        assert_eq!(ids(&report, "baselines"), ["history", "base"], "{kind}");
+    }
+}
+
+/// A reftable holds a symbolic ref as no file, so the remedy cannot be to make one readable.
+#[test]
+fn a_dangling_alias_branch_in_a_reftable_is_removed_by_its_name() {
+    let env = Env::new();
+    let repo = base(&env).join("tables");
+    fs::create_dir(&repo).unwrap();
+    let init = ["init", "-q", "--ref-format=reftable", "-b", "main"];
+    if !try_git(&env, &repo, &init) {
+        return not_run("this git has no reftable");
+    }
+    git(&env, &repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
+    let master = "refs/heads/master";
+    git(&env, &repo, &["symbolic-ref", master, "refs/heads/main"]);
+    git(&env, &repo, &["branch", "-q", "-m", "main", "trunk"]);
+    let report = report(&env, &repo);
+    let remedy = format!("run `git symbolic-ref -d {master}`, then rerun blindhunk doctor");
+    let at = "master";
+    expect(&report, "baselines", at, "unverified", false, Some(&remedy));
+    git(&env, &repo, &["symbolic-ref", "-d", master]);
+    let healed = self::report(&env, &repo);
+    assert_eq!(ids(&healed, "baselines"), ["history", "base"]);
 }
 
 #[test]

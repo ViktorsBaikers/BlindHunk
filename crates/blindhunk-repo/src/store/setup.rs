@@ -2,6 +2,7 @@
 //! `<data>/roots/<ROOT_ID>/` holds the project scope, `<data>/user/` the user scope (DEC-013).
 
 use super::migrate::{Migration, open_db};
+use super::purge;
 use super::readonly::{DbState, probe};
 use super::{Store, StoreError, db_err, private_dir, random_hex, valid_root_id, write_unmoved};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
@@ -371,6 +372,11 @@ impl SetupView {
     /// The writer that finishes what a killed one left: only a write heals it. It is the repair, as
     /// for `doctor`: never a command that trusts the repository's configuration.
     fn cure(&self) -> String {
+        // Opening an emptied database for writing drops what the log holds, and the repair
+        // refuses it too.
+        if purge::lost_log(&self.path).unwrap_or(false) {
+            return format!("move `{}-wal` aside and keep it", self.path.display());
+        }
         let user = self.path.parent().is_some_and(|d| d.ends_with(USER_DIR));
         let scope = if user { " --scope user" } else { "" };
         format!(
@@ -416,7 +422,14 @@ impl SetupView {
                     } else {
                         "the file is damaged or access to it is not permitted"
                     };
-                    StoreError::Store(format!("{shown} cannot be read ({reason}): {why}: {cause}"))
+                    let emptied = if purge::lost_log(&self.path).unwrap_or(false) {
+                        format!("; it is empty beside a log: {}", self.cure())
+                    } else {
+                        String::new()
+                    };
+                    StoreError::Store(format!(
+                        "{shown} cannot be read ({reason}): {why}: {cause}{emptied}"
+                    ))
                 }
                 // A `-wal` without its `-shm` may also be what a killed process left.
                 None if reason == "wal_without_shm" => StoreError::Store(format!(

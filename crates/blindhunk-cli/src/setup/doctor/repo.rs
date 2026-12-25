@@ -24,7 +24,9 @@ use blindhunk_runner::plan::RunnerMapping;
 use super::Ctx;
 use crate::cli::{CliError, ErrorCode};
 use crate::render::cell;
+use crate::setup::journal::repair_command;
 use crate::setup::paths::{RepoRoot, RootUnsure};
+use crate::setup::registry::Scope;
 use crate::setup::runners;
 
 /// The most packages or manifests that one domain lists.
@@ -903,7 +905,14 @@ fn baselines(root: &RepoRoot, git: Option<&Asked>) -> Vec<Item> {
     let mut items = vec![history];
     let mut unread_table = None;
     for (base, name) in BASES {
-        match git.ask(|git| git.rev_parse_commit(name)) {
+        // Only a ref of exactly this name counts, whatever else `rev-parse` would take for it.
+        let exact = git.ask(|git| git.has_exact_ref(name));
+        let found = match &exact {
+            Ok(true) => git.ask(|git| git.rev_parse_commit(name)),
+            Ok(false) => Ok(None),
+            Err(why) => Err(why.clone()),
+        };
+        match found {
             Ok(Some(_)) => {
                 items.push(Item::new(base, Status::Available));
                 continue;
@@ -921,7 +930,11 @@ fn baselines(root: &RepoRoot, git: Option<&Asked>) -> Vec<Item> {
                 continue;
             }
         };
-        match git.ask(|git| git.why_no_commit(name)) {
+        let why = match exact {
+            Ok(true) => git.ask(|git| git.why_no_commit(name)),
+            _ => git.ask(|git| git.why_unresolved(name)),
+        };
+        match why {
             Ok(NoCommit::NoObject) => items.push(no_object(base, name, common)),
             Ok(why) => {
                 // A reftable that cannot be read is silent but for HEAD.
@@ -941,6 +954,9 @@ fn baselines(root: &RepoRoot, git: Option<&Asked>) -> Vec<Item> {
                         "run `git fetch origin`, then `git remote set-head origin --auto`; if git cannot lock the ref, delete {} first",
                         shown_path(&file)
                     )));
+                } else if why == NoCommit::Dangling && !there(&file) {
+                    // A reftable has no file to make readable.
+                    item.remedy = Some(rerun(format!("run `git symbolic-ref -d {name}`")));
                 }
                 items.push(item);
             }
@@ -1132,12 +1148,27 @@ fn link_remedy(path: &Path) -> String {
         name.push(suffix);
         !matches!(Path::new(&name).symlink_metadata(), Err(e) if gone(&e))
     };
-    // What lies beside a database link would be replayed into, or deleted with, whatever takes
-    // the database's name.
-    let taken = latest(path).is_some() && ["-wal", "-shm"].iter().any(|end| there(path, end));
+    // What lies beside a database link would be replayed or rolled back into, or deleted with,
+    // whatever takes the database's name.
+    let ends = ["-wal", "-shm", "-journal"];
+    let taken = latest(path).is_some() && ends.iter().any(|end| there(path, end));
+    let beside = if there(path, "-journal") {
+        format!("{shown}-wal, {shown}-shm and {shown}-journal")
+    } else {
+        format!("{shown}-wal and {shown}-shm")
+    };
     // A journal is never written through a link, so a `-wal` beside it is the moved database's
     // own when the target has none. A history and a cache are written through theirs: stale.
     let journal = path.ends_with("setup.sqlite") && there(path, "-wal");
+    // An empty regular `-wal` holds nothing, as for `approval::leftover`.
+    let holds_log = |db: &Path| {
+        let mut name = db.as_os_str().to_owned();
+        name.push("-wal");
+        match Path::new(&name).symlink_metadata() {
+            Ok(log) => !log.is_file() || log.len() > 0,
+            Err(e) => !gone(&e),
+        }
+    };
     match path.metadata() {
         Ok(at) => match path.canonicalize() {
             // SQLite keeps the `-wal` and `-shm` of a linked database beside its target.
@@ -1148,16 +1179,24 @@ fn link_remedy(path: &Path) -> String {
                     "then move {from} in place of the link {shown}, and {from}-wal and {from}-shm, where they are, to {shown}-wal and {shown}-shm"
                 );
                 let held = shown_path(path.parent().unwrap_or(path));
-                if journal && !there(&target, "-wal") {
+                if journal && !holds_log(&target) {
+                    let in_user = path.parent().is_some_and(|dir| dir.ends_with("user"));
+                    let scope = if in_user { Scope::User } else { Scope::Project };
+                    let repair = repair_command(scope);
+                    let first = if there(path, "-journal") {
+                        format!("move {shown}-journal aside, then ")
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        "close other blindhunk processes and copy {dir} and {held} elsewhere, then move {from} in place of the link {shown} and leave {shown}-wal and {shown}-shm where they are; only if the database cannot be read with them, go back to the copies and move those two aside first"
+                        "close other blindhunk processes and copy {dir} and {held} elsewhere, then {first}move {from} in place of the link {shown} and leave {shown}-wal and {shown}-shm where they are; only if the database cannot be read with them, run `{repair} --yes`, and only if that fails too, go back to the copies and move those two aside first"
                     )
                 } else if taken {
                     format!(
-                        "close other blindhunk processes and copy {dir} and {held} elsewhere, then move {shown}-wal and {shown}-shm, where they are, aside, {moves}"
+                        "close other blindhunk processes and copy {dir} and {held} elsewhere, then move {beside}, where they are, aside, {moves}"
                     )
                 } else {
-                    format!("copy {dir} elsewhere, {moves}")
+                    format!("close other blindhunk processes and copy {dir} elsewhere, {moves}")
                 }
             }
             _ => format!("replace the link {shown} with what it leads to"),
@@ -1165,7 +1204,7 @@ fn link_remedy(path: &Path) -> String {
         Err(e) if gone(&e) || e.raw_os_error() == Some(libc::ELOOP) => {
             if taken {
                 format!(
-                    "close other blindhunk processes, then move {shown}-wal and {shown}-shm, where they are, and the link {shown} aside"
+                    "close other blindhunk processes, then move {beside}, where they are, and the link {shown} aside"
                 )
             } else {
                 format!("move {shown} aside")

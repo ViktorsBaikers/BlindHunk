@@ -65,7 +65,10 @@ pub fn execute(
     let (report, next, _) = assess(&context(args)?)?;
     let body = match args.format() {
         Format::Json => pretty(&report)?,
-        Format::Text => text(&report) + &format!("\nnext step: {next}\n"),
+        Format::Text => {
+            let line = next.map(|next| format!("\nnext step: {next}\n"));
+            text(&report) + &line.unwrap_or_default()
+        }
     };
     write_report(out, &body, "the doctor report", 0)
 }
@@ -129,13 +132,14 @@ fn fixing(
     let text = args.format() == Format::Text;
     let mut said = if text { listed(&fixes) } else { String::new() };
     let nothing = "nothing to apply: no mechanical fix applies here\n";
+    // Without a fix that can be applied, `--yes` has nothing to offer.
+    let applies = |l: &&Listed| !matches!(l.todo, Todo::Unlisted(_));
+    let writes = mechanical.iter().any(applies);
     if !args.yes {
         if text && mechanical.is_empty() {
             said.push_str(nothing);
         } else if text {
-            // Without a fix that can be applied, `--yes` has nothing to offer.
-            let applies = |l: &&Listed| !matches!(l.todo, Todo::Unlisted(_));
-            if mechanical.iter().any(applies) {
+            if writes {
                 let rerun = rerun_fix(args, only);
                 let _ = writeln!(said, "NOT APPLIED, rerun with --yes: {rerun}");
             }
@@ -145,8 +149,13 @@ fn fixing(
         }
         return write_report(out, &said, "the fix preview", 0);
     }
-    // Nothing is applied that was not shown.
-    approval::show(out, &said).map_err(|e| {
+    // Nothing is applied that was not shown: with `--json` the plan is on standard error.
+    let aside = if text || !writes {
+        Ok(())
+    } else {
+        approval::show_aside(err, &listed(&fixes))
+    };
+    approval::show(out, &said).and(aside).map_err(|e| {
         let why = format!("cannot write the fixes, so nothing was applied: {e}");
         let mut error = CliError::new(ErrorCode::IoError, why);
         error.remedy =
@@ -326,10 +335,10 @@ fn delegate(
         id: id.clone(),
         kind: FixKind::Install,
         paths: Vec::new(),
-        action: format!(
+        action: crate::prepare::as_called(&format!(
             "run `blindhunk demo prepare --runtime {} --apply`",
             runtime.name()
-        ),
+        )),
         route: None,
         handoff: None,
         remedy: None,
@@ -533,7 +542,7 @@ fn cut(items: &mut Vec<Item>, what: &str) {
 }
 
 /// The report and the command of its `next step:` line.
-fn assess(ctx: &Ctx) -> Result<(DoctorReport, String, RepoRoot), CliError> {
+fn assess(ctx: &Ctx) -> Result<(DoctorReport, Option<String>, RepoRoot), CliError> {
     let root = paths::repo_root(&ctx.cwd).map_err(repo::git_failed)?;
     let root_id = paths::root_id(&root).map_err(repo::git_failed)?;
     let mut all = repo::domains(ctx, &root)?;
@@ -558,15 +567,25 @@ fn assess(ctx: &Ctx) -> Result<(DoctorReport, String, RepoRoot), CliError> {
     Ok((report, next, root))
 }
 
-/// The first of the onboarding steps that is still to be taken (architecture, doctor report v1).
+/// Whether `step` is one command that a shell runs as printed: what a remedy adds to a command,
+/// an alternative or a condition, has a comma, a semicolon or ` (or `.
+fn runnable(step: &str) -> bool {
+    (step.starts_with("blindhunk ") || step.starts_with("git "))
+        && !["`", ", ", "; ", " (or "]
+            .iter()
+            .any(|at| step.contains(at))
+}
+
+/// The first of the onboarding steps that is still to be taken (architecture, doctor report v1):
+/// `none` when nothing is open, and nothing where that step is prose (DEC-056 (5)).
 fn next_step(
     report: &DoctorReport,
     first: Option<String>,
     installable: bool,
     remedies: &Remedies,
-) -> String {
+) -> Option<String> {
     if let Some(first) = first {
-        return first;
+        return Some(first).filter(|step| runnable(step));
     }
     let policy = report.domains.iter().find(|d| d.name == DomainName::Policy);
     let repo = policy.and_then(|d| d.items.iter().find(|item| item.id == "repo"));
@@ -583,16 +602,26 @@ fn next_step(
             .iter()
             .any(|(of, id, does)| *of == domain && *id == item.id && does.idle())
     };
-    let mut items = report
+    if let Some(step) = step {
+        return Some(step.to_owned());
+    }
+    let items = report
         .domains
         .iter()
         .flat_map(|d| d.items.iter().map(move |item| (d.name, item)));
     let open = |&(domain, item): &(DomainName, &Item)| {
         item.status != Status::Available && !idle(domain, item)
     };
-    step.map(str::to_owned)
-        .or_else(|| items.find(open).and_then(|(_, i)| i.remedy.clone()))
-        .unwrap_or_else(|| "none".to_owned())
+    // What is determined comes before what is not.
+    let first = items
+        .clone()
+        .filter(open)
+        .find(|(_, item)| item.determined)
+        .or_else(|| items.clone().find(open));
+    match first.and_then(|(_, item)| item.remedy.clone()) {
+        Some(remedy) => Some(remedy).filter(|step| runnable(step)),
+        None => Some("none".to_owned()),
+    }
 }
 
 /// Every text of the report was bounded and escaped when it was made.
@@ -670,7 +699,7 @@ mod tests {
     #[test]
     fn the_next_step_takes_the_onboarding_steps_in_order() {
         let item = |id: &str, status| Item {
-            remedy: (status != Status::Available).then(|| format!("remedy of {id}")),
+            remedy: (status != Status::Available).then(|| format!("blindhunk {id}")),
             ..Item::new(id, status)
         };
         let report = |repo, other| DoctorReport {
@@ -693,11 +722,12 @@ mod tests {
         let probe = item("codex@user", Status::Unverified);
         idle.domains[0] = Domain::new(DomainName::Adapters, vec![probe]);
         let nothing = vec![(DomainName::Adapters, "codex@user".to_owned(), Does::Nothing)];
-        assert_eq!(next_step(&idle, None, false, &nothing), "none");
+        let said = |step: Option<String>| step.unwrap_or_default();
+        assert_eq!(said(next_step(&idle, None, false, &nothing)), "none");
         let look = vec![(DomainName::Adapters, "codex@user".to_owned(), Does::Look)];
-        assert_eq!(next_step(&idle, None, false, &look), "none");
+        assert_eq!(said(next_step(&idle, None, false, &look)), "none");
         for (repo, other, repair, installable, expected) in [
-            (missing, missing, Some("repair first"), true, "repair first"),
+            (missing, missing, Some("git first"), true, "git first"),
             (missing, missing, None, true, "blindhunk init"),
             (
                 Status::Untrusted,
@@ -707,13 +737,36 @@ mod tests {
                 "blindhunk config approve",
             ),
             (ok, missing, None, true, "blindhunk install"),
-            (ok, missing, None, false, "remedy of node"),
-            (Status::Unverified, ok, None, true, "remedy of repo"),
+            (ok, missing, None, false, "blindhunk node"),
+            (Status::Unverified, ok, None, true, "blindhunk repo"),
             (ok, ok, None, false, "none"),
         ] {
             let report = report(repo, other);
             let next = next_step(&report, repair.map(str::to_owned), installable, &Vec::new());
-            assert_eq!(next, expected);
+            assert_eq!(said(next), expected);
+        }
+        // What is determined comes before what is not.
+        let mut both = report(ok, ok);
+        let docker = Item {
+            determined: false,
+            ..item("docker", Status::Unverified)
+        };
+        both.domains[0] = Domain::new(DomainName::Runners, vec![docker]);
+        let user = item("user", Status::Incompatible);
+        both.domains[1] = Domain::new(DomainName::Policy, vec![item("repo", ok), user]);
+        assert_eq!(
+            said(next_step(&both, None, false, &Vec::new())),
+            "blindhunk user"
+        );
+        // Prose, an alternative or a condition is no command that a shell runs as printed.
+        for prose in [
+            "install Python 3 so that `python3 --version` succeeds",
+            "git fetch origin, or without that remote create main",
+            "blindhunk install repair (or blindhunk doctor --fix --yes)",
+            "upgrade blindhunk",
+        ] {
+            let next = next_step(&both, Some(prose.to_owned()), false, &Vec::new());
+            assert_eq!(next, None, "{prose}");
         }
     }
 }

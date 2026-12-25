@@ -335,7 +335,14 @@ fn relaxation_refused_exit_three_names_layers_and_remedy() {
             assert!(message(&error).contains(word), "{error}");
         }
         let remedy = error["remedy"].as_str().unwrap();
-        assert!(remedy.contains("`blindhunk config explain`"), "{remedy}");
+        // The rerun is of the run that was refused, with its policy.
+        let flag = if args.contains(&"--policy") {
+            format!(" --policy={}", policy.display())
+        } else {
+            String::new()
+        };
+        let rerun = format!("`blindhunk config explain{flag}`");
+        assert!(remedy.contains(&rerun), "{remedy}");
     };
     refusal(
         &with_policy,
@@ -436,7 +443,11 @@ fn every_error_names_its_command() {
     let named = |args: &[&str], exit, code: &str| {
         let error = error(run(&env, &repo, args), exit, code);
         let remedy = error["remedy"].as_str().unwrap();
-        let command = format!("`blindhunk config {}`", args[1]);
+        let flag = match args {
+            [_, _, "--policy", policy, ..] => format!(" --policy={policy}"),
+            _ => String::new(),
+        };
+        let command = format!("`blindhunk config {}{flag}`", args[1]);
         assert!(remedy.contains(&command), "{code}: {remedy}");
     };
     // The policy that was asked for, and a user file that cannot be read, are never skipped.
@@ -703,7 +714,10 @@ fn a_remedy_says_what_to_do_with_a_file_without_a_key() {
         format!("fix the file named in the message, then rerun `blindhunk {command}`")
     };
     let no_policy = &["config", "explain", "--policy", "none.toml", "--json"];
-    assert_eq!(remedy(no_policy, "config_invalid"), fix("config explain"));
+    assert_eq!(
+        remedy(no_policy, "config_invalid"),
+        fix("config explain --policy=none.toml")
+    );
     symlink("nowhere", repo_file(&repo)).unwrap();
     assert_eq!(remedy(APPROVE, "config_invalid"), fix("config approve"));
     assert_eq!(remedy(EXPLAIN, "config_invalid"), fix("config explain"));
@@ -971,7 +985,10 @@ fn a_linked_key_is_refused_and_its_target_left_as_it_was() {
     symlink(&outside, &key).unwrap();
     let before = manifest(env.root.path());
     let refusal = error(run(&env, &repo, APPROVE), 3, "store_error");
-    let want = format!("{} is a symlink; move it aside", key.display());
+    let want = format!(
+        "{} is a symlink; replace the link with the file that it leads to",
+        key.display()
+    );
     assert!(message(&refusal).ends_with(&want), "{refusal}");
     assert_eq!(manifest(env.root.path()), before);
 }

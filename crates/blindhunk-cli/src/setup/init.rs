@@ -11,7 +11,7 @@ use blindhunk_repo::identity::file_digest;
 use blindhunk_repo::record::RootKind;
 use blindhunk_repo::store::readonly::ReadOnlyStore;
 use blindhunk_repo::store::setup::SetupScope;
-use blindhunk_repo::store::{Location, StoreError, publish_new};
+use blindhunk_repo::store::{Location, Store, StoreError, publish_new};
 use serde_json::json;
 
 use super::approval::{self, config_failed};
@@ -73,7 +73,10 @@ fn store(root: &RepoRoot) -> Result<Location, CliError> {
             "{why}, so the approval of the file would not be recorded"
         ))
         .into()),
-        None => Ok(data),
+        None => {
+            Store::refuse_unfit_files(&data)?;
+            Ok(data)
+        }
     }
 }
 
@@ -150,7 +153,7 @@ fn rerun(args: &InitArgs) -> String {
     format!("NOT APPLIED, rerun with --yes: {} --yes\n", cell(&command))
 }
 
-pub fn execute(args: &InitArgs, out: &mut dyn Write, _err: &mut dyn Write) -> Result<u8, CliError> {
+pub fn execute(args: &InitArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, CliError> {
     let cwd: PathBuf = std::env::current_dir().map_err(|e| unwritable(Path::new("."), &e))?;
     let root = paths::repo_root(&cwd).map_err(|e| paths::git_failed(&e))?;
     // A guessed root is no place for a file, and its proposal would be a guess too.
@@ -172,18 +175,16 @@ pub fn execute(args: &InitArgs, out: &mut dyn Write, _err: &mut dyn Write) -> Re
     let at = data.clone().or_else(|| Location::from_env().ok());
     let replaces = at.and_then(|data| replaced(&root, &data, &digest));
     let mut body = String::new();
-    if text {
-        let lead = if writes { "writing" } else { "proposed" };
-        let _ = writeln!(body, "{lead} {shown}:");
-        for line in content.lines() {
-            let _ = writeln!(body, "  {line}");
-        }
-        if let Some(old) = &replaces {
-            let _ = writeln!(
-                body,
-                "note: this replaces the approval of other content ({old}), which linked worktrees of this repository share"
-            );
-        }
+    let lead = if writes { "writing" } else { "proposed" };
+    let _ = writeln!(body, "{lead} {shown}:");
+    for line in content.lines() {
+        let _ = writeln!(body, "  {line}");
+    }
+    if let Some(old) = &replaces {
+        let _ = writeln!(
+            body,
+            "note: this replaces the approval of other content ({old}), which linked worktrees of this repository share"
+        );
     }
     let report = |applied, note: Option<&str>| {
         let mut report =
@@ -204,8 +205,13 @@ pub fn execute(args: &InitArgs, out: &mut dyn Write, _err: &mut dyn Write) -> Re
         }
         return write_report(out, &body, "the proposal", 0);
     };
-    // Nothing is written that was not shown.
-    approval::show(out, &body).map_err(|e| {
+    // Nothing is written that was not shown: with `--json` on standard error.
+    let shown_first = if text {
+        approval::show(out, &body)
+    } else {
+        approval::show(out, "").and_then(|()| approval::show_aside(err, &body))
+    };
+    shown_first.map_err(|e| {
         let why = format!("cannot write the proposal, so nothing was written: {e}");
         let mut error = CliError::new(ErrorCode::IoError, why);
         error.remedy = Some("make standard output writable, then rerun `blindhunk init --yes`");

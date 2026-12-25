@@ -248,6 +248,13 @@ fn fix_prepare_python_previews_delegation_and_spawns_nothing() {
     let report = json(ok(&out).as_bytes());
     assert_eq!(ids(report["fixes"].as_array().unwrap()), ["prepare-python"]);
     assert_eq!(report["fixes"][0]["kind"], "install");
+    // The action names the program as it was called, so that it can be typed back.
+    let action = report["fixes"][0]["action"].as_str().unwrap();
+    let typed = format!(
+        "run `{} demo prepare --runtime python --apply`",
+        setup_support::BIN
+    );
+    assert_eq!(action, typed);
     assert!(report["applied"].is_null());
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -772,8 +779,8 @@ fn the_preview_names_what_the_repair_keeps() {
         };
         assert!(action.contains(&cause), "link {link}: {action}");
         // Only a file that cannot be changed keeps the transaction open.
-        let open =
-            action.contains("no deleted block is created again while a file cannot be changed");
+        let open = action
+            .contains("no other deleted block is created again while a file cannot be changed");
         assert_eq!(open, link, "{action}");
     }
 }
@@ -812,7 +819,7 @@ fn a_file_that_is_stuck_beside_the_pending_ones_does_not_stop_the_creation() {
 
     let fix = repair_fix(&env, &repo);
     let action = field(&fix, "action");
-    assert!(!action.contains("no deleted block is created"), "{action}");
+    assert!(!action.contains("deleted block is created"), "{action}");
     // The stuck file beside the pending ones is named, and no file that is there is called gone.
     let stuck = repo.join("AGENTS.md");
     assert!(action.contains(stuck.to_str().unwrap()), "{action}");
@@ -841,7 +848,7 @@ fn a_pending_file_is_put_back_by_creating_it_while_another_is_stuck() {
 
     let fix = repair_fix(&env, &repo);
     let action = field(&fix, "action");
-    let note = "no deleted block is created again while a file cannot be changed";
+    let note = "no other deleted block is created again while a file cannot be changed";
     assert!(action.contains(note), "{action}");
     let paths: Vec<PathBuf> = serde_json::from_value(fix["paths"].clone()).unwrap();
     assert!(paths.iter().any(|path| !path.exists()), "{fix}");
@@ -1205,6 +1212,9 @@ fn the_remedy_of_a_journal_that_cannot_be_read_fits_its_cause() {
                 let said = String::from_utf8_lossy(&out.stderr);
                 assert!(said.contains(reason), "{state} {scope}: {said}");
                 assert!(said.contains(&repair), "{state} {scope}: {said}");
+                let line = said.lines().find_map(|line| line.strip_prefix("remedy: "));
+                let line = line.unwrap_or_else(|| panic!("{said}"));
+                assert!(line.contains(&repair[4..]), "{state} {scope}: {line}");
                 ok(&run(
                     &env,
                     &repo,
@@ -1235,7 +1245,13 @@ fn beside(db: &Path, end: &str) -> PathBuf {
 
 #[test]
 fn following_the_remedy_of_a_linked_journal_keeps_the_unfinished_install() {
-    for (scope, target_has_wal) in [("project", false), ("user", false), ("project", true)] {
+    // The last case has an empty `-wal` beside the target, which counts as none.
+    for (scope, target_has_wal, empty) in [
+        ("project", false, false),
+        ("user", false, false),
+        ("project", true, false),
+        ("project", false, true),
+    ] {
         let env = Env::new();
         let repo = doctor_mixed(&env);
         let host = if scope == "user" {
@@ -1262,6 +1278,9 @@ fn following_the_remedy_of_a_linked_journal_keeps_the_unfinished_install() {
             }
             put_bytes(&beside(&db, "-wal"), b"not the log of this database");
         }
+        if empty {
+            put_bytes(&beside(&target, "-wal"), b"");
+        }
         let id = format!("install-repair-{scope}");
         let fix = |listed: Vec<Value>| {
             let fix = listed.iter().find(|f| f["id"] == id.as_str());
@@ -1274,8 +1293,13 @@ fn following_the_remedy_of_a_linked_journal_keeps_the_unfinished_install() {
                 "move {at}-wal and {at}-shm, where they are, aside, then move {from} in place of the link {at}, and {from}-wal and {from}-shm, where they are, to {at}-wal and {at}-shm"
             )
         } else {
+            let repair = if scope == "user" {
+                "blindhunk install repair --scope user --yes"
+            } else {
+                "blindhunk install repair --yes"
+            };
             format!(
-                "move {from} in place of the link {at} and leave {at}-wal and {at}-shm where they are; only if the database cannot be read with them, go back to the copies and move those two aside first"
+                "move {from} in place of the link {at} and leave {at}-wal and {at}-shm where they are; only if the database cannot be read with them, run `{repair}`, and only if that fails too, go back to the copies and move those two aside first"
             )
         };
         let remedy = format!(

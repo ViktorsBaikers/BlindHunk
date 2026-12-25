@@ -1046,8 +1046,10 @@ mod tests {
     #[test]
     fn rewrite_handles_symlinked_root() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real");
-        let link = dir.path().join("link");
+        // `TMPDIR` may be reached through a link; `real` is the canonical spelling here.
+        let base = dir.path().canonicalize().unwrap();
+        let real = base.join("real");
+        let link = base.join("link");
         fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let text = format!("{}/a {}/b", real.display(), link.display());

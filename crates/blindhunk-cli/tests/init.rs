@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Output;
 
 use serde_json::Value;
-use setup_support::{Env, command, doctor_mixed, git, manifest, run};
+use setup_support::{Env, command, doctor_mixed, error_object, git, manifest, run};
 
 const FILE: &str = ".blindhunk.toml";
 const GIT: &str = "schema_version = 1\n";
@@ -204,7 +204,7 @@ fn an_error_after_the_publish_says_that_the_file_is_written() {
     let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(repo.join(FILE).exists());
-    let error = json(&out.stderr)["error"].clone();
+    let error = error_object(&out.stderr)["error"].clone();
     let message = error["message"].to_string();
     assert!(message.contains("is written and approved"), "{message}");
     let remedy = error["remedy"].to_string();
@@ -286,6 +286,33 @@ fn an_approval_that_cannot_be_recorded_says_that_the_file_is_written() {
     drop(db);
     let out = run(&env, &repo, &["init", "--yes", "--json"]);
     assert!(repo.join(FILE).exists(), "{out:?}");
-    let message = json(&out.stderr)["error"]["message"].to_string();
+    let message = error_object(&out.stderr)["error"]["message"].to_string();
     assert!(message.contains("is written but not approved"), "{message}");
+}
+
+#[test]
+fn a_linked_or_odd_key_is_refused_before_the_file_is_written() {
+    for linked in [true, false] {
+        let env = Env::new();
+        let repo = doctor_mixed(&env);
+        ok(&run(&env, &repo, &["init", "--yes"]));
+        fs::remove_file(repo.join(FILE)).unwrap();
+        let key = env.blindhunk_home.join("data/key");
+        let outside = env.root.path().join("outside");
+        fs::rename(&key, &outside).unwrap();
+        let way = if linked {
+            symlink(&outside, &key).unwrap();
+            "is a symlink; replace the link with the file that it leads to"
+        } else {
+            fs::create_dir(&key).unwrap();
+            "is not a regular file; move it aside"
+        };
+        let (code, message) = refused(&env, &repo, &[]);
+        assert_eq!(code, "store_error", "{message}");
+        assert!(
+            message.ends_with(&format!("{} {way}", key.display())),
+            "{message}"
+        );
+        assert!(!repo.join(FILE).exists());
+    }
 }

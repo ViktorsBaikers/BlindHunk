@@ -1542,6 +1542,34 @@ fn purge_removes_setup_database_and_lock() {
 }
 
 #[test]
+fn a_log_beside_an_emptied_setup_database_is_told_with_its_way_out() {
+    let w = World::new();
+    let id = w.root_of(&w.demo("app"));
+    let db = w.store().setup(SetupScope::Project(&id)).unwrap();
+    db.begin(TxnKind::Install, None, &[]).unwrap();
+    let database = w.home.join("data/roots").join(&id).join("setup.sqlite");
+    let wal = PathBuf::from(format!("{}-wal", database.display()));
+    let held = fs::read(&wal).unwrap();
+    drop(db);
+    fs::write(&database, "").unwrap();
+    fs::write(&wal, held).unwrap();
+
+    let out = w.run(&["data", "purge", "--all"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let way = format!("move `{}` aside and keep it", wal.display());
+    assert!(
+        text.contains("log beside an emptied setup database:"),
+        "{text}"
+    );
+    assert!(text.contains(&way), "{text}");
+    assert!(!text.contains("install repair"), "{text}");
+    assert!(!text.contains("rerun with --yes"), "{text}");
+    let needles = ["move the `-wal` beside it aside and keep it"];
+    let message = assert_refused(&w, &["data", "purge", "--all", "--yes", "--json"], &needles);
+    assert!(!message.contains("install repair"), "{message}");
+}
+
+#[test]
 fn purge_refuses_while_an_install_is_pending() {
     let w = World::new();
     let pending = w.root_of(&w.demo("app"));

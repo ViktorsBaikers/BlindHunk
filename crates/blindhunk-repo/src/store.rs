@@ -111,8 +111,16 @@ fn refuse_unfit(path: &Path) -> Result<(), StoreError> {
         Ok(at) if !at.is_file() => "not a regular file",
         _ => return Ok(()),
     };
+    // A new key would end the reuse of the cached results, so a linked one is brought back.
+    let back =
+        path.ends_with("key") && path.is_symlink() && path.metadata().is_ok_and(|to| to.is_file());
+    let way = if back {
+        "replace the link with the file that it leads to"
+    } else {
+        "move it aside"
+    };
     Err(StoreError::Store(format!(
-        "{} is {what}; move it aside",
+        "{} is {what}; {way}",
         path.display()
     )))
 }
@@ -213,10 +221,7 @@ impl Store {
 
     pub fn open_with(location: &Location, options: StoreOptions) -> Result<Self, StoreError> {
         let key_path = location.data.join("key");
-        let markers = [&location.data, &location.cache].map(|dir| dir.join(MARKER));
-        for path in markers.iter().chain([&key_path]) {
-            refuse_unfit(path)?;
-        }
+        Self::refuse_unfit_files(location)?;
         for dir in [&location.data, &location.cache] {
             private_dir(dir)?;
             private_dir(&dir.join("roots"))?;
@@ -239,6 +244,17 @@ impl Store {
             key,
             options,
         })
+    }
+
+    /// What [`Store::open`] refuses before it changes anything: a link or another type in the
+    /// place of the key or of a marker file.
+    pub fn refuse_unfit_files(location: &Location) -> Result<(), StoreError> {
+        let markers = [&location.data, &location.cache].map(|dir| dir.join(MARKER));
+        let key = location.data.join("key");
+        markers
+            .iter()
+            .chain([&key])
+            .try_for_each(|path| refuse_unfit(path))
     }
 
     /// The per-store key for `env_fingerprint`; never exported.

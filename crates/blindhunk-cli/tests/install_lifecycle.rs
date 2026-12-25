@@ -13,7 +13,8 @@ use std::process::{Output, Stdio};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use setup_support::{
-    Env, command, confine, copy_fixture, doctor_mixed, git, manifest, outside_regions,
+    Env, command, confine, copy_fixture, doctor_mixed, error_object, git, manifest, only_plan,
+    outside_regions,
 };
 
 const HOSTS: &str = "agents-md,fixture-toml,fixture-json";
@@ -47,10 +48,10 @@ fn install(env: &Env, cwd: &Path, vars: Vars, action: &str, hosts: &[&str], yes:
     call(env, cwd, vars, &args)
 }
 
-/// The report of a command that exited 0 and said nothing on stderr.
+/// The report of a command that exited 0 and said nothing on stderr but a plan that it applied.
 fn ok(out: Output) -> Value {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(out.stderr.is_empty(), "{out:?}");
+    only_plan(&out);
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
@@ -62,7 +63,7 @@ fn applied(env: &Env, cwd: &Path, vars: Vars, action: &str, hosts: &[&str]) -> V
 fn failed(out: Output, code: &str) -> (Value, Value) {
     let exit = if code == "store_busy" { 2 } else { 3 };
     assert_eq!(out.status.code(), Some(exit), "{out:?}");
-    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    let body = error_object(&out.stderr);
     assert_eq!(body["error"]["code"], code, "{body}");
     let report = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     (report, body["error"].clone())
@@ -749,6 +750,11 @@ fn killed_before_rename_repair_sweeps_temp() {
     );
     assert_eq!(before, (manifest(&repo), manifest(&env.blindhunk_home)));
     fs::rename(&aside, &git_link).unwrap();
+    // The preview names the temporary file that `--yes` removes.
+    let preview = ok(install(&env, &repo, &[], "repair", PROJECT, false));
+    let temp = repo.join(&temps(&repo)[0]).display().to_string();
+    let removes = format!("`--yes` removes the temporary file `{temp}`");
+    assert!(notes(&preview).contains(&removes), "{preview}");
     applied(&env, &repo, &[], "repair", PROJECT);
     assert_eq!(temps(&repo), Vec::<PathBuf>::new());
     assert_eq!(state(&files), original);
@@ -920,7 +926,7 @@ fn interrupted(case: &Case, hook: &str, n: &str) {
     let old = state(&files);
     let out = install(&env, &repo, &[V2, (hook, n)], case.command, PROJECT, true);
     if hook == FAIL {
-        let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+        let body = error_object(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{label}: {out:?}");
         assert_eq!(body["error"]["code"], "io_error", "{label}: {body}");
     } else {
@@ -2016,7 +2022,7 @@ fn a_directory_that_moved_above_a_pending_file_is_named_and_put_back() {
         for yes in [false, true] {
             let out = install(&env, &repo, &[], "repair", hosts, yes);
             assert_eq!(out.status.code(), Some(3), "{out:?}");
-            let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+            let body = error_object(&out.stderr);
             let message = text(&body["error"], "message");
             assert!(message.contains(dir.to_str().unwrap()), "{body}");
             let now = if plain_file {
@@ -2913,6 +2919,13 @@ fn the_remedy_for_another_root_of_the_journal_is_the_plain_repair() {
         if ends == "there" {
             assert_eq!(state(&at(&linked)), theirs);
         }
+        if ends == "taken" {
+            // The unrelated repository at that path gets no block of this journal.
+            let names = fs::read_dir(&linked)
+                .unwrap()
+                .map(|e| e.unwrap().file_name());
+            assert_eq!(names.collect::<Vec<_>>(), [".git"]);
+        }
     }
 
     // The user scope has one journal, wherever the HOME of the interrupted run is now.
@@ -3021,6 +3034,11 @@ fn a_note_names_the_scope_that_records_the_files() {
                 "{report}"
             );
             assert!(!said.contains("by hand"), "{by}: {report}");
+            // That `uninstall` keeps an edited block, so no more is promised.
+            assert!(
+                said.contains("removes there what you did not edit"),
+                "{said}"
+            );
         }
         // Plain `install` reads the journal of its own scope only.
         let report = ok(install(&env, &repo, &[home[0], V2], "", &of(asks), false));
@@ -3211,4 +3229,149 @@ fn a_note_names_no_command_that_would_change_nothing() {
     applied(&env, &repo, &[V2], "", PROJECT);
     applied(&env, &repo, &[V2], "uninstall", PROJECT);
     assert_eq!(state(&files)[..2], original[..2]);
+}
+
+/// `--yes --json` shows the plan on stderr before it writes (PRD section 4, INV-003): every path,
+/// also when the apply fails, none where nothing is written; an error stays the last line.
+#[test]
+fn a_json_apply_shows_the_plan_on_stderr_first() {
+    let env = Env::new();
+    let (repo, files) = mixed(&env);
+    let shown = |vars: Vars, args: &[&str], code: i32| {
+        let args = [args, &["--yes", "--json"]].concat();
+        let out = call(&env, &repo, vars, &args);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        if code == 0 {
+            serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        }
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let names = |said: &str| {
+        for file in &files {
+            assert!(said.contains(file.to_str().unwrap()), "{said}");
+        }
+    };
+
+    let fix = shown(&[], &["doctor", "--fix"], 0);
+    assert!(fix.contains("mechanical store-dirs\n"), "{fix}");
+    assert!(fix.contains("    path: "), "{fix}");
+    let init = shown(&[], &["init"], 0);
+    let file = repo.join(".blindhunk.toml");
+    assert!(
+        init.contains(&format!("writing {}:", file.display())),
+        "{init}"
+    );
+    let install = [&["install"], PROJECT].concat();
+    names(&shown(&[], &install, 0));
+    assert_eq!(shown(&[], &install, 0), "");
+
+    let update = [&["install", "update"], PROJECT].concat();
+    let err = shown(&[V2, (FAIL, "1")], &update, 3);
+    names(&err);
+    let last = err.lines().last().unwrap();
+    let error: Value = serde_json::from_str(last).unwrap_or_else(|_| panic!("{err}"));
+    assert!(error["error"]["code"].is_string(), "{err}");
+
+    killed(&env, &repo, &[V2, (AFTER, "1")], "update", PROJECT);
+    let fix = shown(&[], &["doctor", "--fix"], 0);
+    assert!(fix.contains("mechanical install-repair-project\n"), "{fix}");
+    assert!(fix.contains("actions:\n"), "{fix}");
+}
+
+#[test]
+fn a_host_that_a_newer_build_recorded_is_told_once() {
+    let env = Env::new();
+    let (repo, _) = mixed(&env);
+    let hosts = &["--host", "fixture-toml"];
+    applied(&env, &repo, &[V2], "", hosts);
+    // The host has two blocks, so two rows.
+    let report = applied(&env, &repo, &[], "update", hosts);
+    let said = notes(&report);
+    assert_eq!(said.matches("newer blindhunk").count(), 1, "{report}");
+}
+
+#[test]
+fn a_repair_that_lost_the_race_for_a_file_asks_for_a_rerun() {
+    let env = Env::new();
+    let (repo, _) = mixed(&env);
+    killed(&env, &repo, &[(AFTER, "3")], "", PROJECT);
+    let touch: Vars = &[("BLINDHUNK_TEST_INSTALL_TOUCH_BEFORE_RENAME", "1")];
+    let out = install(&env, &repo, touch, "repair", PROJECT, true);
+    let (_, error) = failed(out, "concurrent_edit");
+    let remedy = text(&error, "remedy");
+    assert!(remedy.contains("rerun"), "{error}");
+    assert!(!remedy.contains("make each path"), "{error}");
+}
+
+/// Installs the host with a separate file, then makes its journal say what `sql` says.
+fn journaled_separate_file(sql: &str) -> (Env, PathBuf) {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    applied(&env, &repo, &[], "", &["--host", "fixture-json"]);
+    let changed = Connection::open(&databases(&env)[0])
+        .unwrap()
+        .execute(sql, [])
+        .unwrap();
+    assert!(changed > 0, "{sql}");
+    (env, repo)
+}
+
+/// The arms of `rollback` and `uninstall` for a separate file that the journals of this build's
+/// own writes never lead to.
+#[test]
+fn a_separate_file_follows_a_journal_of_another_build() {
+    const HOST: &[&str] = &["--host", "fixture-json"];
+    const OLD: &str = "{\"old\": true}\n";
+    let other = "UPDATE files SET prev_region = CAST('{\"old\": true}\n' AS BLOB) WHERE block = ''";
+    let dropped = "UPDATE files SET prev_region = new_region, new_region = NULL, post_digest = NULL \
+                   WHERE block = ''";
+
+    // An update replaced the file: `rollback` puts the text of before back.
+    let (env, repo) = journaled_separate_file(other);
+    applied(&env, &repo, &[], "rollback", HOST);
+    assert_eq!(fs::read_to_string(repo.join(JSON)).unwrap(), OLD);
+    let db = &databases(&env)[0];
+    let reverted = "SELECT t.kind FROM transactions r JOIN transactions t ON t.id = r.rollback_of";
+    assert_eq!(column(db, reverted), ["install"]);
+    // The file holds that text already, is gone, or holds another one.
+    let (env, repo) = journaled_separate_file(other);
+    fs::write(repo.join(JSON), OLD).unwrap();
+    let report = applied(&env, &repo, &[], "rollback", HOST);
+    assert_eq!(action(&report, JSON)["action"], "none", "{report}");
+    let (env, repo) = journaled_separate_file(other);
+    fs::remove_file(repo.join(JSON)).unwrap();
+    let report = applied(&env, &repo, &[], "rollback", HOST);
+    assert!(notes(&report).contains("the file is not there"), "{report}");
+    assert!(!repo.join(JSON).exists());
+    let (env, repo) = journaled_separate_file(other);
+    fs::write(repo.join(JSON), "mine\n").unwrap();
+    let out = install(&env, &repo, &[], "rollback", HOST, true);
+    failed(out, "user_modified");
+    assert_eq!(fs::read_to_string(repo.join(JSON)).unwrap(), "mine\n");
+
+    // An update dropped the file: `rollback` brings it back, takes it over, or leaves another.
+    let (env, repo) = journaled_separate_file(dropped);
+    let written = fs::read(repo.join(JSON)).unwrap();
+    fs::remove_file(repo.join(JSON)).unwrap();
+    let report = applied(&env, &repo, &[], "rollback", HOST);
+    assert_eq!(fs::read(repo.join(JSON)).ok(), Some(written), "{report}");
+    let (env, repo) = journaled_separate_file(dropped);
+    let report = applied(&env, &repo, &[], "rollback", HOST);
+    assert_eq!(action(&report, JSON)["action"], "none", "{report}");
+    let (env, repo) = journaled_separate_file(dropped);
+    fs::write(repo.join(JSON), "mine\n").unwrap();
+    let out = install(&env, &repo, &[], "rollback", HOST, true);
+    let (report, _) = failed(out, "user_modified");
+    assert!(
+        notes(&report).contains("another file is there now"),
+        "{report}"
+    );
+
+    // A file that the journal does not record as created stays.
+    let (env, repo) = journaled_separate_file("UPDATE files SET created = 0 WHERE block = ''");
+    let out = install(&env, &repo, &[], "uninstall", HOST, true);
+    let (report, _) = failed(out, "user_modified");
+    let said = "install did not create the file as it is now";
+    assert!(notes(&report).contains(said), "{report}");
+    assert!(repo.join(JSON).exists());
 }

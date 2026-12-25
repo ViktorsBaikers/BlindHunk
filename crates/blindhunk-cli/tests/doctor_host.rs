@@ -939,27 +939,30 @@ fn edited_block_unverified_and_v99_incompatible() {
 }
 
 #[test]
-fn blocks_without_effect_or_journal_row_are_not_available() {
+fn blocks_without_effect_or_journal_row_say_so() {
     let env = Env::new();
     let repo = doctor_mixed(&env);
     let file = repo.join(SETTINGS);
-    let shown = file.to_str().unwrap().to_owned();
     let rows = put(&repo, "fixture-toml");
     trust(&env, &repo);
-    let by_hand = format!(
-        "remove the fixture-toml block from {shown} by hand, then run blindhunk install --host fixture-toml"
-    );
-    // Right bodies, no journal row.
+    // Right bodies, no journal row: installed elsewhere, and no digest mismatch (REQ-020).
+    let elsewhere = ["core", "hooks"].map(|block| {
+        format!(
+            "block `fixture-toml:{block}` was installed elsewhere: no journal row here records it, and `uninstall` here does not remove it"
+        )
+    });
+    let elsewhere = elsewhere.join("; ");
     let now = report(&env, &repo);
     expect(
         &now,
         "adapters",
         "fixture-toml",
-        "unverified",
+        "available",
         true,
-        Some("no_journal"),
-        Some(&by_hand),
+        None,
+        None,
     );
+    assert_eq!(detail(&now, "adapters", "fixture-toml"), elsewhere);
 
     // Rows of another worktree of the same repository say nothing about this one, and a row of
     // a created directory is no block.
@@ -994,11 +997,12 @@ fn blocks_without_effect_or_journal_row_are_not_available() {
         &now,
         "adapters",
         "fixture-toml",
-        "unverified",
+        "available",
         true,
-        Some("no_journal"),
-        Some(&by_hand),
+        None,
+        None,
     );
+    assert_eq!(detail(&now, "adapters", "fixture-toml"), elsewhere);
     expect(
         &now,
         "adapters",
@@ -1506,10 +1510,10 @@ fn next_step_follows_the_onboarding_order_and_errors_name_doctor() {
     assert_eq!(text(&env, &repo).1, "next step: blindhunk install");
     // With an adapter in place: the first item that is not available, in domain order.
     install(&env, &repo, "agents-md");
-    assert_eq!(
-        text(&env, &repo).1,
-        "next step: install Python 3 so that `python3 --version` succeeds"
-    );
+    // Its remedy is prose and not a command that a shell runs, so there is no line (DEC-056 (5)).
+    let (all, last) = text(&env, &repo);
+    assert!(all.contains("install Python 3 so that"), "{all}");
+    assert!(!last.starts_with("next step:"), "{last}");
     let rows = put(&env.home, "fixture-toml");
     journal(&env, SetupScope::User, &rows, false);
     assert_eq!(
@@ -2411,9 +2415,14 @@ fn a_block_is_judged_against_the_journal_and_the_registry() {
 
     // Without a row for either block the details are joined in one item.
     let now = report(&env, &repo);
-    assert_eq!(
-        detail(&now, "adapters", "fixture-toml"),
-        "no journal row records block `fixture-toml:core`; no journal row records block `fixture-toml:hooks`"
+    let joined = detail(&now, "adapters", "fixture-toml");
+    assert!(
+        joined.starts_with("block `fixture-toml:core` was installed elsewhere"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("; block `fixture-toml:hooks` was installed elsewhere"),
+        "{joined}"
     );
 
     // Another body with a marker that matches it is not what was installed.
@@ -2724,7 +2733,9 @@ fn a_log_left_beside_no_database_is_told_in_both_scopes() {
             assert_eq!(item["determined"], false, "{item}");
             assert_eq!(item["remedy"], remedy.as_str(), "{item}");
         }
-        assert_eq!(text(&env, &repo).1, format!("next step: {remedy}"));
+        // The log comes first; its remedy is prose, so no line offers another step instead.
+        let all = text(&env, &repo).0;
+        assert!(!all.contains("next step:"), "{user} {empty} {all}");
 
         // The remedy, followed: nothing is lost and nothing more is said of it.
         fs::rename(&log, dir.join("kept")).unwrap();
@@ -2953,8 +2964,8 @@ fn a_linked_directory_is_read_where_install_writes_and_not_followed_below_the_ho
         );
     }
     // Nothing is to be done about the link, so it does not hide the next step.
-    let next = text(&env, &repo).1;
-    assert!(!next.contains("look at"), "{next}");
+    let all = text(&env, &repo).0;
+    assert!(!all.contains("next step: look at"), "{all}");
 
     // A link that leads out of the repository is refused by `install` too.
     let env = Env::new();
@@ -3779,10 +3790,10 @@ fn an_unfinished_project_install_leaves_the_user_remedies() {
     fs::remove_file(dir.join("setup.sqlite")).unwrap();
     let log = dir.join("setup.sqlite-wal");
     write(&log, "left over");
-    assert_eq!(
-        text(&env, &repo).1,
-        format!("next step: {}", remedy_of(&log))
-    );
+    // The repair is not offered; the log's remedy is prose and stands in its items only.
+    let all = text(&env, &repo).0;
+    assert!(all.contains(&remedy_of(&log)), "{all}");
+    assert!(!all.contains("next step:"), "{all}");
 }
 
 /// test-analyst 4: what `install` refuses for a layer or a newer sibling block.
@@ -4098,6 +4109,12 @@ fn a_pending_row_of_the_other_scope_of_a_home_is_told_as_unfinished() {
                 REPAIR
             };
             assert_eq!(found["remedy"], remedy, "{first_user} {id}: {now}");
+            // The other scope is installing it: it is neither unrecorded nor from elsewhere.
+            let why = found["detail"].as_str().unwrap();
+            assert!(why.contains("an install is unfinished"), "{id}: {now}");
+            for claim in ["no journal row", "installed elsewhere"] {
+                assert!(!why.contains(claim), "{first_user} {id}: {claim}: {why}");
+            }
         }
     }
 }

@@ -18,7 +18,8 @@ use blindhunk_repo::store::{Location, Store};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use setup_support::{
-    Env, command, copy_fixture, doctor_mixed, git, manifest, outside_regions, run,
+    Env, command, copy_fixture, doctor_mixed, error_object, git, manifest, only_plan,
+    outside_regions, run,
 };
 
 const HOSTS: &str = "agents-md,fixture-toml,fixture-json";
@@ -31,7 +32,7 @@ const USER_TOML: &str = "# mine\nmodel = \"m\"\n\n[editor]\ntab_width = 4\n";
 
 fn ok(out: Output) -> String {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(out.stderr.is_empty(), "{out:?}");
+    only_plan(&out);
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -42,7 +43,7 @@ fn plan(out: Output) -> Value {
 /// The error object of a command that exited with `exit`.
 fn error(out: &Output, exit: i32, code: &str) -> Value {
     assert_eq!(out.status.code(), Some(exit), "{out:?}");
-    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    let body = error_object(&out.stderr);
     assert_eq!(body["error"]["code"], code, "{body}");
     body["error"].clone()
 }
@@ -248,6 +249,10 @@ fn plan_lists_hosts_scope_actions_digests_capabilities() {
     // What the plan announced is what `--yes` writes.
     let applied = plan(run(&env, &repo, APPLY));
     assert_eq!(applied["applied"], true);
+    // With nothing left to write, a preview asks for no `--yes`.
+    let again = ok(run(&env, &repo, &["install", "--host", HOSTS]));
+    assert!(again.ends_with("\nnothing to change\n"), "{again}");
+    assert!(!again.contains("NOT APPLIED"), "{again}");
     assert!(text(&applied, "txn_id").starts_with("BH-TXN-"));
     for rel in [AGENTS, TOML, JSON] {
         let intended = &action(&listed, rel)["intended_digest"];
@@ -889,9 +894,11 @@ fn scopes_write_only_their_root() {
     assert!(printed.ends_with(&rerun), "{printed}");
     // A file name that starts like a flag stays the value of `--policy`.
     fs::write(repo.join("-p.toml"), "schema_version = 1\n").unwrap();
-    let printed = ok(run(&env, &repo, &["install", "--policy=-p.toml"]));
+    // The project is installed, so only the user scope still has a rerun line.
+    let flagged = ["install", "--scope", "user", "--policy=-p.toml"];
+    let printed = ok(run(&env, &repo, &flagged));
     assert!(
-        printed.ends_with("blindhunk install --policy=-p.toml --yes\n"),
+        printed.ends_with("blindhunk install --scope user --policy=-p.toml --yes\n"),
         "{printed}"
     );
     ok(run(&env, &repo, &["install", "--policy=-p.toml", "--yes"]));
@@ -1133,6 +1140,16 @@ fn second_install_has_zero_actions() {
     // As cloned by a colleague: the blocks are there, this machine has no journal row.
     let cloned = plan(run(&env, &repo, APPLY));
     assert_eq!(kinds(&cloned), ["none"; 3], "{cloned}");
+    // The note of the two files with blocks; the separate file holds none.
+    for (action, block) in [(0, "agents-md:main"), (1, "fixture-toml:core")] {
+        let note = text(&cloned["actions"][action], "note");
+        let told = format!("block `{block}` was installed elsewhere");
+        assert!(note.contains(&told), "{cloned}");
+        assert!(
+            note.contains("`uninstall` here does not remove it"),
+            "{note}"
+        );
+    }
     assert_eq!(manifest(&repo), before.0);
     assert_eq!(states(&env), Vec::<String>::new());
 }

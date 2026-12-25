@@ -160,7 +160,8 @@ These commands check a repository and machine and wire BlindHunk into a coding h
 | `config approve` | Approves the bytes that `.blindhunk.toml` holds at that moment; an unapproved or later changed file is not applied. Linked worktrees share one approval |
 | `install` | Plans the managed adapter blocks; `update`, `rollback`, `repair` and `uninstall` change what is installed |
 
-`--yes` applies what `doctor --fix`, `init` and `install` print; without it they change nothing. `--apply` belongs only
+`--yes` applies what `doctor --fix`, `init` and `install` print; without it they change nothing. With `--yes --json`
+that text is on stderr before the first write, and stdout holds the one JSON document. `--apply` belongs only
 to `demo prepare`. `config approve` has no preview: read the file before you run it. The file that `init` proposes holds
 `schema_version` and only the keys that differ from the defaults, which in a directory without git is
 `core.incremental = false`.
@@ -201,8 +202,9 @@ report=$(blindhunk doctor --json) && printf '%s\n' "$report" | jq -e 'all(.domai
   replaced;
 - the rename drops the extended attributes of an edited file other than an ACL. A symlink, a file with an ACL or more
   than one hard link, and one that another user or a group you are not in owns, are refused before anything is written;
-- `data purge` removes approvals and the install journal. `doctor` then reports the blocks that stay as `no_journal`,
-  and `install uninstall` cannot remove them. Purge refuses while an install is pending.
+- `data purge` removes approvals and the install journal. `doctor` then reports the blocks that stay as installed
+  elsewhere, as it does in a fresh clone, and `install uninstall` cannot remove them. Purge refuses while an install is
+  pending.
 
 ## Exit codes
 
@@ -273,6 +275,8 @@ Without it the store lives in `${XDG_DATA_HOME:-$HOME/.local/share}/blindhunk` a
 `${XDG_CACHE_HOME:-$HOME/.cache}/blindhunk` on Linux (relative XDG values are ignored) and in
 `$HOME/Library/Application Support/blindhunk` and `$HOME/Library/Caches/blindhunk` on macOS. Directories are 0700 and
 files 0600; each of `data` and `cache` holds a `.blindhunk-store` marker file. Commands keep their state in the store.
+A linked `key`, or one of another type, is refused before anything changes; replace a link with the file that it leads
+to, since a new key makes the cached results useless.
 `init --yes` and `install … --yes` write to the checkout, or below `HOME` with `--scope user`, and `doctor --fix --yes`,
 when it recovers an install, writes where that install wrote; apart from a file you name with `--output`, no other
 command writes the checkout, and

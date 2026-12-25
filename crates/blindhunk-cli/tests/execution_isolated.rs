@@ -115,15 +115,16 @@ fn broke(obs: &Observation) -> bool {
     )
 }
 
-/// The reason of a run that a stalled Docker call ended. Each `error:` line and each cell the
-/// runner failed must name one: beside any other failure nothing is tolerated.
+/// The reason of a run that a stalled Docker call ended. Each `error:` line and each cell without
+/// a verdict (it has an error class) must name one. The pass or fail of a cell that has a verdict
+/// is not looked at here.
 fn stalled_run(out: &Output) -> Option<String> {
     let err = text(&out.stderr);
     let report = serde_json::from_slice::<Report>(&out.stdout).ok();
     let cells = report
         .iter()
         .flat_map(|r| &r.observations)
-        .filter(|o| broke(o))
+        .filter(|o| o.error_class.is_some())
         .map(|o| o.remedy.as_deref().unwrap_or_default());
     let reasons: Vec<&str> = err
         .lines()
@@ -136,13 +137,17 @@ fn stalled_run(out: &Output) -> Option<String> {
 
 /// Runs `step` until no stalled Docker call ends it, 3 attempts at most. A tolerated attempt is
 /// told past libtest's capture: such a pass must not look like a first one.
-fn past_stalls<T>(mut step: impl FnMut() -> Result<T, String>) -> T {
+fn past_stalls<T>(step: impl FnMut() -> Result<T, String>) -> T {
+    past_stalls_to(&mut io::stderr(), step)
+}
+
+fn past_stalls_to<T>(told: &mut dyn Write, mut step: impl FnMut() -> Result<T, String>) -> T {
     for attempt in 1..=3 {
         match step() {
             Ok(done) => return done,
             Err(reason) => {
                 let line = format!("TOLERATED: Docker stall, attempt {attempt} of 3: {reason}\n");
-                io::stderr().write_all(line.as_bytes()).unwrap();
+                told.write_all(line.as_bytes()).unwrap();
             }
         }
     }
@@ -193,6 +198,49 @@ fn only_a_stalled_docker_call_is_tolerated() {
         assert_eq!(stalled_run(&run(beside.clone())), None, "{beside}");
     }
     assert_eq!(stalled_run(&run(left)), None, "no reason is named");
+
+    // The cells of a report: one without a verdict for another reason is tolerated by no stall.
+    let tmp = tempfile::tempdir().unwrap();
+    let args = ["demo", "--format", "json"];
+    let demo = blindhunk(tmp.path(), &tmp.path().join("home"), &args);
+    let demo = { demo }.output().unwrap();
+    let mut report: serde_json::Value = serde_json::from_slice(&demo.stdout).unwrap();
+    let with = |report: &serde_json::Value| Output {
+        stdout: serde_json::to_vec(report).unwrap(),
+        ..run(npm.clone())
+    };
+    assert!(stalled_run(&with(&report)).is_some(), "{report}");
+    let cell = |class: &str, remedy: &str| {
+        let mut cell = report["observations"][0].clone();
+        cell["error_class"] = class.into();
+        cell["remedy"] = remedy.into();
+        cell
+    };
+    let stuck = cell("runner_unavailable", rm);
+    let other = cell("dependency", "install it");
+    report["observations"][0] = stuck;
+    assert!(stalled_run(&with(&report)).is_some(), "{report}");
+    report["observations"][1] = other;
+    assert_eq!(stalled_run(&with(&report)), None, "{report}");
+}
+
+#[test]
+fn a_stalled_step_is_tried_three_times_at_most() {
+    let (mut told, mut calls) = (Vec::new(), 0);
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        past_stalls_to::<()>(&mut told, || {
+            calls += 1;
+            Err("docker rm ran past 30 s".to_owned())
+        })
+    }));
+    assert!(ended.is_err());
+    assert_eq!(calls, 3);
+    assert_eq!(text(&told).matches("TOLERATED").count(), 3);
+    let second = past_stalls_to(&mut told, || {
+        calls += 1;
+        (calls == 5).then_some(calls).ok_or_else(String::new)
+    });
+    assert_eq!(second, 5);
 }
 
 fn blindhunk(tmp: &Path, home: &Path, args: &[&str]) -> Command {
@@ -250,12 +298,33 @@ fn owned_by(pid: u32) -> Vec<String> {
         .collect()
 }
 
+fn docker(args: &[&str]) -> Output {
+    Command::new("docker").args(args).output().unwrap()
+}
+
+/// A stalled attempt may leave something behind, but nothing that its output does not name.
+fn assert_named(pid: u32, scratch: &[String], out: &Output) {
+    let said = text(&out.stderr) + &text(&out.stdout);
+    // The product names a container by its name, not by its ID.
+    let name = |line: &String| {
+        let id = line.split(' ').next().unwrap_or_default();
+        let out = docker(&["inspect", "--format", "{{.Name}}", id]);
+        let name = text(&out.stdout).trim().trim_start_matches('/').to_owned();
+        out.status.success().then_some(name)
+    };
+    // One that is gone before it is looked at was not left.
+    let containers = owned_by(pid).iter().filter_map(name).collect::<Vec<_>>();
+    for left in containers.iter().chain(scratch) {
+        assert!(said.contains(left), "left and not named: {left}\n{said}");
+    }
+}
+
 /// Runs to the end and asserts that nothing of the run is left.
 fn run_clean(tmp: &Path, home: &Path, args: &[&str]) -> Output {
     clean(tmp, &mut blindhunk(tmp, home, args)).unwrap()
 }
 
-/// `Err` is the stalled Docker call that ended the run, which names what it left itself.
+/// `Err` is the stalled Docker call that ended the run; what that run left, it has to name.
 fn clean(tmp: &Path, command: &mut Command) -> Result<Output, String> {
     let child = command
         .stdin(Stdio::null())
@@ -266,6 +335,7 @@ fn clean(tmp: &Path, command: &mut Command) -> Result<Output, String> {
     let pid = child.id();
     let out = finished(child.wait_with_output().unwrap());
     if let Some(reason) = stalled_run(&out) {
+        assert_named(pid, &bh_work(tmp), &out);
         return Err(reason);
     }
     assert_eq!(owned_by(pid), Vec::<String>::new(), "{}", text(&out.stderr));
@@ -983,6 +1053,9 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
         if both.iter().all(|(_, out)| ended(out))
             && let Some(reason) = both.iter().find_map(|(_, out)| stalled_run(out))
         {
+            for (pid, out) in &both {
+                assert_named(*pid, &[], out);
+            }
             return Err(reason);
         }
         for (pid, out) in &both {
@@ -1307,7 +1380,6 @@ fn sigint_isolated_exits_130_and_removes_containers() {
         .unwrap();
     let pid = child.id();
     let end = Instant::now() + Duration::from_secs(60);
-    let docker = |args: &[&str]| Command::new("docker").args(args).output().unwrap();
     // What Docker last refused, so that it does not read as a test that never ran.
     let mut refused = String::new();
     // Paused in the middle of a test run, so only the cancel can end it.

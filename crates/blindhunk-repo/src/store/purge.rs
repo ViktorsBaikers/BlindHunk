@@ -63,6 +63,9 @@ pub struct PendingScope {
     /// Why the database was not read; absent when it holds a pending transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
+    /// A log lies beside an emptied database: what it holds cannot be read.
+    #[serde(skip)]
+    pub lost_log: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -196,11 +199,12 @@ fn denied(path: &Path) -> bool {
 
 /// Whether a `-wal` that holds something lies beside an emptied database. SQLite drops it at the
 /// next open that may write, so it cannot be asked and counts as a pending install.
-fn lost_log(db: &Path) -> Result<bool, StoreError> {
+pub(super) fn lost_log(db: &Path) -> Result<bool, StoreError> {
     let mut log = db.as_os_str().to_owned();
     log.push("-wal");
-    Ok(lstat(db)?.is_some_and(|m| m.is_file() && m.len() == 0)
-        && lstat(Path::new(&log))?.is_some_and(|m| m.len() > 0))
+    // The log first: a database that is just being created is never taken for emptied (DEC-051).
+    Ok(lstat(Path::new(&log))?.is_some_and(|m| m.len() > 0)
+        && lstat(db)?.is_some_and(|m| m.is_file() && m.len() == 0))
 }
 
 /// The preview's entry for one scope, read without changing anything.
@@ -210,7 +214,8 @@ fn pending_in(
     root_id: Option<&str>,
 ) -> Option<PendingScope> {
     // What cannot be examined here is named by the read.
-    let reason = if lost_log(&view.path).unwrap_or(false) {
+    let lost = lost_log(&view.path).unwrap_or(false);
+    let reason = if lost {
         None
     } else {
         match read.db(&view.path, SetupView::latest(), has_pending) {
@@ -225,6 +230,7 @@ fn pending_in(
         root_id: root_id.map(str::to_owned),
         database: view.path.to_string_lossy().into_owned(),
         reason,
+        lost_log: lost,
     })
 }
 
@@ -478,7 +484,7 @@ fn lock_databases(
     plan: &PurgePlan,
     mut unlocked: impl FnMut(&Path),
 ) -> Result<Vec<Locked>, StoreError> {
-    let (mut locks, mut pending) = (Vec::new(), Vec::new());
+    let (mut locks, mut pending, mut lost) = (Vec::new(), Vec::new(), Vec::new());
     for (dir, prefixes) in scope_dirs(plan) {
         for prefix in prefixes.iter().filter(|p| **p != LOCK) {
             let db = dir.join(prefix);
@@ -488,7 +494,7 @@ fn lock_databases(
             };
             // Asked before the lock, whose open would drop that log.
             if *prefix == DB && lost_log(&db)? {
-                pending.push(describe(plan, dir, &db));
+                lost.push(describe(plan, dir, &db));
                 continue;
             }
             let conn = lock(&db)?;
@@ -528,6 +534,13 @@ fn lock_databases(
                 _pin: pin,
             });
         }
+    }
+    // `install repair` refuses such a database too, so this comes first.
+    if !lost.is_empty() {
+        return Err(StoreError::Store(format!(
+            "refusing to purge: a log beside an emptied setup database, which may hold a pending install, lies in {}; move the `-wal` beside it aside and keep it, then rerun; nothing was deleted",
+            lost.join(" and ")
+        )));
     }
     if pending.is_empty() {
         return Ok(locks);
@@ -1037,14 +1050,33 @@ mod tests {
                 let plan = plan(&w.at, scope).unwrap();
                 assert_eq!(plan.pending.len(), 1, "{:?}", plan.pending);
                 assert_eq!(plan.pending[0].reason, None);
+                assert!(plan.pending[0].lost_log);
                 let before = w.bytes();
+                // `install repair` refuses this state too: the way out is to keep the log.
+                let out = "move the `-wal` beside it aside and keep it";
                 let refused = apply(&plan).unwrap_err().to_string();
                 assert!(
-                    refused.starts_with("refusing to purge: an install is pending in the project"),
+                    refused
+                        .starts_with("refusing to purge: a log beside an emptied setup database")
+                        && refused.contains(out)
+                        && !refused.contains("install repair"),
                     "{refused}"
                 );
                 assert_eq!(w.bytes(), before, "-shm left: {shm_left}");
+                let read = ReadOnlyStore::open(&w.at).unwrap();
+                let view = read.setup(SetupScope::Project(ROOT)).unwrap();
+                if let Err(e) = view.pending() {
+                    let e = e.to_string();
+                    assert!(
+                        e.contains("-wal` aside and keep it") && !e.contains("install repair"),
+                        "{e}"
+                    );
+                }
             }
+            // What both name ends the refusal.
+            let log = w.root(ROOT).join("setup.sqlite-wal");
+            std::fs::rename(&log, log.with_extension("kept")).unwrap();
+            apply(&plan(&w.at, PurgeScope::All).unwrap()).unwrap();
         }
     }
 

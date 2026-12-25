@@ -17,6 +17,35 @@ use std::process::{Command, Output, Stdio};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 
+/// Whether `said` is a text plan, as a `--yes --json` that writes puts it on standard error:
+/// that of an install command or of `init`.
+fn is_plan(said: &str) -> bool {
+    said.starts_with("writing ")
+        || said.starts_with("scope: ") && said.contains("\nhost_trust_prompt: ")
+}
+
+/// The error object, the last line of the standard error of a `--json` command; only a plan
+/// stands before it.
+pub fn error_object(stderr: &[u8]) -> serde_json::Value {
+    let said = String::from_utf8_lossy(stderr);
+    let said = said.trim_end();
+    let (before, last) = said.rsplit_once('\n').unwrap_or(("", said));
+    assert!(before.is_empty() || is_plan(before), "{said}");
+    serde_json::from_str(last).unwrap_or_else(|e| panic!("{e}: {said}"))
+}
+
+/// The standard error of a `--json` command that exited 0: nothing, or the plan of what it
+/// applied.
+pub fn only_plan(out: &Output) {
+    if out.stderr.is_empty() {
+        return;
+    }
+    assert!(is_plan(&String::from_utf8_lossy(&out.stderr)), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let applied = report["applied"] == true || report["aborted"].is_array();
+    assert!(applied, "{out:?}");
+}
+
 /// A private machine under one temp directory. `blindhunk_home` is not created, so the store is
 /// absent until a command makes it.
 pub struct Env {
@@ -28,6 +57,28 @@ pub struct Env {
     pub blindhunk_home: PathBuf,
     /// The whole `PATH`: a `git` link, plus the stubs a test adds.
     pub bin: PathBuf,
+}
+
+/// A test that fails may leave a directory closed, which would keep the scratch tree from going.
+impl Drop for Env {
+    fn drop(&mut self) {
+        open_dirs(self.root.path());
+    }
+}
+
+/// Gives the owner `dir` and every directory below it back; no link is followed.
+fn open_dirs(dir: &Path) {
+    let Ok(at) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !at.is_dir() {
+        return;
+    }
+    let mode = at.permissions().mode() | 0o700;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        open_dirs(&entry.path());
+    }
 }
 
 impl Env {

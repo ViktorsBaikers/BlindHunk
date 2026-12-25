@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::io::Write;
+use std::path::Path;
 
 use blindhunk_repo::store::Location;
 use serde::Serialize;
@@ -9,6 +10,7 @@ use serde_json::json;
 
 use super::approval::{self, RepoState, show};
 use super::config::{Effective, Entry, KEYS, Layer};
+use super::install::policy_word;
 use super::paths::{self, RepoRoot};
 use crate::cli::{CliError, ConfigAction, ConfigArgs, ErrorCode, Format};
 use crate::render::{cell, write_report};
@@ -55,8 +57,20 @@ pub fn explain(
         ConfigAction::Explain { policy } => policy.as_deref(),
         ConfigAction::Approve => None,
     };
+    // The rerun in a remedy is of this run, with its policy.
+    explained(args, policy, out).map_err(|mut error| {
+        error.flags = policy.map(|policy| Box::new(policy_word(policy)));
+        error
+    })
+}
+
+fn explained(
+    args: &ConfigArgs,
+    policy: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<u8, CliError> {
     let root = repo_root()?;
-    let fix = "fix the file named in the message, then rerun `blindhunk config explain`";
+    let fix = "fix the file named in the message, then rerun {run}";
     let (effective, state) =
         approval::effective_for(&root, policy).map_err(|e| approval::config_failed(e, fix))?;
     let data = Location::from_env()?;

@@ -914,11 +914,29 @@ impl Git {
         }
     }
 
+    /// Whether the ref of exactly the full name `name` is there and names something: `rev-parse`
+    /// also takes `refs/tags/<name>` and `refs/heads/<name>` for a ref that is not.
+    pub fn has_exact_ref(&self, name: &str) -> Result<bool, GitError> {
+        let args = args_with_revisions(&["show-ref", "--verify", "--quiet"], &[name]);
+        let out = self.run(&args, b"")?;
+        match out.status.code() {
+            // 128: it is there, and git cannot give its object.
+            Some(0 | 128) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(Self::failed(&args, &out)),
+        }
+    }
+
     /// Why [`Git::rev_parse_commit`] gives no commit for `rev`.
     pub fn why_no_commit(&self, rev: &str) -> Result<NoCommit, GitError> {
         if self.run(&rev_verify_args(rev), b"")?.status.success() {
             return Ok(NoCommit::NoObject);
         }
+        self.why_unresolved(rev)
+    }
+
+    /// Why `rev`, which names no object, does not: never [`NoCommit::NoObject`].
+    pub fn why_unresolved(&self, rev: &str) -> Result<NoCommit, GitError> {
         // With one name `symbolic-ref` only reads.
         let symref = ["symbolic-ref", "-q", "--", rev].map(String::from);
         if self.run(&symref, b"")?.status.success() {

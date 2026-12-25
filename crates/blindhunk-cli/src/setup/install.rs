@@ -17,7 +17,7 @@ use blindhunk_repo::walk;
 use serde::Serialize;
 use serde_json::json;
 
-use super::approval::{self, RepoState, show};
+use super::approval::{self, RepoState, show, show_aside};
 use super::block::{self, Located, shown};
 use super::config::{Effective, requested_capabilities};
 use super::guard::{
@@ -247,12 +247,15 @@ fn scope_of(args: &InstallArgs) -> Scope {
 fn policy_flag(args: &InstallArgs) -> String {
     let read = matches!(args.action, None | Some(InstallAction::Update));
     let policy = args.policy.as_ref().filter(|_| read);
-    policy.map_or_else(String::new, |policy| {
-        cell(&format!(
-            " --policy={}",
-            shell_word(&policy.to_string_lossy())
-        ))
-    })
+    policy.map_or_else(String::new, |policy| policy_word(policy))
+}
+
+/// `--policy=P` as a command repeats it, with its leading space.
+pub(super) fn policy_word(policy: &Path) -> String {
+    cell(&format!(
+        " --policy={}",
+        shell_word(&policy.to_string_lossy())
+    ))
 }
 
 /// `error` of the run of `args`: its remedy names the command with the flags it was given.
@@ -329,6 +332,19 @@ fn separate(
     Ok(outcome)
 }
 
+/// What is said of an intact block of this version that no journal row here records, as a clone of
+/// a repository that commits the file has it (DEC-048 (2)).
+pub(super) fn installed_elsewhere(block: &str) -> String {
+    format!(
+        "block `{block}` was installed elsewhere: no journal row here records it, and `uninstall` here does not remove it"
+    )
+}
+
+/// Whether the body of `region` is `body`; line ends are the user's business.
+pub(super) fn holds_body(bytes: &[u8], region: &block::Region, body: &str) -> bool {
+    std::str::from_utf8(&bytes[region.body.clone()]).is_ok_and(|held| held.lines().eq(body.lines()))
+}
+
 /// The missing blocks of one file, or why it is kept.
 fn managed(
     written: &Written,
@@ -343,6 +359,7 @@ fn managed(
     let mut missing = Vec::new();
     // `update` leaves a block without a row, so it is not named for a file that has one.
     let mut unrecorded = false;
+    let mut elsewhere = Vec::new();
     for &(entry, target) in owners {
         for body in target.blocks {
             match block::locate(&bytes, target.format, entry.id, body.id) {
@@ -353,7 +370,15 @@ fn managed(
                     let block = format!("block `{}:{}`", entry.id, body.id);
                     let mut by_hand = false;
                     let note = match version.cmp(&entry.version) {
-                        Ordering::Equal => continue,
+                        Ordering::Equal => {
+                            if !written.has_block(at, entry, body.id)
+                                && holds_body(&bytes, &found, body.body)
+                            {
+                                let name = format!("{}:{}", entry.id, body.id);
+                                elsewhere.push(installed_elsewhere(&name));
+                            }
+                            continue;
+                        }
                         Ordering::Greater => format!(
                             "{block} is version {version}, written by a newer blindhunk; upgrade blindhunk"
                         ),
@@ -391,7 +416,11 @@ fn managed(
         }
     }
     // A file with a block of another version is left to `install update` as a whole.
-    if outcome.user_modified || outcome.note.is_some() || missing.is_empty() {
+    let stays = outcome.user_modified || outcome.note.is_some() || missing.is_empty();
+    if outcome.note.is_none() && !elsewhere.is_empty() {
+        outcome.note = Some(elsewhere.join("; "));
+    }
+    if stays {
         return Ok(outcome);
     }
     let format = missing[0].1;
@@ -936,6 +965,27 @@ pub(super) fn guard_store(data: &Location, id: &str, scope: Scope) -> Result<(),
         .try_for_each(|db| approval::refuse_leftover(db, keep, accessible, link))
 }
 
+/// The remedy of a preview whose message names the repair that heals the journal.
+fn named_cure(mut error: CliError) -> CliError {
+    let cures = [
+        (
+            "`blindhunk install repair --yes`",
+            "close other blindhunk processes, then run `blindhunk install repair --yes`, then rerun {run}",
+        ),
+        (
+            "`blindhunk install repair --scope user --yes`",
+            "close other blindhunk processes, then run `blindhunk install repair --scope user --yes`, then rerun {run}",
+        ),
+    ];
+    if error.code == ErrorCode::StoreError {
+        let named = cures
+            .iter()
+            .find(|(command, _)| error.message.contains(command));
+        error.remedy = named.map(|(_, remedy)| *remedy).or(error.remedy);
+    }
+    error
+}
+
 /// What all five commands do before their plan: the root, which must be sure, the scope and the
 /// hosts, the guard of the store and its leftover log, the lock of `--yes`, and the reads of the
 /// configuration and of the journal of the scope in the order that each needs.
@@ -986,13 +1036,15 @@ pub(super) fn before_plan<H, C, J>(
         let read = journaled(&session, db.transactions(), &files)?;
         (read, approvals(&session)?)
     } else {
-        let config = approvals(&session)?;
+        // The approvals lie in the same database, so they meet its fault first.
+        let config = approvals(&session).map_err(named_cure)?;
         let readonly = ReadOnlyStore::open(&session.data).map_err(store_error)?;
         let read = match readonly.setup(session.journal()) {
             Some(view) => settled(|| {
                 let files = |txn: &str| view.files(txn);
                 journaled(&session, view.transactions(), &files)
-            })?,
+            })
+            .map_err(named_cure)?,
             None => journaled(&session, Ok(Vec::new()), &|_| Ok(Vec::new()))?,
         };
         (read, config)
@@ -1000,19 +1052,28 @@ pub(super) fn before_plan<H, C, J>(
     Ok((session, hosts, config, read))
 }
 
-/// Writes the text plan before any write; a preview ends with the command that applies it. With
-/// `--json` only the way out of `--yes` is checked here.
+/// Writes the text plan before any write; a preview ends with the command that applies it, or says
+/// that there is `nothing` to apply. With `--json`, `--yes` puts the plan on standard error when it
+/// `writes` a file.
 pub(super) fn announce(
     args: &InstallArgs,
     out: &mut dyn Write,
+    err: &mut dyn Write,
     report: &Report<'_>,
     hosts: &[&AdapterEntry],
+    writes: bool,
+    nothing: bool,
 ) -> Result<(), CliError> {
     let as_text = args.output.format() == Format::Text;
     let mut body = if as_text { text(report) } else { String::new() };
     // The text plan is out before the first write.
     if args.yes {
-        show(out, &body).map_err(|e| {
+        let aside = if as_text || !writes {
+            Ok(())
+        } else {
+            show_aside(err, &text(report))
+        };
+        show(out, &body).and(aside).map_err(|e| {
             let mut error = CliError::new(
                 ErrorCode::IoError,
                 format!("cannot write the plan, so nothing was applied: {e}"),
@@ -1021,11 +1082,12 @@ pub(super) fn announce(
             error
         })?;
     } else if as_text {
-        let _ = writeln!(
-            body,
-            "NOT APPLIED, rerun with --yes: {}",
-            rerun(args, hosts)
-        );
+        if nothing {
+            body.push_str("nothing to change\n");
+        } else {
+            let again = rerun(args, hosts);
+            let _ = writeln!(body, "NOT APPLIED, rerun with --yes: {again}");
+        }
         write_report(out, &body, "the plan", 0)?;
     }
     Ok(())
@@ -1070,12 +1132,12 @@ pub(super) fn conclude(
 pub fn execute(
     args: &InstallArgs,
     out: &mut dyn Write,
-    _err: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<u8, CliError> {
-    install(args, out).map_err(|e| with_flags(args, e))
+    install(args, out, err).map_err(|e| with_flags(args, e))
 }
 
-fn install(args: &InstallArgs, out: &mut dyn Write) -> Result<u8, CliError> {
+fn install(args: &InstallArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, CliError> {
     let all = registry::entries();
     let (session, hosts, (effective, repo_config), written) = before_plan(
         args,
@@ -1105,7 +1167,8 @@ fn install(args: &InstallArgs, out: &mut dyn Write) -> Result<u8, CliError> {
         txn_id: None,
         aborted: Vec::new(),
     };
-    announce(args, out, &report, &hosts)?;
+    let writes = plan.actions.iter().any(|a| a.action != Action::None);
+    announce(args, out, err, &report, &hosts, writes, !writes)?;
     if let Some((store, _lock)) = &session.locked {
         pause_before_apply();
         if !plan.changes.is_empty() {

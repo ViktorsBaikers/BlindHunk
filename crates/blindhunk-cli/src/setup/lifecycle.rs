@@ -398,7 +398,7 @@ impl<'a> Plans<'a> {
                 command = format!("(cd {home} && {command})");
             }
             return format!(
-                "the {} scope records its files: `{command}` removes them there",
+                "the {} scope records its files: `{command}` removes there what you did not edit",
                 other.as_str()
             );
         }
@@ -893,10 +893,16 @@ impl<'a> Plans<'a> {
                 continue;
             };
             match self.newer(entry) {
-                Some(version) => self.notes.push(format!(
-                    "{} is version {version} here, written by a newer blindhunk; upgrade blindhunk",
-                    entry.id
-                )),
+                // Once, however many blocks the host has.
+                Some(version) => {
+                    let said = format!(
+                        "{} is version {version} here, written by a newer blindhunk; upgrade blindhunk",
+                        entry.id
+                    );
+                    if !self.notes.contains(&said) {
+                        self.notes.push(said);
+                    }
+                }
                 None => hosts.push(entry),
             }
         }
@@ -1325,16 +1331,25 @@ impl<'a> Plans<'a> {
                 let absent = |e: std::io::Error| {
                     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
                 };
+                let gone = if at == base {
+                    None
+                } else if at.symlink_metadata().is_err_and(absent) {
+                    Some("which is not there any more")
+                } else if self.session.scope == Scope::Project && replaced(&at, &self.session.id)? {
+                    Some("where another directory stands now")
+                } else {
+                    None
+                };
                 let root = if at == base {
                     Some(Rc::clone(&self.session.base))
-                } else if at.symlink_metadata().is_err_and(absent) {
+                } else if let Some(gone) = gone {
                     let then = if alone {
                         "it is only marked aborted"
                     } else {
                         "nothing is restored there"
                     };
                     self.notes.push(format!(
-                        "transaction {id} changed files below `{shown_at}`, which is not there any more: {then}"
+                        "transaction {id} changed files below `{shown_at}`, {gone}: {then}"
                     ));
                     None
                 } else {
@@ -1395,7 +1410,18 @@ impl<'a> Plans<'a> {
             unread,
             note: None,
         };
-        match plan_revert(root, rows, twin) {
+        let temp = first.temp.as_deref().map(|temp| root.path.join(temp));
+        let temp = temp.filter(|temp| temp.symlink_metadata().is_ok_and(|at| at.is_file()));
+        let reverted = plan_revert(root, rows, twin);
+        // A repair removes it also beside a file that it keeps, but not from where it is stuck.
+        if let Some(temp) = temp
+            && !matches!(&reverted, Err(fault) if fault.left == Left::Stuck)
+        {
+            let temp = cell(&temp.display().to_string());
+            self.notes
+                .push(format!("`--yes` removes the temporary file `{temp}`"));
+        }
+        match reverted {
             Ok(None) => {}
             Ok(Some(change)) => {
                 listed.intended_digest = change.bytes.as_deref().map(file_digest);
@@ -1544,6 +1570,19 @@ impl<'a> Plans<'a> {
     }
 }
 
+/// Whether the directory `at`, a root of the project journal `id`, has another root ID now: what
+/// stands there is not the worktree that the rows are of. A link there is left to the scope guard.
+fn replaced(at: &Path, id: &str) -> Result<bool, CliError> {
+    if !at.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Ok(false);
+    }
+    let failed = |e| paths::git_failed(&e);
+    let found = paths::repo_root(at).map_err(failed)?;
+    // Without a sure root nothing tells whose it is, so the transaction stays pending.
+    paths::refuse_unsure_root(&found)?;
+    Ok(found.path != at || paths::root_id(&found).map_err(failed)? != id)
+}
+
 /// The files of `rows`, each once, in their order.
 fn paths<'r>(rows: &[&'r FileRow]) -> Vec<&'r str> {
     let mut paths: Vec<&str> = Vec::new();
@@ -1578,8 +1617,10 @@ fn stuck(pending: &[String], faults: Vec<CliError>) -> CliError {
         );
     }
     error.details = Some(json!({"txn_id": pending.first()}));
-    // A fault that knows its own way out keeps it.
-    error.remedy.get_or_insert(MAKE_WRITABLE);
+    // A fault that knows its own way out keeps it, and a lost race needs a rerun only.
+    if error.code != ErrorCode::ConcurrentEdit {
+        error.remedy.get_or_insert(MAKE_WRITABLE);
+    }
     error
 }
 
@@ -1620,7 +1661,7 @@ pub fn execute(
     let Some(action) = args.action else {
         return super::install::execute(args, out, err);
     };
-    run(args, action, out).map_err(|e| with_flags(args, e))
+    run(args, action, out, err).map_err(|e| with_flags(args, e))
 }
 
 /// The files that `install repair --yes` would write now, from the plan that its preview makes.
@@ -1665,7 +1706,7 @@ pub(super) fn repair_files(args: &InstallArgs) -> Result<(Vec<String>, Vec<Strin
         // again; a file that is stuck beside them stops no other one.
         let mut stuck = plans.stuck.iter();
         if stuck.any(|e| reverts.iter().any(|r| r.note.as_ref() == Some(&e.message))) {
-            let note = "no deleted block is created again while a file cannot be changed";
+            let note = "no other deleted block is created again while a file cannot be changed";
             left.push(note.to_owned());
         } else {
             left.extend(plans.stuck.iter().map(|e| cell(&e.message)));
@@ -1694,7 +1735,12 @@ fn count(actions: &[Planned]) -> Option<String> {
     (held > 0).then(|| format!("{all} file(s) processed, {held} of them kept unchanged"))
 }
 
-fn run(args: &InstallArgs, action: InstallAction, out: &mut dyn Write) -> Result<u8, CliError> {
+fn run(
+    args: &InstallArgs,
+    action: InstallAction,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, CliError> {
     let all = registry::entries();
     let (session, named, config, journal) = before_plan(
         args,
@@ -1760,7 +1806,13 @@ fn run(args: &InstallArgs, action: InstallAction, out: &mut dyn Write) -> Result
         txn_id: None,
         aborted: Vec::new(),
     };
-    announce(args, out, &before, named.as_deref().unwrap_or_default())?;
+    let named = named.as_deref().unwrap_or_default();
+    // A `--yes` that only drops the second name of a half-published file writes too.
+    let writes = plan.actions.iter().any(|a| a.action != Action::None);
+    let writes = writes || !plans.unpublished.is_empty();
+    // A journal that `--yes` would change is something to apply although no file changes.
+    let nothing = !writes && plans.records.is_empty() && pending.is_empty();
+    announce(args, out, err, &before, named, writes, nothing)?;
     let mut txn_id = None;
     let mut aborted = Vec::new();
     let mut faults = std::mem::take(&mut plans.stuck);

@@ -24,7 +24,7 @@ use crate::cli::ErrorCode;
 use crate::setup::approval;
 use crate::setup::block::{self, Region, shown};
 use crate::setup::guard::{Guarded, Refusal, denied};
-use crate::setup::install;
+use crate::setup::install::{self, holds_body, installed_elsewhere};
 use crate::setup::journal::{Net, repair_command, repair_flag, replay, root_of, same_file};
 use crate::setup::parse::{check_would_be, json_without_duplicates};
 use crate::setup::paths::{self, RepoRoot};
@@ -44,6 +44,8 @@ pub(super) struct Journal {
     /// The log beside no database of this scope, which is the reason.
     lost: Option<PathBuf>,
     pub(super) net: Net,
+    /// For a project that is the home: the files of the other scope's unfinished install.
+    claimed: Vec<String>,
 }
 
 impl Journal {
@@ -78,6 +80,20 @@ impl Journal {
         other.net.committed.extend(committed);
         self.unknown = self.unknown.take().or_else(|| other.unknown.clone());
         other.unknown = other.unknown.take().or(unknown);
+        let paths = |net: &Net| net.pending.iter().map(|r| r.path.clone()).collect();
+        self.claimed = paths(&other.net);
+        other.claimed = paths(&self.net);
+    }
+
+    /// The item of what has no row here because the other scope is installing it: it is neither
+    /// unrecorded nor installed elsewhere. `journal_only` gives it the reason and the remedy.
+    fn claims(&self, path: &Path) -> Option<(Item, Does)> {
+        let claimed = self.claimed.iter().any(|at| same_file(at, path));
+        claimed.then(|| {
+            let why = "an install is unfinished";
+            let remedy = "blindhunk install repair".to_owned();
+            (item(Status::Unverified, true, why, remedy), Does::Change)
+        })
     }
 
     fn records(&self, adapter: &str, path: &Path) -> bool {
@@ -212,9 +228,7 @@ fn edited(bytes: &[u8], region: &Region) -> bool {
 /// Whether the body of `region` is the one that this build writes there.
 fn current(bytes: &[u8], region: &Region, target: &Target) -> bool {
     let ours = target.blocks.iter().find(|b| b.id == region.marker.block);
-    let body = std::str::from_utf8(&bytes[region.body.clone()]);
-    ours.zip(body.ok())
-        .is_some_and(|(ours, body)| body.lines().eq(ours.body.lines()))
+    ours.is_some_and(|ours| holds_body(bytes, region, ours.body))
 }
 
 /// What the trust file of a host says of this project.
@@ -453,6 +467,9 @@ impl<'a> Adapters<'a> {
             return (other, Does::ThenInstall);
         }
         let Some(row) = row else {
+            if let Some(claimed) = journal.claims(&file.path) {
+                return claimed;
+            }
             let why = "no journal row records this file";
             let remedy = format!("remove {at} by hand, then run {install}");
             let unrecorded = Item {
@@ -698,6 +715,18 @@ impl<'a> Adapters<'a> {
             let why = format!("the install journal cannot be read: {}", unknown.why);
             let item = item(Status::Unverified, false, why, unknown.remedy.clone());
             (item, unknown.does)
+        } else if let Some(claimed) = journal.claims(&file.path).filter(|_| row.is_none()) {
+            claimed
+        } else if row.is_none() && marker.version == entry.version && current(bytes, region, target)
+        {
+            // Only a digest mismatch is `unverified` (REQ-020).
+            let (mut judged, does) = self.trusted(file.scope, target);
+            let told = installed_elsewhere(&name);
+            judged.detail = Some(match judged.detail.take() {
+                Some(why) => format!("{why}; {told}"),
+                None => told,
+            });
+            (judged, does)
         } else if row.is_none() {
             let why = format!("no journal row records block `{name}`");
             let unrecorded = Item {
@@ -893,14 +922,15 @@ impl<'a> Adapters<'a> {
             for (key, findings) in &mut self.found {
                 for finding in findings {
                     let own = key.2 == scope;
+                    let path = finding.item.path.as_ref();
+                    let shared = !own && path.is_some_and(|p| pending_paths.contains(p));
                     if (!own && !self.at_home)
                         || finding.item.status == Status::Available
                         || finding.own
                     {
                         continue;
                     }
-                    let path = finding.item.path.as_ref();
-                    if !own && path.is_some_and(|p| pending_paths.contains(p)) {
+                    if shared {
                         finding.item.reason = Some("recovery_pending".to_owned());
                     }
                     if own || finding.does != Does::Repair {

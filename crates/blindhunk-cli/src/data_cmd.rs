@@ -125,6 +125,7 @@ fn purge_text(r: &PurgeReport) -> String {
     }
     for s in &p.pending {
         let what = match s.reason {
+            None if s.lost_log => "log beside an emptied setup database".into(),
             None => "pending install".into(),
             Some(reason) => format!("setup database not read ({reason})"),
         };
@@ -139,8 +140,14 @@ fn purge_text(r: &PurgeReport) -> String {
     let waiting = |scope| {
         p.pending
             .iter()
-            .any(|s| s.reason.is_none() && s.scope == scope)
+            .any(|s| s.reason.is_none() && !s.lost_log && s.scope == scope)
     };
+    let lost: Vec<String> = p
+        .pending
+        .iter()
+        .filter(|s| s.lost_log)
+        .map(|s| format!("`{}-wal`", cell(&s.database)))
+        .collect();
     let repairs: Vec<&str> = [
         (
             "project",
@@ -158,6 +165,13 @@ fn purge_text(r: &PurgeReport) -> String {
             repairs.join(" and ")
         );
     }
+    if !lost.is_empty() {
+        let _ = writeln!(
+            out,
+            "`--yes` deletes nothing while a log lies beside an emptied setup database; move {} aside and keep it",
+            lost.join(" and ")
+        );
+    }
     let _ = writeln!(out, "export hint: {}", p.export_hint);
     match r.result {
         Some(done) => {
@@ -169,7 +183,7 @@ fn purge_text(r: &PurgeReport) -> String {
                 let _ = writeln!(out, "still present: {}", cell(id));
             }
         }
-        None if repairs.is_empty() && !p.denied => {
+        None if repairs.is_empty() && lost.is_empty() && !p.denied => {
             out.push_str("nothing deleted; rerun with --yes to delete these roots\n");
         }
         None => out.push_str("nothing deleted\n"),

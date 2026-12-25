@@ -192,24 +192,30 @@ fn a_link_or_another_type_at_a_store_file_is_refused_before_anything_changes() {
         chmod(&outside, 0o644);
         // An open that changes anything tightens this again.
         chmod(&home.path().join("data"), 0o755);
-        let refused = |what: &str| {
+        let refused = |what: &str, way: &str| {
             let e = Store::open(&loc(home.path())).err().expect(name);
             assert_eq!(e.code(), "store_error");
-            let want = format!("{} is {what}; move it aside", at.display());
+            let want = format!("{} is {what}; {way}", at.display());
             assert_eq!(e.to_string(), want);
             assert_eq!(mode(&home.path().join("data")), 0o755, "{name}");
         };
         std::fs::remove_file(&at).unwrap();
         std::os::unix::fs::symlink(&outside, &at).unwrap();
-        refused("a symlink");
+        // A new key would make the cached results useless, so the old one is brought back.
+        let way = if name == "data/key" {
+            "replace the link with the file that it leads to"
+        } else {
+            "move it aside"
+        };
+        refused("a symlink", way);
         assert_eq!(std::fs::read(&outside).unwrap(), content);
         assert_eq!(mode(&outside), 0o644, "{name}");
         std::fs::remove_file(&outside).unwrap();
-        refused("a symlink");
+        refused("a symlink", "move it aside");
         assert!(!outside.exists(), "{name}");
         std::fs::remove_file(&at).unwrap();
         std::fs::create_dir(&at).unwrap();
-        refused("not a regular file");
+        refused("not a regular file", "move it aside");
     }
 }
 
