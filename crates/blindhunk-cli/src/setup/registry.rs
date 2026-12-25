@@ -86,8 +86,7 @@ pub struct AdapterEntry {
 const AGENTS_MD: &[Target] = &[agents_target(&[Block {
     id: "main",
     body: "## BlindHunk\n\n\
-- `blindhunk doctor` reports what is ready in this repository and how to fix the rest.\n\
-- `blindhunk verify` verifies a change.\n",
+- `blindhunk doctor` reports what is ready in this repository and how to fix the rest.\n",
 }])];
 
 const fn agents_target(blocks: &'static [Block]) -> Target {
@@ -325,7 +324,6 @@ mod fixtures {
         id: "main",
         body: "## BlindHunk\n\n\
 - `blindhunk doctor` reports what is ready in this repository and how to fix the rest.\n\
-- `blindhunk verify` verifies a change.\n\
 - `blindhunk config explain` shows the settings in effect.\n",
     }])];
 

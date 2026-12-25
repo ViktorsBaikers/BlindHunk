@@ -9,7 +9,7 @@ use blindhunk_cli::setup::probe::{self, ProbeError};
 use blindhunk_cli::setup::registry::{
     self, AdapterEntry, Block, Format, Scope, Strategy, Support, Target,
 };
-use setup_support::{copy_fixture, repo_root};
+use setup_support::{Env, copy_fixture, repo_root, run};
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -86,8 +86,21 @@ fn release_registry_ids_and_owners() {
         panic!("{:?}", target.blocks);
     };
     assert_eq!(block.id, "main");
-    for command in ["## BlindHunk", "`blindhunk doctor`", "`blindhunk verify`"] {
+    for command in ["## BlindHunk", "`blindhunk doctor`"] {
         assert!(block.body.contains(command), "{command}: {}", block.body);
+    }
+    let env = Env::new();
+    let blocks = entries
+        .iter()
+        .flat_map(|e| e.targets)
+        .flat_map(|t| t.blocks);
+    for quoted in blocks.flat_map(|b| b.body.split('`').skip(1).step_by(2)) {
+        let Some(command) = quoted.strip_prefix("blindhunk ") else {
+            continue;
+        };
+        let args: Vec<&str> = command.split_whitespace().chain(["--help"]).collect();
+        let out = run(&env, env.root.path(), &args);
+        assert_eq!(out.status.code(), Some(0), "`{quoted}`: {out:?}");
     }
     for entry in &entries[1..] {
         let owner = format!("blindhunk-hosts-{}", entry.id);

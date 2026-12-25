@@ -478,12 +478,24 @@ fn repo_runners_toml_untrusted_with_move_remedy() {
         "move it to {}",
         env.blindhunk_home.join("config/runners.toml").display()
     );
-    for cwd in [repo.clone(), repo.join("packages/a")] {
-        let report = report(&env, &cwd);
-        for id in ["runners.toml", ".blindhunk/runners.toml"] {
-            expect(&report, "runners", id, "untrusted", true, Some(&remedy));
+    // Approving the repository's configuration does not make its runners trusted.
+    for approved in [false, true] {
+        if approved {
+            let config = "schema_version = 1\n[repair]\nmax_iterations = 1\n";
+            write(&repo.join(".blindhunk.toml"), config, 0o644);
+            let out = run(&env, &repo, &["config", "approve"]);
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
         }
-        assert_eq!(counts(&report, "runners"), (0, 5, 0), "nothing was loaded");
+        for cwd in [repo.clone(), repo.join("packages/a")] {
+            let report = report(&env, &cwd);
+            if approved {
+                expect(&report, "policy", "repo", "available", true, None);
+            }
+            for id in ["runners.toml", ".blindhunk/runners.toml"] {
+                expect(&report, "runners", id, "untrusted", true, Some(&remedy));
+            }
+            assert_eq!(counts(&report, "runners"), (0, 5, 0), "nothing was loaded");
+        }
     }
 
     // Run in the configuration directory itself, the user's own file is no repository's.
