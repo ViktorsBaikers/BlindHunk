@@ -561,7 +561,7 @@ fn unverified_store_reads_unverified_in_permissions() {
         "store",
         "unverified",
         false,
-        Some(&recover(&db, INTERRUPTED, LOST_SETUP)),
+        Some(&recover(&db, REPAIR_USER_STORE, LOST_SETUP)),
     );
     assert_eq!(
         item(&report, "permissions", "store")["reason"],
@@ -576,7 +576,7 @@ fn unverified_store_reads_unverified_in_permissions() {
     fs::remove_file(&wal).unwrap();
     write(&db, "not a database at all, and long enough", 0o600);
     let report = self::report(&env, &repo);
-    let remedy = recover(&db, INTERRUPTED, LOST_SETUP);
+    let remedy = recover(&db, REPAIR_USER_STORE, LOST_SETUP);
     expect(
         &report,
         "permissions",
@@ -585,6 +585,58 @@ fn unverified_store_reads_unverified_in_permissions() {
         false,
         Some(&remedy),
     );
+}
+
+#[test]
+fn the_named_command_brings_a_setup_database_back() {
+    for user in [false, true] {
+        let env = Env::new();
+        let repo = doctor_mixed(&env);
+        let id = report(&env, &repo)["root"]["root_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let store = Store::open(&location(&env)).unwrap();
+        let (scope, flag) = if user {
+            (SetupScope::User, " --scope user")
+        } else {
+            (SetupScope::Project(&id), "")
+        };
+        drop(store.setup(scope).unwrap());
+        let (dir, step) = if user {
+            ("data/user".to_owned(), REPAIR_USER_STORE.to_owned())
+        } else {
+            (
+                format!("data/roots/{id}"),
+                format!(
+                    "in the directory of {id}, run `blindhunk install repair --yes`, which also ends an unfinished install and creates deleted blocks again; only if that fails, "
+                ),
+            )
+        };
+        let db = env.blindhunk_home.join(dir).join("setup.sqlite");
+        killed(&db, "wal");
+        let now = report(&env, &repo);
+        let remedy = recover(&db, &step, LOST_SETUP);
+        expect(
+            &now,
+            "permissions",
+            "store",
+            "unverified",
+            false,
+            Some(&remedy),
+        );
+        let named = format!("blindhunk install repair{flag} --yes");
+        assert!(remedy.contains(&named), "{remedy}");
+        let args: Vec<&str> = named.split(' ').skip(1).collect();
+        let out = run(&env, &repo, &args);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let now = report(&env, &repo);
+        assert_eq!(
+            item(&now, "permissions", "store")["status"],
+            "available",
+            "{now}"
+        );
+    }
 }
 
 #[test]
@@ -919,7 +971,7 @@ fn set_or_readable(path: &Path) -> String {
 const BARE: &str = "run blindhunk doctor in a work tree of this repository";
 const INSTALL_GIT: &str = "install git 2.44 or newer";
 const CAPTURE: &[&str] = &["snapshot", "--capture-task-start"];
-const INTERRUPTED: &str = "run the command that was interrupted again; only if that fails, ";
+const REPAIR_USER_STORE: &str = "run `blindhunk install repair --scope user --yes`, which also ends an unfinished install and creates deleted blocks again; only if that fails, ";
 const LOST_SETUP: &str = "its approvals and the record of what is installed";
 const LOST_HISTORY: &str = "its run history and task starts";
 const SKIPPED: &str = "a PATH entry inside a repository was skipped";
@@ -1255,7 +1307,15 @@ fn a_marker_or_store_directory_that_cannot_be_read_is_unverified() {
         if fs::read(&marker).is_ok() && fs::read_dir(&cache).is_ok() {
             return not_run("a closed path is readable");
         }
-        expect_store(&report(&env, &repo), "unverified", named, &readable(named));
+        let remedy = if mode == 0o600 {
+            format!(
+                "make {} searchable (`chmod u+x`), then rerun blindhunk doctor",
+                named.display()
+            )
+        } else {
+            readable(named)
+        };
+        expect_store(&report(&env, &repo), "unverified", named, &remedy);
     }
 
     let held = data.join("roots/BH-ROOT-0123456789abcdef");
@@ -1891,6 +1951,28 @@ fn a_database_held_without_a_shm_is_asked_to_close_the_process_first() {
     expect_store(&report, "unverified", &db, &remedy);
     assert_eq!(store_item(&report)["reason"], "wal_without_shm");
     drop(holder);
+}
+
+/// Nothing writes a journal through a link: the `-wal` beside it is the moved database's own.
+#[test]
+fn the_log_beside_a_journal_link_stays_with_it() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let db = history(&env, &repo).with_file_name("setup.sqlite");
+    let install = run(&env, &repo, &["install", "--host", "agents-md", "--yes"]);
+    assert_eq!(install.status.code(), Some(0), "{install:?}");
+    let other = base(&env).join("other");
+    fs::create_dir(&other).unwrap();
+    let target = other.join("j.sqlite");
+    fs::rename(&db, &target).unwrap();
+    symlink(&target, &db).unwrap();
+    write(&beside(&db, "-wal"), "", 0o600);
+    let held = db.parent().unwrap().display();
+    let (dir, from, at) = (other.display(), target.display(), db.display());
+    let remedy = format!(
+        "close other blindhunk processes and copy {dir} and {held} elsewhere, then move {from} in place of the link {at} and leave {at}-wal and {at}-shm where they are; only if the database cannot be read with them, go back to the copies and move those two aside first, then rerun blindhunk doctor"
+    );
+    expect_store(&report(&env, &repo), "untrusted", &db, &remedy);
 }
 
 /// The `-wal` and `-shm` of a database that is a link lie beside its target.

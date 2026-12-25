@@ -157,11 +157,13 @@ These commands check a repository and machine and wire BlindHunk into a coding h
 | `doctor --fix` | Previews fixes. With `--yes` it applies only the safe local ones: store directories, store permissions and recovery of a pending install. `--fix prepare-python` or `prepare-typescript` runs `demo prepare`; design fixes are never applied |
 | `init` | Proposes a minimal `.blindhunk.toml`; with `--yes` writes it, never over an existing file, and approves it |
 | `config explain` | Lists every effective setting with its origin, file, digest and the layer that bounded it |
-| `config approve` | Approves the current bytes of `.blindhunk.toml`; an unapproved or later changed file is not applied |
+| `config approve` | Approves the bytes that `.blindhunk.toml` holds at that moment; an unapproved or later changed file is not applied. Linked worktrees share one approval |
 | `install` | Plans the managed adapter blocks; `update`, `rollback`, `repair` and `uninstall` change what is installed |
 
 `--yes` applies what `doctor --fix`, `init` and `install` print; without it they change nothing. `--apply` belongs only
-to `demo prepare`.
+to `demo prepare`. `config approve` has no preview: read the file before you run it. The file that `init` proposes holds
+`schema_version` and only the keys that differ from the defaults, which in a directory without git is
+`core.incremental = false`.
 
 **Scope.** `--scope project`, the default, writes only below the repository root; `--scope user` writes only below
 `HOME`, and only this flag selects it: nothing in a repository can. The one released adapter is `agents-md`, a managed
@@ -173,16 +175,21 @@ block in the project's `AGENTS.md`, and it has the project scope only, so no rel
 **Recovery.** While an interrupted install is pending, the other `install` commands exit 3 `recovery_pending` instead of
 applying. `blindhunk install repair` previews returning every file to the last committed state and
 `blindhunk install repair --yes` applies it (add `--scope user` for the user scope); `blindhunk doctor --fix --yes` does
-it too.
+it too. A pending file that you edited meanwhile is kept and reported as `user_modified`, and the install is then no
+longer pending.
 
 **`user_modified`.** A managed block edited inside, or one that lost a marker line, is never overwritten or removed:
 that file is kept, the others are processed, and the command exits 3 listing the kept files. Restore the block to its
 installed text, or delete the whole block with both marker lines, then run the command again. Edits outside a block are
-kept and never cause this.
+kept and never cause this. A block that you deleted whole is no edit: `update`, `rollback` and `uninstall` skip it and
+name `install repair`, which creates it again. A file that BlindHunk created is deleted only when nothing but
+BlindHunk's blocks is in it, and a directory that it created goes when it is empty.
 
 **Report.** `blindhunk doctor --json` prints `doctor.v1` (`schemas/doctor.v1.schema.json`), a stable schema. Exit 0
-means that a report was printed, not that anything is ready; only `--fix prepare-python|prepare-typescript --yes`
-reports its outcome, with 0, 2 or 130. To fail unless every item that `doctor` could determine is `available`:
+means that a report was printed, not that anything is ready; only `--fix … --yes` reports an outcome: it ends with the
+exit code of the first fix that fails or cannot be listed, and `--fix prepare-python|prepare-typescript --yes` with 0, 2
+or 130. `doctor` leaves `node_modules` and `.venv` out of packages, manifests and languages, and reads of each database
+its header and schema, not every page. To fail unless every item that `doctor` could determine is `available`:
 
 ```sh
 report=$(blindhunk doctor --json) && printf '%s\n' "$report" | jq -e 'all(.domains[]; .numerator + .unknown == .denominator)'
@@ -201,7 +208,7 @@ report=$(blindhunk doctor --json) && printf '%s\n' "$report" | jq -e 'all(.domai
 
 | Code | Meaning |
 | --- | --- |
-| 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay, and a successful `snapshot`, `cache`, `data` or setup (`doctor`, `init`, `config`, `install`) command, previews included; `doctor` exits 0 whenever it prints its report, except `--fix prepare-<rt> --yes` |
+| 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay, and a successful `snapshot`, `cache`, `data` or setup (`doctor`, `init`, `config`, `install`) command, previews included; `doctor` exits 0 whenever it prints its report, except `--fix … --yes`, where a fix that failed gives its own code |
 | 1 | The demonstration did not match its expectations |
 | 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, a run ended as `budget_exhausted` (for capped runs see [Errors](#errors)), `budget_unobservable`, `malformed_output` or `refused`, `demo prepare --apply` or `doctor --fix prepare-<rt> --yes` failed, `snapshot`, `cache`, `data` or a setup command found the store busy (for `install` also: its lock held), or `snapshot` found no git 2.44 or newer and printed a directory snapshot |
 | 3 | Invalid invocation or refusal (see Errors) |
@@ -216,8 +223,9 @@ lists every unfinished check with its class and remedy (see [docs/execution.md](
 has a normal report. It exits 1 if another expected result differs, else 2, and 0 only if no expected result needed the
 capped call, which `--stage` allows. Everything else below is the `error` object.
 
-Every invalid invocation exits 3, except `store_busy`, which exits 2. With `--format json` or `--json`, stderr is
-one JSON object; otherwise one plain `error:` line followed by a `remedy:` line. When the remedy names
+Every invalid invocation exits 3, except `store_busy`, which exits 2. With `--format json` or `--json`, the last line of
+stderr is one JSON object (`doctor --fix` writes its repair and preparation reports, and the errors of later fixes,
+before it); otherwise one plain `error:` line followed by a `remedy:` line. When the remedy names
 `details.root_ids`, `details.task_start_ids`, `details.unsupported`, `details.txn_id`, `details.paths` or
 `details.files`, the text form lists those values (root IDs with their paths) between the two.
 
@@ -235,7 +243,7 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `conflicting_arguments` | 3 | Options that exclude each other: `--json` with `--format`, `--replay` with an execution flag, `--fixture-dir` with `python` or `typescript`, a flag given both before and after an `install` or `config` subcommand |
 | `invalid_fixture` | 3 | `--fixture-dir` is missing, unreadable, over a size limit, holds symlinks or special files, or its manifest or TOML is wrong |
 | `invalid_replay` | 3 | The `--replay` file is unreadable, over 16 MiB, not JSON, `schema_version` is not 1, or it is not a report v1 |
-| `output_exists` | 3 | The `--output` path, or the `.blindhunk.toml` that `init --yes` would write, already exists (even as a dangling symlink); its bytes stay unchanged |
+| `output_exists` | 3 | The `--output` path, or the `.blindhunk.toml` that `init` would write, already exists (even as a dangling symlink); its bytes stay unchanged |
 | `io_error` | 3 | Writing the report failed (missing directory, permissions, closed disk), the `snapshot` PATH cannot be read, or a setup command cannot read or write a file (a read-only or foreign install target included) |
 | `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit or git warns about it, or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said, when it said anything) |
 | `missing_merge_base` | 3 | `snapshot --merge-base` found no common ancestor of the two revisions |
@@ -244,7 +252,7 @@ one JSON object; otherwise one plain `error:` line followed by a `remedy:` line.
 | `ambiguous_root` | 3 | A root alias matches more than one stored root; `details.root_ids` lists them |
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated, or `data purge` found a pending install; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait, or the install lock of the scope, which fails at once without that wait; retryable |
-| `git_failed` | 3 | A `git` run of `snapshot` or of a setup command timed out (120 s), was killed, failed or broke the plumbing output format; git does not accept the `.git` found (a damaged `HEAD` file included), it is unreadable or a link to a `.git` file, or the request is inside it; a commit's first parent is not a commit; a tree or the index holds one path twice; the checkout belongs to another user; the work tree root is not the directory that holds `.git`; or a revision or task start selection found no git 2.44 or newer. Where a `.git` is at or above the directory, `init --yes`, `config approve` and every `install` command, previews included, also refuse without a usable git 2.44 or newer, or when git finds no work tree there. Other `snapshot` selections without git 2.44 or newer (older git would lazily fetch from a partial-clone remote) are not an error: exit 2, `comparison.reason` `git unavailable` |
+| `git_failed` | 3 | A `git` run of `snapshot` or of a setup command timed out (120 s), was killed, failed or broke the plumbing output format; git does not accept the `.git` found (a damaged `HEAD` file included), it is unreadable or a link to a `.git` file, or the request is inside it; a commit's first parent is not a commit; a tree or the index holds one path twice; the checkout belongs to another user; the work tree root is not the directory that holds `.git`; or a revision or task start selection found no git 2.44 or newer. Where a `.git` is at or above the directory, `init`, `config approve` and every `install` command, previews included, also refuse without a usable git 2.44 or newer, or when git finds no work tree there. Other `snapshot` selections without git 2.44 or newer (older git would lazily fetch from a partial-clone remote) are not an error: exit 2, `comparison.reason` `git unavailable` |
 | `tier_not_applicable` | 3 | `--tier` with the native runtime: ``add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo`` |
 | `adapter_unsupported` | 3 | A selected host has no supported adapter; `details.unsupported` names each with the workspace that owns it; nothing is written |
 | `config_invalid` | 3 | A `.blindhunk.toml`, `--policy` file, `config.toml` or `runners.toml` holds an unknown key or an unaccepted value, or a file to install would not parse; the message names the key or block |
@@ -265,8 +273,9 @@ Without it the store lives in `${XDG_DATA_HOME:-$HOME/.local/share}/blindhunk` a
 `${XDG_CACHE_HOME:-$HOME/.cache}/blindhunk` on Linux (relative XDG values are ignored) and in
 `$HOME/Library/Application Support/blindhunk` and `$HOME/Library/Caches/blindhunk` on macOS. Directories are 0700 and
 files 0600; each of `data` and `cache` holds a `.blindhunk-store` marker file. Commands keep their state in the store.
-`init --yes` and `install … --yes` (and `doctor --fix --yes` when it recovers an install) write to the checkout, or
-below `HOME` with `--scope user`; apart from a file you name with `--output`, no other command writes the checkout, and
+`init --yes` and `install … --yes` write to the checkout, or below `HOME` with `--scope user`, and `doctor --fix --yes`,
+when it recovers an install, writes where that install wrote; apart from a file you name with `--output`, no other
+command writes the checkout, and
 none writes `.git`.
 (With a split index, git itself refreshes the modification time of `.git/sharedindex.*` when it reads the index; the
 bytes of that file and `.git/index` stay the same.)
@@ -290,7 +299,8 @@ deletes only with `--yes`. `cache repair` quarantines corrupt entries and recrea
 `blindhunk data export --output PATH` writes a sanitized JSON archive (`schema_version` `export.v1`) of every run and
 task start, per root; `--root ID|ALIAS` limits it to one root. The archive holds redacted argv, environment
 variable names with keyed hashes of their values, and task-start file digests re-keyed under the store key
-(`BLAKE3-keyed(key, "task-start\0" || stored digest)`, so a plain BLAKE3 of a guessable file such as `.env` cannot be confirmed). Every file digest in a run's component proofs, and the component keys
+(`BLAKE3-keyed(key, "task-start\0" || stored digest)`, so a plain BLAKE3 of a guessable file such as `.env` cannot be
+confirmed). Every file digest in a run's component proofs, and the component keys
 derived from them, are re-keyed the same way. It never holds the hash key, cache payloads,
 the roots' stored canonical paths, environment values or file contents; recorded argv keeps whatever paths the user
 typed. An archive can still hold a URL login: see
@@ -299,9 +309,9 @@ The archive is written to a 0600 temporary file and linked to PATH only when com
 archive, and the command never overwrites: an existing PATH (a symlink too, dangling or not) exits 3 `output_exists`
 and the existing file stays unchanged. Symlinked parent directories of PATH are allowed. On a filesystem without hard
 links (FAT/exFAT, CIFS, some FUSE) the archive is created in place with an exclusive create instead, still never
-replacing a file. Export reads only the `data` directory: a damaged `cache` directory never blocks it. A `data` or `cache`
+replacing a file. Export reads only the `data` directory: a damaged `cache` directory never blocks it. A `data`
 directory that is a symlink or lacks a valid `.blindhunk-store` marker is a `store_error` (exit 3) naming the path
-and reason, never an empty archive.
+and reason, never an empty archive, and so is a run history that cannot be examined.
 
 `blindhunk data purge (--root ID|ALIAS | --all)` previews by default: it lists each root's ID, alias, canonical path,
 run, task-start and cache-entry counts and bytes, prints an export hint and `nothing deleted` (JSON `applied: false`;
@@ -310,18 +320,22 @@ history and cache; `--all --yes` removes the history, cache and key of every roo
 prepared dependencies of the isolated tier (`deps` in the cache directory, which keeps its marker) and the crash journal
 (`journal` in the data directory), when present; their directories are reported as `kept`. On macOS the user
 `config` directory, which lies in the data directory, is kept too. An alias shared by two roots exits 3
-`ambiguous_root` and removes nothing, and an alias is also refused while the name of some stored root cannot be read:
-pass a root ID. Purge deletes only known store files, and only below a `data` or
+`ambiguous_root` and removes nothing, and an alias is also refused while some other stored root has no recorded alias
+or its name cannot be read: pass a root ID. `--root` refuses a root whose own directory is a symlink, naming it; `--all`
+keeps the link and what it leads to, and reports the `roots` directory as `kept`. Purge deletes only known store files,
+and only below a `data` or
 `cache` directory that is a real directory carrying the `.blindhunk-store` marker. With `--yes`, a store directory
 that is a symlink or lacks the marker is a `store_error` (exit 3) and nothing is deleted; the preview lists it.
 Symlinks are never followed and unknown files are kept. Before deleting, purge takes a write lock on each database
 (another blindhunk process holding it exits 2 `store_busy`); afterwards it reports `kept` directories it could not
-remove (reported, exit 0). A root directory, or after `--all --yes` the `user` directory, that is still present
+remove (reported, exit 0). A root directory other than such a link, or after `--all --yes` the `user` directory, that is
+still present
 afterwards (unknown files kept inside it, or a concurrent write) is `store_error`, exit 3, listing what is left and the
 kept directories. A database that cannot be locked for a reason other than busy or corruption, and anything purge
 cannot examine, is `store_error` too, with nothing deleted. A scope, database or lock file of what is being purged that
-appears, or is swapped, while purge takes its locks is `store_busy`, exit 2, with nothing deleted. A purge interrupted
-after its files were deleted leaves only empty `roots/<id>` directories, which a rerun of `--all --yes` removes.
+appears, or is swapped, while purge takes its locks is `store_busy`, exit 2, with nothing deleted. Finish a purge that
+was stopped with the root ID or `--all`, not an alias; one interrupted after its files were deleted leaves only empty
+`roots/<id>` directories, which a rerun of `--all --yes` removes.
 Purge also drops the approvals and the install journal of what it removes, so run `blindhunk install uninstall --yes`
 first (with `--scope user` too before `--all`) to remove installed blocks. While an install is pending in a selected
 scope, purge refuses and deletes nothing: run `blindhunk install repair --yes` first. It is irreversible: export first.

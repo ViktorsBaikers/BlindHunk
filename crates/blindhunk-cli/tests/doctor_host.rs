@@ -28,6 +28,8 @@ const TRUST: &str = ".fixturehost/trust.json";
 const SEPARATE: &str = ".fixturehost/blindhunk.json";
 const CODEX: &str = ".codex/config.toml";
 const FIX_STORE_FIRST: &str = "fix the item `store` first, then rerun blindhunk doctor";
+const REPAIR: &str = "blindhunk install repair (or blindhunk doctor --fix --yes)";
+const REPAIR_USER: &str = "blindhunk install repair --scope user (or blindhunk doctor --fix --yes)";
 
 /// The report of a run that must succeed, checked against the committed schema.
 fn parse(out: &Output) -> Value {
@@ -1063,7 +1065,7 @@ fn blocks_without_effect_or_journal_row_are_not_available() {
         "unverified",
         true,
         Some("recovery_pending"),
-        Some("blindhunk install repair"),
+        Some(REPAIR),
     );
     expect(
         &now,
@@ -1072,7 +1074,7 @@ fn blocks_without_effect_or_journal_row_are_not_available() {
         "missing",
         true,
         None,
-        Some("blindhunk install repair"),
+        Some(REPAIR),
     );
     assert_eq!(text(&env, &repo).1, "next step: blindhunk install repair");
 }
@@ -1517,11 +1519,8 @@ fn next_step_follows_the_onboarding_order_and_errors_name_doctor() {
     // Without a HOME the unfinished install of the user still comes first.
     let mut cmd = command(&env, &repo, &["doctor"]);
     let out = cmd.env_remove("HOME").output().unwrap();
-    let last = format!(
-        "\nnext step: blindhunk install repair --scope user with HOME set to the home that holds {}\n",
-        rows[0].path
-    );
-    assert!(out.stdout.ends_with(last.as_bytes()), "{out:?}");
+    let last = b"\nnext step: blindhunk install repair --scope user\n";
+    assert!(out.stdout.ends_with(last), "{out:?}");
     let before = manifest(&base(&env));
     report(&env, &repo);
     assert_eq!(manifest(&base(&env)), before, "doctor wrote");
@@ -1643,10 +1642,7 @@ fn what_only_the_journal_or_the_way_to_a_file_says() {
         directory("fixture-json"),
     ];
     journal(&env, scope, &unfinished, false);
-    let repair = format!(
-        "blindhunk install repair in the worktree that holds {}",
-        other.display()
-    );
+    let repair = REPAIR.to_owned();
     let now = report(&env, &repo);
     expect(
         &now,
@@ -1658,7 +1654,7 @@ fn what_only_the_journal_or_the_way_to_a_file_says() {
         Some(&repair),
     );
     assert_eq!(item(&now, "adapters", "fixture-json")["status"], "missing");
-    assert_eq!(text(&env, &repo).1, format!("next step: {repair}"));
+    assert_eq!(text(&env, &repo).1, "next step: blindhunk install repair");
 
     // Something in the place of a directory on the way to a host file.
     let parent = env.home.join(".fixturehost");
@@ -1975,10 +1971,7 @@ fn doctors_own_items_start_with_a_slash_and_tell_an_unfinished_install() {
     let id = project_id(&repo);
     journal(&env, SetupScope::Project(&id), &other, false);
     let now = report(&env, &repo);
-    let remedy = format!(
-        "blindhunk install repair in the worktree that holds {}",
-        other[0].path
-    );
+    let remedy = REPAIR.to_owned();
     expect(
         &now,
         "adapters",
@@ -1999,11 +1992,11 @@ fn doctors_own_items_start_with_a_slash_and_tell_an_unfinished_install() {
     journal(&env, SetupScope::User, &other, false);
     let user = "/unfinished-install@user";
     let now = report(&env, &repo);
+    assert_eq!(item(&now, "adapters", user)["remedy"], REPAIR_USER, "{now}");
     let remedy = format!(
-        "blindhunk install repair --scope user with HOME set to the home that holds {}",
+        "{REPAIR_USER} with HOME set to the home that holds {}",
         other[0].path
     );
-    assert_eq!(item(&now, "adapters", user)["remedy"], remedy, "{now}");
     let mut cmd = command(&env, &repo, &["doctor", "--json"]);
     let now = parse(&cmd.env_remove("HOME").output().unwrap());
     assert_eq!(item(&now, "adapters", user)["remedy"], remedy, "{now}");
@@ -2509,7 +2502,7 @@ fn a_block_is_judged_against_the_journal_and_the_registry() {
     let now = report(&env, &repo);
     assert_eq!(
         item(&now, "adapters", "agents-md")["remedy"],
-        "blindhunk install repair",
+        REPAIR,
         "{now}"
     );
 
@@ -3445,14 +3438,15 @@ fn a_host_directory_with_its_own_repository_is_part_of_this_checkout() {
             .unwrap();
         assert_eq!(out.status.signal(), Some(6), "{out:?}");
         let now = report(&env, &repo);
-        let repair = format!("blindhunk install repair{flag}");
+        let repair = format!("blindhunk install repair{flag} (or blindhunk doctor --fix --yes)");
         let found = item(&now, "adapters", &format!("fixture-toml{at}"));
         assert_eq!(
             (&found["reason"], &found["remedy"]),
             (&json!("recovery_pending"), &json!(repair)),
             "{now}"
         );
-        assert_eq!(text(&env, &repo).1, format!("next step: {repair}"));
+        let next = format!("next step: blindhunk install repair{flag}");
+        assert_eq!(text(&env, &repo).1, next);
     }
 }
 
@@ -3536,7 +3530,7 @@ fn a_project_that_is_home_reads_both_journals() {
         });
         assert_eq!(own.1, other.1, "{case}: {now}");
         if case == "unfinished" {
-            assert_eq!(own.1, "blindhunk install repair --scope user", "{now}");
+            assert_eq!(own.1, REPAIR_USER, "{now}");
         } else {
             assert_eq!(
                 (&own.0, &other.0),
@@ -4099,9 +4093,9 @@ fn a_pending_row_of_the_other_scope_of_a_home_is_told_as_unfinished() {
             );
             // Each scope keeps the command of its own repair.
             let remedy = if id.ends_with("@user") {
-                "blindhunk install repair --scope user"
+                REPAIR_USER
             } else {
-                "blindhunk install repair"
+                REPAIR
             };
             assert_eq!(found["remedy"], remedy, "{first_user} {id}: {now}");
         }
@@ -4151,8 +4145,15 @@ fn an_unfinished_install_of_a_home_below_this_one_is_not_this_homes() {
     assert_eq!(out.status.signal(), Some(6), "{out:?}");
     let now = report(&env, &repo);
     let found = item(&now, "adapters", "/unfinished-install@user");
-    let remedy = found["remedy"].as_str().unwrap();
-    assert!(remedy.contains("with HOME set to"), "{now}");
+    // The plain command reverts the rows below their own root from here (DEC-055).
+    assert_eq!(found["remedy"], REPAIR_USER, "{now}");
+    let repaired = ["install", "repair", "--scope", "user", "--yes"];
+    let out = command(&env, &repo, &repaired).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!inner.join(SETTINGS).exists(), "{out:?}");
+    let now = report(&env, &repo);
+    let left = now.to_string();
+    assert!(!left.contains("unfinished-install"), "{left}");
 }
 
 /// DEC-054 (1) and (7): `install update` is one of the commands that are held back.

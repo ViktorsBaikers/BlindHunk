@@ -465,12 +465,6 @@ fn setup_handler_errors_name_their_command() {
         let text = String::from_utf8_lossy(&out.stderr);
         let error: Value = serde_json::from_str(text.lines().last().unwrap_or_default())
             .unwrap_or_else(|e| panic!("{name}: {e}: {out:?}"));
-        let message = error["error"]["message"].as_str().unwrap();
-        // SLICE-010 removes the stub branch: no stub is left then.
-        if message.contains("is not built yet") {
-            let stub = format!("`blindhunk {name}` is not built yet");
-            assert_eq!(message, stub, "{error}");
-        }
         // A remedy that points at a command, or says that none is known, names this one.
         let remedy = error["error"]["remedy"].as_str().unwrap();
         let points = remedy.contains("the failing blindhunk command")

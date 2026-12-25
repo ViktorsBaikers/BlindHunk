@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -134,7 +135,20 @@ pub(super) fn rerun(what: String) -> String {
 }
 
 fn readable(path: &Path) -> String {
-    rerun(format!("make {} readable", shown_path(path)))
+    rerun(access(path))
+}
+
+/// What the user is to make of `path`, which cannot be read: a directory that has `r` and lacks
+/// only `x` is not helped by `chmod u+r`.
+fn access(path: &Path) -> String {
+    let at = path.metadata();
+    let unsearchable = at.is_ok_and(|at| at.is_dir() && at.permissions().mode() & 0o500 == 0o400);
+    let shown = shown_path(path);
+    if unsearchable {
+        format!("make {shown} searchable (`chmod u+x`)")
+    } else {
+        format!("make {shown} readable")
+    }
 }
 
 /// git, which is asked nothing more once a run has hit its time limit.
@@ -989,10 +1003,19 @@ fn recovery(db: &Path) -> String {
             let step = "run `blindhunk cache repair`; only if that fails, ".to_owned();
             (step, "cached results")
         }
-        _ => (
-            "run the command that was interrupted again; only if that fails, ".to_owned(),
-            "its approvals and the record of what is installed",
-        ),
+        // `install repair` opens the journal of its scope for writing, pending install or not.
+        _ => {
+            let id = dir.file_name().unwrap_or_default().to_string_lossy();
+            let step = if id == "user" {
+                "run `blindhunk install repair --scope user --yes`, which also ends an unfinished install and creates deleted blocks again; only if that fails, ".to_owned()
+            } else {
+                let id = bounded(&id, MAX_TEXT);
+                format!(
+                    "in the directory of {id}, run `blindhunk install repair --yes`, which also ends an unfinished install and creates deleted blocks again; only if that fails, "
+                )
+            };
+            (step, "its approvals and the record of what is installed")
+        }
     };
     format!(
         "close other blindhunk processes and copy {} elsewhere, then {step}move {} with its -wal and -shm aside, which loses {lost}",
@@ -1001,26 +1024,120 @@ fn recovery(db: &Path) -> String {
     )
 }
 
-/// What to do about a database that could not be judged for `reason`.
-fn database_remedy(reason: &str, db: &Path) -> String {
+/// What to do about `path` of the store, a database or what stands where one or a sidecar belongs,
+/// that could not be judged for `reason`.
+fn database_remedy(reason: &str, path: &Path) -> String {
     match reason {
+        "symlink" => rerun(link_remedy(path)),
+        "wrong_type" => rerun(format!("move {} aside", shown_path(path))),
+        "newer_schema" => "upgrade blindhunk".to_owned(),
         // Nothing is wrong with the file.
         "store_changed" | "busy" => rerun("close other blindhunk processes".to_owned()),
-        _ => recovery(db),
+        "unreadable" if refused(path) => readable(shut(path)),
+        _ => recovery(path),
+    }
+}
+
+/// Whether the user is refused the read of `path`.
+fn refused(path: &Path) -> bool {
+    let open = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    open.is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+}
+
+/// The closed directory that keeps `path` from being examined, else `path` itself.
+fn shut(path: &Path) -> &Path {
+    let hidden = |p: &Path| matches!(p.symlink_metadata(), Err(e) if e.kind() == ErrorKind::PermissionDenied);
+    path.ancestors().find(|p| !hidden(p)).unwrap_or(path)
+}
+
+/// What of the store directory `dir` cannot be read: its marker when that is there.
+pub(in crate::setup) fn unread_named(dir: &Path) -> PathBuf {
+    let marker = dir.join(".blindhunk-store");
+    match marker.symlink_metadata() {
+        Ok(_) => marker,
+        Err(_) => dir.to_owned(),
+    }
+}
+
+/// The directory of a store that cannot be opened, and what to do about it.
+pub(in crate::setup) fn unopened(location: &Location) -> (&Path, String) {
+    let failed = |dir: &&PathBuf| matches!(dir.symlink_metadata(), Err(e) if e.kind() != ErrorKind::NotFound);
+    let dir = [&location.data, &location.cache].into_iter().find(failed);
+    let dir = dir.unwrap_or(&location.data);
+    // Not only a closed directory: a parent may be a file, or the variable may be wrong.
+    let remedy = format!(
+        "set BLINDHUNK_HOME to an absolute directory, or {}",
+        access(shut(dir))
+    );
+    (dir, rerun(remedy))
+}
+
+/// What the `store` item says of the journal at `db`, for a fix whose query of it ended in
+/// `failed`. `again` asks that query once more: an open reads neither the table nor its rows.
+pub(in crate::setup) fn journal_remedy(
+    location: &Location,
+    db: &Path,
+    failed: ErrorCode,
+    again: impl FnOnce() -> Option<CliError>,
+) -> String {
+    let Ok(store) = ReadOnlyStore::open(location) else {
+        return unopened(location).1;
+    };
+    let files = ["", "-wal", "-shm"].map(|end| db.with_file_name(format!("setup.sqlite{end}")));
+    let found = files.iter();
+    let found: Vec<_> = found
+        .filter_map(|f| Some((f, f.symlink_metadata().ok()?)))
+        .collect();
+    // As `permissions`: modes come first, then types, then what a read gives.
+    let loose = |at: &std::fs::Metadata| at.permissions().mode() & 0o7777 != 0o600;
+    if found.iter().any(|(_, at)| at.is_file() && loose(at)) {
+        return FIX_STORE.to_owned();
+    }
+    if let Some((file, at)) = found.iter().find(|(_, at)| !at.is_file()) {
+        let reason = if at.is_symlink() {
+            "symlink"
+        } else {
+            "wrong_type"
+        };
+        return database_remedy(reason, file);
+    }
+    // The cause is known, and another look would wait for the lock once more.
+    if failed == ErrorCode::StoreBusy {
+        return database_remedy("busy", db);
+    }
+    match store.db(db, latest(db).unwrap_or_default(), |_| Ok(())) {
+        DbState::Newer { .. } => database_remedy("newer_schema", db),
+        DbState::Unverified { reason } => database_remedy(reason, db),
+        DbState::Absent | DbState::Open(()) => match again() {
+            // It fails again, and not for another process: the file is at fault.
+            Some(e)
+                if e.code != ErrorCode::StoreBusy && !e.message.contains("without changing it") =>
+            {
+                database_remedy("unreadable", db)
+            }
+            // What failed has passed: nothing is wrong with the file.
+            _ => database_remedy("busy", db),
+        },
     }
 }
 
 /// What to do about the link at `path`, which is where a store file or directory belongs.
 fn link_remedy(path: &Path) -> String {
     let shown = shown_path(path);
+    let there = |db: &Path, suffix: &str| {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        !matches!(Path::new(&name).symlink_metadata(), Err(e) if gone(&e))
+    };
     // What lies beside a database link would be replayed into, or deleted with, whatever takes
     // the database's name.
-    let taken = latest(path).is_some()
-        && ["-wal", "-shm"].iter().any(|suffix| {
-            let mut name = path.as_os_str().to_owned();
-            name.push(suffix);
-            !matches!(Path::new(&name).symlink_metadata(), Err(e) if gone(&e))
-        });
+    let taken = latest(path).is_some() && ["-wal", "-shm"].iter().any(|end| there(path, end));
+    // A journal is never written through a link, so a `-wal` beside it is the moved database's
+    // own when the target has none. A history and a cache are written through theirs: stale.
+    let journal = path.ends_with("setup.sqlite") && there(path, "-wal");
     match path.metadata() {
         Ok(at) => match path.canonicalize() {
             // SQLite keeps the `-wal` and `-shm` of a linked database beside its target.
@@ -1030,8 +1147,12 @@ fn link_remedy(path: &Path) -> String {
                 let moves = format!(
                     "then move {from} in place of the link {shown}, and {from}-wal and {from}-shm, where they are, to {shown}-wal and {shown}-shm"
                 );
-                if taken {
-                    let held = shown_path(path.parent().unwrap_or(path));
+                let held = shown_path(path.parent().unwrap_or(path));
+                if journal && !there(&target, "-wal") {
+                    format!(
+                        "close other blindhunk processes and copy {dir} and {held} elsewhere, then move {from} in place of the link {shown} and leave {shown}-wal and {shown}-shm where they are; only if the database cannot be read with them, go back to the copies and move those two aside first"
+                    )
+                } else if taken {
                     format!(
                         "close other blindhunk processes and copy {dir} and {held} elsewhere, then move {shown}-wal and {shown}-shm, where they are, aside, {moves}"
                     )
@@ -1064,7 +1185,7 @@ fn unexaminable(path: &Path, detail: Option<String>) -> Item {
         determined: false,
         detail,
         path: Some(shown_path(path)),
-        remedy: Some(readable(path)),
+        remedy: Some(readable(shut(path))),
         ..store_item(Status::Unverified)
     }
 }
@@ -1079,16 +1200,9 @@ fn permissions(location: &Result<Location, StoreError>) -> Item {
     let store = match ReadOnlyStore::open(location) {
         Ok(store) => store,
         Err(e) => {
-            let failed = |dir: &&PathBuf| matches!(dir.symlink_metadata(), Err(e) if e.kind() != ErrorKind::NotFound);
-            let dir = [&location.data, &location.cache].into_iter().find(failed);
-            let dir = dir.unwrap_or(&location.data);
-            // Not only a closed directory: a parent may be a file, or the variable may be wrong.
-            let remedy = format!(
-                "set BLINDHUNK_HOME to an absolute directory, or make {} readable",
-                shown_path(dir)
-            );
+            let (dir, remedy) = unopened(location);
             return Item {
-                remedy: Some(rerun(remedy)),
+                remedy: Some(remedy),
                 ..unexaminable(dir, Some(bounded(&e.to_string(), MAX_PATH)))
             };
         }
@@ -1099,16 +1213,10 @@ fn permissions(location: &Result<Location, StoreError>) -> Item {
     if let Some(unmarked) = seen.or(unmarked.first()) {
         let reason = Some(unmarked.reason.to_owned());
         if unmarked.reason == UNREAD {
-            let dir = Path::new(&unmarked.path);
-            let marker = dir.join(".blindhunk-store");
-            let named = if marker.symlink_metadata().is_ok() {
-                marker.as_path()
-            } else {
-                dir
-            };
+            let named = unread_named(Path::new(&unmarked.path));
             return Item {
                 reason,
-                ..unexaminable(named, None)
+                ..unexaminable(&named, None)
             };
         }
         let path = bounded(&unmarked.path, MAX_PATH);
@@ -1155,10 +1263,10 @@ fn permissions(location: &Result<Location, StoreError>) -> Item {
     }
     if let Some(path) = entries.wrong.first() {
         let shown = shown_path(path);
-        let (reason, what) = if path.is_symlink() {
-            ("symlink", link_remedy(path))
+        let reason = if path.is_symlink() {
+            "symlink"
         } else {
-            ("wrong_type", format!("move {shown} aside"))
+            "wrong_type"
         };
         let all: Vec<String> = entries.wrong.iter().map(|path| shown_path(path)).collect();
         let why = format!("a link or of another type: {}", all.join(", "));
@@ -1166,7 +1274,7 @@ fn permissions(location: &Result<Location, StoreError>) -> Item {
             detail: Some(why),
             path: Some(shown),
             reason: Some(reason.to_owned()),
-            remedy: Some(rerun(what)),
+            remedy: Some(database_remedy(reason, path)),
             ..store_item(Status::Untrusted)
         };
     }
@@ -1195,7 +1303,7 @@ fn permissions(location: &Result<Location, StoreError>) -> Item {
                     detail: Some(format!("has schema v{found}, this build knows v{latest}")),
                     path: Some(shown_path(&file.path)),
                     reason: Some("newer_schema".to_owned()),
-                    remedy: Some("upgrade blindhunk".to_owned()),
+                    remedy: Some(database_remedy("newer_schema", &file.path)),
                     ..store_item(Status::Incompatible)
                 };
             }

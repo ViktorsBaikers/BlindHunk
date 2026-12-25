@@ -819,6 +819,12 @@ impl<'a> Adapters<'a> {
             if journal.net.pending.iter().any(|row| root_of(row).is_none()) {
                 repair = format!("upgrade blindhunk, then run {repair}");
             }
+            // The next step is one command that a shell runs; what else helps stays in the items.
+            first.get_or_insert_with(|| repair_command(scope));
+            // `--fix` runs that repair too, but never for a guessed root.
+            if scope == Scope::User || self.root.root_unsure.is_none() {
+                repair.push_str(" (or blindhunk doctor --fix --yes)");
+            }
             let why = "an install is unfinished";
             let pending = |path: String, repair: &str| Item {
                 path: Some(path),
@@ -829,12 +835,13 @@ impl<'a> Adapters<'a> {
             if here.is_empty() {
                 let at = journal.net.pending.first();
                 let at = at.map(|row| shown_path(Path::new(&row.path)));
-                if let Some(at) = &at {
-                    let there = match scope {
-                        Scope::Project => "in the worktree that holds",
-                        Scope::User => "with HOME set to the home that holds",
-                    };
-                    repair = format!("{repair} {there} {at}");
+                // `repair` reverts each row below its own root (DEC-055), but without a HOME
+                // it has no user scope to open.
+                if scope == Scope::User
+                    && self.home.is_err()
+                    && let Some(at) = &at
+                {
+                    repair = format!("{repair} with HOME set to the home that holds {at}");
                 }
                 let id = match scope {
                     Scope::Project => "/unfinished-install",
@@ -905,7 +912,6 @@ impl<'a> Adapters<'a> {
             if scope == Scope::Project || self.at_home {
                 self.repair.get_or_insert_with(|| repair.clone());
             }
-            first.get_or_insert(repair);
         }
         kept.or(first)
     }

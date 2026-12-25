@@ -24,7 +24,7 @@ pub enum Runtime {
 type Step = (&'static str, &'static [&'static str]);
 
 impl Runtime {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Python => "python",
             Self::Typescript => "typescript",

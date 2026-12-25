@@ -5,7 +5,7 @@ mod adapters;
 mod hooks;
 mod hosts;
 mod policy;
-mod repo;
+pub(super) mod repo;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -13,8 +13,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use blindhunk_core::doctor::{
-    DoctorReport, Domain, DomainName, Fix, FixKind, Item, Root, RootKind, SCHEMA_VERSION, Status,
-    Tier,
+    Applied, ApplyResult, DoctorReport, Domain, DomainName, Fix, FixKind, Item, Root, RootKind,
+    SCHEMA_VERSION, Status, Tier,
 };
 use blindhunk_repo::record;
 use blindhunk_repo::store::{Location, StoreError};
@@ -24,10 +24,12 @@ use self::hooks::hooks;
 use self::hosts::{home, host_files, no_home};
 use self::repo::{rerun, shown_path};
 use super::approval;
+use super::fix::{self, Listed, Todo};
 use super::paths::{self, RepoRoot};
 use super::registry::{self, AdapterEntry, Scope};
-use crate::cli::{CliError, DoctorArgs, ErrorCode, Format};
-use crate::render::write_report;
+use crate::cli::{CliError, DoctorArgs, ErrorCode, Format, PrepareArgs};
+use crate::prepare::Runtime;
+use crate::render::{cell, shell_word, write_report};
 
 /// What the report is made from. Only [`execute`] takes it from the process.
 pub struct Ctx {
@@ -47,46 +49,303 @@ pub struct Ctx {
 pub fn execute(
     args: &DoctorArgs,
     out: &mut dyn Write,
-    _err: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<u8, CliError> {
     let refused = |message| Err(CliError::new(ErrorCode::InvalidArgument, message));
     match &args.fix {
         Some(Some(id)) if id.is_empty() => {
             return refused("`--fix` takes a fix ID or no value, not an empty one");
         }
-        Some(_) => return refused("`blindhunk doctor --fix` is not built yet"),
+        Some(id) => return fixing(args, id.as_deref(), out, err),
         None if args.yes => {
             return refused("`--yes` applies what `--fix` previews: add `--fix`");
         }
         None => {}
     }
+    let (report, next, _) = assess(&context(args)?)?;
+    let body = match args.format() {
+        Format::Json => pretty(&report)?,
+        Format::Text => text(&report) + &format!("\nnext step: {next}\n"),
+    };
+    write_report(out, &body, "the doctor report", 0)
+}
+
+fn context(args: &DoctorArgs) -> Result<Ctx, CliError> {
     let cwd = std::env::current_dir().map_err(|e| {
         let why = format!("cannot find the current directory: {e}");
         CliError::new(ErrorCode::IoError, why)
     })?;
-    let ctx = Ctx {
+    Ok(Ctx {
         home: std::env::var_os("HOME").map(PathBuf::from),
         cwd,
         config_dir: paths::config_dir(),
         data: Location::from_env(),
         path: std::env::var_os("PATH").unwrap_or_default(),
         policy: args.policy.clone(),
-    };
-    let (report, next) = assess(&ctx)?;
-    let body = match args.format() {
-        Format::Json => {
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|e| CliError::new(ErrorCode::IoError, e.to_string()))?;
-            json + "\n"
+    })
+}
+
+fn pretty(report: &DoctorReport) -> Result<String, CliError> {
+    let json = serde_json::to_string_pretty(report)
+        .map_err(|e| CliError::new(ErrorCode::IoError, e.to_string()))?;
+    Ok(json + "\n")
+}
+
+/// `doctor --fix [ID]`: the preview, or with `--yes` the mechanical fixes. A design fix is listed
+/// and never applied.
+fn fixing(
+    args: &DoctorArgs,
+    only: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, CliError> {
+    match only {
+        Some("prepare-python") => return delegate(args, Runtime::Python, out, err),
+        Some("prepare-typescript") => return delegate(args, Runtime::Typescript, out, err),
+        _ => {}
+    }
+    let ctx = context(args)?;
+    let (mut report, _, root) = assess(&ctx)?;
+    let root_id = report.root.root_id.clone();
+    let listing = fix::list(&ctx.data, &root, &root_id);
+    let mut fixes: Vec<Fix> = listing.iter().map(|l| l.fix.clone()).collect();
+    fixes.extend(report.fixes.take().unwrap_or_default());
+    if let Some(id) = only {
+        fixes.retain(|fix| fix.id == id);
+        let why = match fixes.first() {
+            None => Some("no fix has this ID here: `blindhunk doctor --fix` lists the IDs"),
+            Some(fix) if args.yes && fix.kind == FixKind::Design => {
+                Some("a design fix is never applied: run it without `--yes`")
+            }
+            Some(_) => None,
+        };
+        if let Some(why) = why {
+            let why = format!("`{}`: {why}", cell(id));
+            return Err(CliError::new(ErrorCode::InvalidArgument, why));
         }
-        Format::Text => text(&report) + &format!("\nnext step: {next}\n"),
+    }
+    let asked = |id: &str| only.is_none_or(|only| only == id);
+    let mechanical: Vec<&Listed> = listing.iter().filter(|l| asked(&l.fix.id)).collect();
+    let text = args.format() == Format::Text;
+    let mut said = if text { listed(&fixes) } else { String::new() };
+    let nothing = "nothing to apply: no mechanical fix applies here\n";
+    if !args.yes {
+        if text && mechanical.is_empty() {
+            said.push_str(nothing);
+        } else if text {
+            // Without a fix that can be applied, `--yes` has nothing to offer.
+            let applies = |l: &&Listed| !matches!(l.todo, Todo::Unlisted(_));
+            if mechanical.iter().any(applies) {
+                let rerun = rerun_fix(args, only);
+                let _ = writeln!(said, "NOT APPLIED, rerun with --yes: {rerun}");
+            }
+        } else {
+            report.fixes = (!fixes.is_empty()).then_some(fixes);
+            said = pretty(&report)?;
+        }
+        return write_report(out, &said, "the fix preview", 0);
+    }
+    // Nothing is applied that was not shown.
+    approval::show(out, &said).map_err(|e| {
+        let why = format!("cannot write the fixes, so nothing was applied: {e}");
+        let mut error = CliError::new(ErrorCode::IoError, why);
+        error.remedy =
+            Some("make standard output writable, then rerun `blindhunk doctor --fix --yes`");
+        error
+    })?;
+    let mut applied = Vec::new();
+    let mut results = String::new();
+    let mut failures = Vec::new();
+    for listed in &mechanical {
+        if matches!(listed.todo, Todo::Unlisted(_)) {
+            continue;
+        }
+        // With `--json` standard output holds the report alone.
+        let mut aside = Vec::new();
+        let sink: &mut dyn Write = if text { &mut *out } else { &mut aside };
+        let repair = &mut |scope| fix::repair(scope, &args.output, sink, err);
+        let failed = fix::apply(listed, &ctx.data, &root, &root_id, repair);
+        let _ = err.write_all(&aside);
+        let (result, word) = if failed.is_empty() {
+            (ApplyResult::Applied, "applied")
+        } else {
+            (ApplyResult::Failed, "failed")
+        };
+        failures.extend(failed);
+        let id = listed.fix.id.clone();
+        let _ = writeln!(results, "{word}: {id}");
+        applied.push(Applied { id, result });
+    }
+    // A second look: a fix that shows only now is named and never applied, and what still
+    // cannot be listed is a failure.
+    if !mechanical.is_empty() {
+        let failed = |id: &str| {
+            let mut all = applied.iter();
+            all.any(|a| a.id == id && a.result == ApplyResult::Failed)
+        };
+        for now in fix::list(&ctx.data, &root, &root_id) {
+            let before = listing.iter().find(|l| l.fix.id == now.fix.id);
+            match now.todo {
+                // One that failed has told its cause.
+                Todo::Unlisted(e) if asked(&now.fix.id) && !failed(&now.fix.id) => {
+                    failures.push(*e);
+                }
+                Todo::Unlisted(_) => {}
+                _ if before.is_none_or(|l| matches!(l.todo, Todo::Unlisted(_))) => {
+                    let id = &now.fix.id;
+                    let rerun = rerun_fix(args, Some(id));
+                    let note = format!("it was not applied: run `{rerun}` to apply it");
+                    let _ = writeln!(results, "now there is also {id}; {note}");
+                    fixes.retain(|fix| fix.id != *id);
+                    let mut fix = now.fix;
+                    fix.remedy = Some(note);
+                    fixes.push(fix);
+                }
+                _ => {}
+            }
+        }
+    }
+    if mechanical.is_empty() {
+        results.push_str(nothing);
+    }
+    let done = |of: ApplyResult| {
+        let ids = applied.iter().filter(|a| a.result == of);
+        ids.map(|a| a.id.as_str()).collect::<Vec<_>>().join(", ")
     };
-    write_report(out, &body, "the doctor report", 0)
+    let summary = match (done(ApplyResult::Applied), done(ApplyResult::Failed)) {
+        (ok, failed) if ok.is_empty() && failed.is_empty() => "nothing was applied".to_owned(),
+        (ok, failed) if failed.is_empty() => format!("applied: {ok}"),
+        (ok, failed) if ok.is_empty() => format!("failed: {failed}"),
+        (ok, failed) => format!("applied: {ok}; failed: {failed}"),
+    };
+    if !text {
+        // The domains say what is left; the fixes are the ones that were listed.
+        let mut after = match assess(&ctx) {
+            Ok((after, ..)) => after,
+            Err(e) => {
+                failures.push(e);
+                report
+            }
+        };
+        after.fixes = (!fixes.is_empty()).then_some(fixes);
+        after.applied = (!applied.is_empty()).then_some(applied);
+        results = pretty(&after)?;
+    }
+    if let Err(mut e) = write_report(out, &results, "the result of the fixes", 0) {
+        e.message = format!("{} ({summary})", e.message);
+        failures.push(e);
+    }
+    let mut failures = failures.into_iter();
+    let Some(first) = failures.next() else {
+        return Ok(0);
+    };
+    // Each later one is told here; the first one ends the run and gives its code.
+    for e in failures {
+        let e = match e.command {
+            Some(_) => e,
+            None => e.in_command("doctor"),
+        };
+        e.print(args.format() == Format::Json, err);
+    }
+    Err(first)
+}
+
+/// The fixes as a person reads them, mechanical ones first.
+fn listed(fixes: &[Fix]) -> String {
+    let mut out = "fixes (`blindhunk doctor` reports what else is open):\n".to_owned();
+    for fix in fixes {
+        let kind = match fix.kind {
+            FixKind::Mechanical => "mechanical",
+            FixKind::Install => "install",
+            FixKind::Design => "design",
+        };
+        let _ = writeln!(out, "  {kind} {}\n    {}", fix.id, fix.action);
+        for path in &fix.paths {
+            let _ = writeln!(out, "    path: {path}");
+        }
+        if let Some(remedy) = &fix.remedy {
+            let _ = writeln!(out, "    remedy: {remedy}");
+        }
+    }
+    out
+}
+
+/// The command that applies the listed fixes, or the fix `id`.
+fn rerun_fix(args: &DoctorArgs, id: Option<&str>) -> String {
+    let mut command = "blindhunk doctor --fix".to_owned();
+    if let Some(id) = id {
+        let _ = write!(command, " {}", shell_word(id));
+    }
+    if let Some(policy) = &args.policy {
+        let _ = write!(
+            command,
+            " --policy={}",
+            shell_word(&policy.to_string_lossy())
+        );
+    }
+    if args.output.no_color {
+        command.push_str(" --no-color");
+    }
+    cell(&command) + " --yes"
+}
+
+/// `doctor --fix prepare-<runtime>`: `demo prepare`, which previews, and with `--yes` applies.
+/// Nothing else is looked at for the text, so that preview starts no program.
+fn delegate(
+    args: &DoctorArgs,
+    runtime: Runtime,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, CliError> {
+    let report = match args.format() {
+        Format::Json => Some(assess(&context(args)?)?.0),
+        Format::Text => None,
+    };
+    let prepare = PrepareArgs {
+        runtime,
+        apply: args.yes,
+        offline: false,
+    };
+    if args.yes {
+        crate::runtime::cancel_install();
+    }
+    let mut said = Vec::new();
+    let sink: &mut dyn Write = if report.is_some() {
+        &mut said
+    } else {
+        &mut *out
+    };
+    let code = crate::prepare_deps(&prepare, sink, err).map_err(|e| e.in_command("prepare"));
+    let Some(mut report) = report else {
+        return code;
+    };
+    let _ = err.write_all(&said);
+    let code = code?;
+    let id = format!("prepare-{}", runtime.name());
+    report.fixes = Some(vec![Fix {
+        id: id.clone(),
+        kind: FixKind::Install,
+        paths: Vec::new(),
+        action: format!(
+            "run `blindhunk demo prepare --runtime {} --apply`",
+            runtime.name()
+        ),
+        route: None,
+        handoff: None,
+        remedy: None,
+    }]);
+    let result = match code {
+        0 => ApplyResult::Applied,
+        130 => ApplyResult::Cancelled,
+        _ => ApplyResult::Failed,
+    };
+    report.applied = args.yes.then(|| vec![Applied { id, result }]);
+    write_report(out, &pretty(&report)?, "the doctor report", code)
 }
 
 /// The report of `ctx`. Nothing is created or changed.
 pub fn report(ctx: &Ctx) -> Result<DoctorReport, CliError> {
-    assess(ctx).map(|(report, _)| report)
+    assess(ctx).map(|(report, ..)| report)
 }
 
 /// The most blocks or hooks that one domain lists.
@@ -274,7 +533,7 @@ fn cut(items: &mut Vec<Item>, what: &str) {
 }
 
 /// The report and the command of its `next step:` line.
-fn assess(ctx: &Ctx) -> Result<(DoctorReport, String), CliError> {
+fn assess(ctx: &Ctx) -> Result<(DoctorReport, String, RepoRoot), CliError> {
     let root = paths::repo_root(&ctx.cwd).map_err(repo::git_failed)?;
     let root_id = paths::root_id(&root).map_err(repo::git_failed)?;
     let mut all = repo::domains(ctx, &root)?;
@@ -296,7 +555,7 @@ fn assess(ctx: &Ctx) -> Result<(DoctorReport, String), CliError> {
         applied: None,
     };
     let next = next_step(&report, found.first, found.installable, &found.remedies);
-    Ok((report, next))
+    Ok((report, next, root))
 }
 
 /// The first of the onboarding steps that is still to be taken (architecture, doctor report v1).
@@ -393,15 +652,9 @@ mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
 
-    /// Until SLICE-010 builds the fixes.
     #[test]
-    fn a_fix_is_refused() {
-        for line in [
-            &["--fix"][..],
-            &["--fix", "--yes"],
-            &["--fix", "prepare-python"],
-            &["--fix", "prepare-python", "--yes"],
-        ] {
+    fn a_fix_request_that_says_nothing_is_refused() {
+        for (line, said) in [(&["--yes"][..], "add `--fix`"), (&["--fix="], "empty one")] {
             let words = ["blindhunk", "doctor"].iter().chain(line);
             let Command::Doctor(args) = Cli::try_parse_from(words).unwrap().command else {
                 panic!("not doctor");
@@ -409,7 +662,7 @@ mod tests {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let refused = execute(&args, &mut out, &mut err).unwrap_err();
             assert_eq!(refused.code, ErrorCode::InvalidArgument, "{line:?}");
-            assert_eq!(refused.message, "`blindhunk doctor --fix` is not built yet");
+            assert!(refused.message.contains(said), "{}", refused.message);
             assert!(out.is_empty());
         }
     }

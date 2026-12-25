@@ -656,10 +656,23 @@ mod tests {
     }
 
     #[test]
-    fn a_read_changes_no_mode_and_no_ctime() {
-        use std::os::unix::fs::PermissionsExt;
+    #[ignore = "the reading process of a_read_changes_no_mode_and_no_ctime"]
+    fn count_helper() {
+        let (Some(db), Ok(rows)) = (std::env::var_os("BH_COUNT"), std::env::var("BH_ROWS")) else {
+            return;
+        };
         let count =
             |c: &Connection, _| c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0));
+        let seen = probe(Path::new(&db), 1, || (), count).state;
+        assert!(
+            matches!(seen, DbState::Open(n) if n.to_string() == rows),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_changes_no_mode_and_no_ctime() {
+        use std::os::unix::fs::PermissionsExt;
         let set = |p: &Path, mode| {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -691,11 +704,24 @@ mod tests {
                     // The writer's row is in the `-wal` alone.
                     live.execute("INSERT INTO t VALUES (1)", []).unwrap();
                 }
+                // A write to a page of the `-shm` shows in its ctime only after a write-back.
+                std::fs::File::open(&paths[2]).unwrap().sync_all().unwrap();
                 let before = look();
                 // Past the coarse clock of the file system.
                 std::thread::sleep(Duration::from_millis(20));
-                let seen = probe(&db, 1, || (), count).state;
-                assert!(matches!(seen, DbState::Open(n) if n == rows), "{seen:?}");
+                // In this process the reader would get the writer's writable map of the `-shm`.
+                let read = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "store::readonly::tests::count_helper",
+                        "--ignored",
+                    ])
+                    .env("BH_COUNT", &db)
+                    .env("BH_ROWS", rows.to_string())
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&read.stdout);
+                assert!(read.status.success() && said.contains("1 passed"), "{said}");
                 assert_eq!(look(), before, "{main:o} beside {side:o}, {rows} rows");
             }
         }

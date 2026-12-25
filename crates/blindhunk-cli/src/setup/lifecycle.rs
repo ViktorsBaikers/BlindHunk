@@ -1623,6 +1623,58 @@ pub fn execute(
     run(args, action, out).map_err(|e| with_flags(args, e))
 }
 
+/// The files that `install repair --yes` would write now, from the plan that its preview makes.
+/// Nothing is written; `args` asks for no `--yes`.
+pub(super) fn repair_files(args: &InstallArgs) -> Result<(Vec<String>, Vec<String>), CliError> {
+    let all = registry::entries();
+    let action = InstallAction::Repair;
+    let plan = || {
+        let (session, _, (), journal) = before_plan(
+            args,
+            |_| Ok(()),
+            |_| Ok(()),
+            |session, transactions, files| read_journal(action, session, transactions, files),
+        )?;
+        let mut plans = Plans::new(&session, action, &all, &journal, None);
+        plans.unknown_rows();
+        let pending = plans.repair()?;
+        let written = plans.actions.iter().filter(|a| a.action != Action::None);
+        let written = written.map(|a| a.path.clone()).collect();
+        // Apart from them what the repair keeps or does not put back, each with its cause.
+        let reverts = &plans.reverts;
+        let noted = |a: &Planned| reverts.iter().any(|r| r.path == a.path && r.note.is_some());
+        let unput = plans.actions.iter().filter(|a| a.action == Action::None);
+        let unput = unput.filter(|a| a.user_modified || noted(a));
+        let mut left: Vec<String> = unput
+            .map(|a| {
+                let what = ["is not put back", "is kept"][usize::from(a.user_modified)];
+                let why = cell(a.note.as_deref().unwrap_or_default());
+                format!("`{}` {what}: {why}", a.path)
+            })
+            .collect();
+        let gone = pending.iter().flat_map(|txn| &txn.parts);
+        let gone = gone.filter(|(root, _)| root.is_none());
+        for rows in gone.flat_map(|(_, rows)| by_file(rows)) {
+            if let Some(row) = rows.iter().find(|row| row.temp.is_some()) {
+                let path = cell(&row.path);
+                let why = "is gone with its worktree and is only marked aborted";
+                left.push(format!("`{path}` {why}"));
+            }
+        }
+        // With a pending file stuck the transaction stays open, so no deleted block is created
+        // again; a file that is stuck beside them stops no other one.
+        let mut stuck = plans.stuck.iter();
+        if stuck.any(|e| reverts.iter().any(|r| r.note.as_ref() == Some(&e.message))) {
+            let note = "no deleted block is created again while a file cannot be changed";
+            left.push(note.to_owned());
+        } else {
+            left.extend(plans.stuck.iter().map(|e| cell(&e.message)));
+        }
+        Ok((written, left))
+    };
+    plan().map_err(|e| with_flags(args, e).in_command("install repair"))
+}
+
 /// What the text says of each of `files` after the apply; empty without one.
 fn as_applied<'p>(files: impl Iterator<Item = &'p Planned>) -> String {
     let mut text = String::new();
