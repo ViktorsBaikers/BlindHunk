@@ -2,7 +2,7 @@
 //! commands do before and after their plan.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -118,8 +118,8 @@ pub(super) struct Written {
     digests: HashMap<(String, String), u32>,
     /// The newest version that each path and adapter has installed.
     recorded: HashMap<(String, String), u32>,
-    /// The path, adapter and ID of each installed block.
-    blocks: HashSet<(String, String, String)>,
+    /// The recorded region of each installed block, by path, adapter and ID.
+    blocks: HashMap<(String, String, String), Vec<u8>>,
 }
 
 impl Written {
@@ -128,10 +128,10 @@ impl Written {
         self.recorded.get(&(path, entry.id.to_owned())).copied()
     }
 
-    fn has_block(&self, at: &Guarded, entry: &AdapterEntry, block: &str) -> bool {
+    fn block(&self, at: &Guarded, entry: &AdapterEntry, block: &str) -> Option<&[u8]> {
         let path = at.path.to_str().unwrap_or_default().to_owned();
-        self.blocks
-            .contains(&(path, entry.id.to_owned(), block.to_owned()))
+        let key = (path, entry.id.to_owned(), block.to_owned());
+        self.blocks.get(&key).map(Vec::as_slice)
     }
 }
 
@@ -154,9 +154,13 @@ pub(super) fn select<'a>(
             .filter(|e| supported(e) && e.scopes.contains(&scope))
             .collect();
         return if found.is_empty() {
-            Err(invalid(format!(
-                "no host installs at --scope {flag} by default; name the hosts with `--host`"
-            )))
+            let mut error = invalid(format!(
+                "no host of this build installs at --scope {flag}, with `--host` or without"
+            ));
+            // Only the user scope can be without a host: `agents-md` installs into a project.
+            error.remedy =
+                Some("leave out `--scope user`: the hosts of this build install into a repository");
+            Err(error)
         } else {
             Ok(found)
         };
@@ -371,13 +375,29 @@ fn managed(
                     let mut by_hand = false;
                     let note = match version.cmp(&entry.version) {
                         Ordering::Equal => {
-                            if !written.has_block(at, entry, body.id)
-                                && holds_body(&bytes, &found, body.body)
-                            {
-                                let name = format!("{}:{}", entry.id, body.id);
-                                elsewhere.push(installed_elsewhere(&name));
+                            let ours = holds_body(&bytes, &found, body.body);
+                            let lines = &bytes[found.lines.clone()];
+                            match written.block(at, entry, body.id) {
+                                Some(region) if !ours && !region.ends_with(lines) => {
+                                    outcome.user_modified = true;
+                                    outcome.note = Some(format!(
+                                        "{block} differs from the one the journal records"
+                                    ));
+                                    continue;
+                                }
+                                None if !ours => {
+                                    by_hand = true;
+                                    format!(
+                                        "no journal row records {block}, and its body is not the one that install writes; remove it by hand with both marker lines, then run `blindhunk install{flags}`"
+                                    )
+                                }
+                                None => {
+                                    let name = format!("{}:{}", entry.id, body.id);
+                                    elsewhere.push(installed_elsewhere(&name));
+                                    continue;
+                                }
+                                Some(_) => continue,
                             }
-                            continue;
                         }
                         Ordering::Greater => format!(
                             "{block} is version {version}, written by a newer blindhunk; upgrade blindhunk"
@@ -386,7 +406,7 @@ fn managed(
                             Some(newer) if newer > entry.version => format!(
                                 "{block} is recorded as version {newer}, written by a newer blindhunk; upgrade blindhunk"
                             ),
-                            Some(_) if written.has_block(at, entry, body.id) => format!(
+                            Some(_) if written.block(at, entry, body.id).is_some() => format!(
                                 "{block} is of an older version; run `blindhunk install update{flags}`"
                             ),
                             _ => {
@@ -529,9 +549,10 @@ fn written(committed: &[FileRow], installed: &[FileRow]) -> Written {
         Some((key, r.adapter_version))
     });
     let mut recorded: HashMap<(String, String), u32> = HashMap::new();
-    let mut blocks = HashSet::new();
+    let mut blocks = HashMap::new();
     for row in installed {
-        blocks.insert((row.path.clone(), row.adapter.clone(), row.block.clone()));
+        let at = (row.path.clone(), row.adapter.clone(), row.block.clone());
+        blocks.insert(at, row.new_region.clone().unwrap_or_default());
         let key = (row.path.clone(), row.adapter.clone());
         let version = recorded.entry(key).or_default();
         *version = row.adapter_version.max(*version);
@@ -1026,10 +1047,10 @@ pub(super) fn before_plan<H, C, J>(
             Some(view) => settled(|| {
                 let files = |txn: &str| view.files(txn);
                 journaled(&session, view.transactions(), &files)
-            })
-            .map_err(named_cure)?,
-            None => journaled(&session, Ok(Vec::new()), &|_| Ok(Vec::new()))?,
-        };
+            }),
+            None => journaled(&session, Ok(Vec::new()), &|_| Ok(Vec::new())),
+        }
+        .map_err(named_cure)?;
         (read, config)
     };
     Ok((session, hosts, config, read))
@@ -1224,6 +1245,13 @@ mod tests {
         let error = select(&all, &[], Scope::User).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         assert!(error.message.contains("--host"), "{}", error.message);
+        // Naming one would not help: no host of this build installs there.
+        assert!(
+            !error.message.contains("name the hosts"),
+            "{}",
+            error.message
+        );
+        assert!(error.resolved_remedy().contains("leave out `--scope user`"));
     }
 
     #[test]

@@ -171,11 +171,31 @@ fn other_scope(action: InstallAction, session: &Session) -> Result<Vec<FileRow>,
         }
         let net = replay(&transactions, |txn| view.files(txn)).map_err(store_error)?;
         Ok(net.installed)
+    })
+    .map_err(|error| match go {
+        Some(home) => from_home(error, home),
+        None => error,
     })?;
     Ok(installed
         .into_iter()
         .filter(|row| mine(row, base))
         .collect())
+}
+
+/// A `repair` that this run would open another journal for is named with its directory, `home`
+/// (DEC-055 (4)).
+fn from_home(mut error: CliError, home: &Path) -> CliError {
+    const PLAIN: &str = "`blindhunk install repair --yes`";
+    if error.code == ErrorCode::StoreError && error.message.contains(PLAIN) {
+        let dir = cell(&shell_word(&home.display().to_string()));
+        let there = format!("`(cd {dir} && blindhunk install repair --yes)`");
+        error.message = error.message.replace(PLAIN, &there);
+        error.details = Some(serde_json::json!({"root": home}));
+        error.remedy = Some(
+            "close other blindhunk processes, then run `(cd {root} && blindhunk install repair --yes)`, then rerun {run}",
+        );
+    }
+    error
 }
 
 fn read_journal(
@@ -1257,6 +1277,45 @@ impl<'a> Plans<'a> {
         }
     }
 
+    /// The version of `host` that a `rollback` writes back.
+    fn restored(&self, host: &str) -> Option<u32> {
+        if self.command != InstallAction::Rollback {
+            return None;
+        }
+        let mut written = self.changes.iter().flat_map(|c| &c.blocks);
+        let back = written.find(|b| b.adapter == host && b.new_region.is_some())?;
+        Some(back.adapter_version)
+    }
+
+    /// Whether a target here holds a block that no journal row of either scope records.
+    fn unrecorded(&self) -> bool {
+        let base = &self.session.base;
+        let scope = self.session.scope;
+        let installed = self.journal.net.installed.iter().chain(&self.journal.other);
+        let supported = self.all.iter();
+        let here =
+            supported.filter(|e| e.support == Support::Supported && e.scopes.contains(&scope));
+        let mut targets = here.flat_map(|e| e.targets.iter().map(move |t| (e, t)));
+        targets.any(|(entry, target)| {
+            let path = base.path.join(target.path);
+            let Some(path) = path.to_str() else {
+                return false;
+            };
+            // What the guard refuses is not looked into.
+            let Ok(file) = self.open(base, path, None) else {
+                return false;
+            };
+            target.strategy == Strategy::ManagedBlock
+                && target.blocks.iter().any(|block| {
+                    let found = block::locate(file.working(), target.format, entry.id, block.id);
+                    !matches!(found, Located::Absent)
+                        && !installed
+                            .clone()
+                            .any(|r| r.path == path && r.adapter == entry.id && r.block == block.id)
+                })
+        })
+    }
+
     fn hosts(&self, effective: Option<&Effective>) -> Vec<Host> {
         let installed = self.installed(self.base());
         let acted = |e: &&AdapterEntry| match self.named {
@@ -1267,7 +1326,7 @@ impl<'a> Plans<'a> {
         all.filter(|e| e.support == Support::Supported && acted(e))
             .map(|e| Host {
                 id: e.id,
-                version: e.version,
+                version: self.restored(e.id).unwrap_or(e.version),
                 requested_capabilities: effective.map_or_else(Vec::new, |effective| {
                     requested_capabilities(effective, e.capabilities)
                 }),
@@ -1391,6 +1450,9 @@ fn run(
                 && !plans.actions.iter().any(|a| a.user_modified)
             {
                 plans.notes.push("nothing to repair".into());
+                if plans.unrecorded() {
+                    plans.notes.push("a block here has no journal row of this root: a repository that was moved, or a directory where `git init` ran later, has another journal".into());
+                }
             }
             TxnKind::Repair
         }

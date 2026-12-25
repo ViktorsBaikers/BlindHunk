@@ -55,7 +55,14 @@ pub struct PurgeRoot {
 /// The `reason` of an emptied database with a log beside it: what the log holds cannot be read.
 pub const LOG_BESIDE_EMPTIED: &str = "log_beside_emptied_database";
 
-/// A scope whose setup database holds a pending install, or could not be read to tell.
+/// The `reason` of a setup database that is no regular file: what its log holds is out of sight.
+pub const NOT_A_FILE: &str = "not_a_regular_file";
+
+/// The `reason` of a log whose setup database is gone: the purge deletes it.
+pub const LOG_WITHOUT_DATABASE: &str = "log_without_database";
+
+/// A scope whose setup database holds a pending install, or could not be read to tell; also one
+/// whose log is left without it.
 #[derive(Debug, Serialize)]
 pub struct PendingScope {
     /// `project` or `user`.
@@ -200,34 +207,42 @@ fn denied(path: &Path) -> bool {
 /// Whether a `-wal` that holds something lies beside an emptied database. SQLite drops it at the
 /// next open that may write, so it cannot be asked and counts as a pending install.
 pub(super) fn lost_log(db: &Path) -> Result<bool, StoreError> {
+    // The log first: a database that is just being created is never taken for emptied (DEC-051).
+    Ok(held_log(db)? && lstat(db)?.is_some_and(|m| m.is_file() && m.len() == 0))
+}
+
+/// Whether a `-wal` that holds something lies beside `db`.
+fn held_log(db: &Path) -> Result<bool, StoreError> {
     let mut log = db.as_os_str().to_owned();
     log.push("-wal");
-    // The log first: a database that is just being created is never taken for emptied (DEC-051).
-    Ok(lstat(Path::new(&log))?.is_some_and(|m| m.len() > 0)
-        && lstat(db)?.is_some_and(|m| m.is_file() && m.len() == 0))
+    Ok(lstat(Path::new(&log))?.is_some_and(|m| m.len() > 0))
 }
 
 /// The preview's entry for one scope, read without changing anything.
-fn pending_in(
-    read: &ReadOnlyStore,
-    view: &SetupView,
-    root_id: Option<&str>,
-) -> Option<PendingScope> {
+fn pending_in(read: &ReadOnlyStore, data: &Path, root_id: Option<&str>) -> Option<PendingScope> {
+    if !marked(data) {
+        return None;
+    }
+    let scope = root_id.map_or(SetupScope::User, SetupScope::Project);
+    let database = scope.dir(data)?.join(DB);
     // What cannot be examined here is named by the read.
-    let reason = if lost_log(&view.path).unwrap_or(false) {
-        Some(LOG_BESIDE_EMPTIED)
-    } else {
-        match read.db(&view.path, SetupView::latest(), has_pending) {
+    let reason = match lstat(&database) {
+        // A killed purge leaves this, so it is named and not refused (DEC-059 (3)).
+        Ok(None) if held_log(&database).unwrap_or(false) => Some(LOG_WITHOUT_DATABASE),
+        Ok(None) => return None,
+        Ok(Some(found)) if !found.is_file() => Some(NOT_A_FILE),
+        _ if lost_log(&database).unwrap_or(false) => Some(LOG_BESIDE_EMPTIED),
+        _ => match read.db(&database, SetupView::latest(), has_pending) {
             DbState::Absent | DbState::Open(false) => return None,
             DbState::Open(true) => None,
             DbState::Unverified { reason } => Some(reason),
             DbState::Newer { .. } => Some("newer_schema"),
-        }
+        },
     };
     Some(PendingScope {
         scope: if root_id.is_some() { "project" } else { "user" },
         root_id: root_id.map(str::to_owned),
-        database: view.path.to_string_lossy().into_owned(),
+        database: database.to_string_lossy().into_owned(),
         reason,
     })
 }
@@ -326,20 +341,14 @@ pub fn plan(location: &Location, scope: PurgeScope) -> Result<PurgePlan, RootErr
     let read = ReadOnlyStore::open(location)?;
     let mut pending: Vec<PendingScope> = roots
         .iter()
-        .filter_map(|r| {
-            let id = r.root.root_id.as_str();
-            pending_in(&read, &read.setup(SetupScope::Project(id))?, Some(id))
-        })
+        .filter_map(|r| pending_in(&read, &location.data, Some(&r.root.root_id)))
         .collect();
     let mut user_dir = None;
     if matches!(scope, PurgeScope::All) && marked(&location.data) {
         let user = location.data.join(USER_DIR);
         if is_dir(&user)? {
             bytes += bytes_in(&user, USER_FILES)?;
-            pending.extend(
-                read.setup(SetupScope::User)
-                    .and_then(|view| pending_in(&read, &view, None)),
-            );
+            pending.extend(pending_in(&read, &location.data, None));
             user_dir = Some(user);
         }
     }
@@ -483,13 +492,20 @@ fn lock_databases(
     mut unlocked: impl FnMut(&Path),
 ) -> Result<Vec<Locked>, StoreError> {
     let (mut locks, mut pending, mut lost) = (Vec::new(), Vec::new(), Vec::new());
+    let mut unfit = Vec::new();
     for (dir, prefixes) in scope_dirs(plan) {
         for prefix in prefixes.iter().filter(|p| **p != LOCK) {
             let db = dir.join(prefix);
             // Identified before the open, so a file swapped in between is refused later.
-            let Some(found) = lstat(&db)?.filter(Metadata::is_file) else {
+            let Some(found) = lstat(&db)? else {
                 continue;
             };
+            if !found.is_file() {
+                if *prefix == DB {
+                    unfit.push(describe(plan, dir, &db));
+                }
+                continue;
+            }
             // Asked before the lock, whose open would drop that log.
             if *prefix == DB && lost_log(&db)? {
                 lost.push(describe(plan, dir, &db));
@@ -532,6 +548,12 @@ fn lock_databases(
                 _pin: pin,
             });
         }
+    }
+    if !unfit.is_empty() {
+        return Err(StoreError::Store(format!(
+            "refusing to purge: the setup database of {} is not a regular file, so a pending install beside it cannot be seen; follow what `blindhunk doctor` says of it, then rerun; nothing was deleted",
+            unfit.join(" and ")
+        )));
     }
     // `install repair` refuses such a database too, so this comes first.
     if !lost.is_empty() {

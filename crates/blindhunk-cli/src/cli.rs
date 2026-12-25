@@ -467,7 +467,15 @@ impl CliError {
                 let root = self.details.as_ref().and_then(|d| d["root"].as_str());
                 pending_remedy(flag, root, &run, self.unsure)
             }
-            (None, Some(remedy)) => remedy.replace("{run}", &run).replace("{flags}", flags),
+            (None, Some(remedy)) => {
+                let mut text = remedy.replace("{run}", &run).replace("{flags}", flags);
+                // A directory to run a command in, as `details.root` has it.
+                if let Some(root) = self.details.as_ref().and_then(|d| d["root"].as_str()) {
+                    let root = crate::render::cell(&crate::render::shell_word(root));
+                    text = text.replace("{root}", &root);
+                }
+                text
+            }
             (None, None) => self.code.remedy(self.command, flags),
         };
         if self.command == Some("prepare") {
@@ -589,7 +597,7 @@ pub enum Command {
     Data(DataArgs),
     /// Report whether this repository and machine are ready, and preview fixes
     Doctor(DoctorArgs),
-    /// Propose .blindhunk.toml for this repository
+    /// Propose .blindhunk.toml for a repository without one; with --yes write and approve it
     Init(InitArgs),
     /// Install, update, roll back, repair or uninstall the managed adapter blocks
     Install(InstallArgs),
@@ -915,6 +923,8 @@ pub enum DataCommand {
     /// Write a sanitized JSON archive (export.v1) of run history to a new file
     Export(ExportArgs),
     /// Remove one root or the whole store; previews unless --yes is given
+    ///
+    /// The install journal goes too: remove the installed blocks first with `blindhunk install uninstall`
     Purge(PurgeArgs),
 }
 

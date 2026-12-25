@@ -488,6 +488,7 @@ fn deleted_target_repair_recreates_and_uninstall_skips() {
     // Nothing to repair: no transaction.
     let report = applied(&env, &repo, &[], "repair", PROJECT);
     assert!(notes(&report).contains("nothing to repair"), "{report}");
+    assert!(!notes(&report).contains("another journal"), "{report}");
     assert_eq!(journal(&env, "project").len(), 1);
 
     fs::remove_dir_all(repo.join(".fixturehost")).unwrap();
@@ -495,6 +496,8 @@ fn deleted_target_repair_recreates_and_uninstall_skips() {
     let report = applied(&env, &repo, &[], "repair", PROJECT);
     for rel in [AGENTS, TOML, JSON] {
         assert_ne!(action(&report, rel)["action"], "none", "{report}");
+        let note = text(action(&report, rel), "note");
+        assert_eq!(note, "an install at this path recorded it", "{report}");
     }
     assert_eq!(report["host_trust_prompt"], "expected");
     let now = state(&files);
@@ -725,7 +728,15 @@ fn update_and_uninstall_keep_trust_state() {
     assert!(before.1.is_some());
     applied(&env, &repo, &[], "", USER);
     for step in ["update", "rollback", "update", "repair", "uninstall"] {
-        applied(&env, &repo, &[V2], step, USER);
+        let report = applied(&env, &repo, &[V2], step, USER);
+        match step {
+            "update" => assert_eq!(report["host_trust_prompt"], "expected", "{report}"),
+            // It writes no block that the host has to trust (REQ-019).
+            "uninstall" => assert_eq!(report["host_trust_prompt"], "none", "{report}"),
+            // The version that it restores.
+            "rollback" => assert_eq!(report["hosts"][0]["version"], 1, "{report}"),
+            _ => {}
+        }
         assert_eq!((state(&kept), trusted(&settings)), before, "{step}");
     }
 }
@@ -1213,6 +1224,10 @@ fn a_removed_worktree_only_ends_its_transaction() {
     fs::remove_dir_all(&other).unwrap();
     let report = ok(install(&env, &repo, &[], "repair", &[], false));
     assert!(notes(&report).contains("is not there any more"), "{report}");
+    assert!(
+        notes(&report).contains("it is only marked aborted"),
+        "{report}"
+    );
     let report = applied(&env, &repo, &[], "repair", &[]);
     assert_eq!(report["aborted"].as_array().unwrap().len(), 1, "{report}");
     assert_eq!(
@@ -3374,4 +3389,139 @@ fn a_separate_file_follows_a_journal_of_another_build() {
     let said = "install did not create the file as it is now";
     assert!(notes(&report).contains(said), "{report}");
     assert!(repo.join(JSON).exists());
+}
+
+/// The same directory reached through a link above it is not another directory.
+#[test]
+fn a_worktree_below_a_linked_parent_is_restored() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let parent = repo.with_file_name("p");
+    let other = parent.join("w");
+    git(
+        &env,
+        &repo,
+        &["worktree", "add", "-q", other.to_str().unwrap()],
+    );
+    let at = [AGENTS, TOML, JSON].map(|rel| other.join(rel));
+    applied(&env, &other, &[], "", PROJECT);
+    let installed = state(&at);
+    killed(&env, &other, &[V2, (AFTER, "1")], "update", PROJECT);
+    let moved = repo.with_file_name("p2");
+    fs::rename(&parent, &moved).unwrap();
+    symlink(&moved, &parent).unwrap();
+    for yes in [false, true] {
+        let report = ok(install(&env, &repo, &[], "repair", PROJECT, yes));
+        assert!(notes(&report).contains("is repaired there"), "{report}");
+    }
+    assert_eq!(state(&at), installed);
+}
+
+#[test]
+fn a_worktree_without_any_file_of_the_transaction_gets_none_back() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let other = worktree(&env, &repo);
+    let at = [AGENTS, TOML, JSON].map(|rel| other.join(rel));
+    applied(&env, &other, &[], "", PROJECT);
+    killed(&env, &other, &[V2, (AFTER, "1")], "update", PROJECT);
+    for file in at
+        .clone()
+        .into_iter()
+        .chain(temps(&other).iter().map(|t| other.join(t)))
+    {
+        fs::remove_file(file).unwrap();
+    }
+    for yes in [false, true] {
+        let report = ok(install(&env, &repo, &[], "repair", PROJECT, yes));
+        assert!(notes(&report).contains("may have moved"), "{report}");
+        assert!(
+            notes(&report).contains("it is only marked aborted"),
+            "{report}"
+        );
+    }
+    assert!(at.iter().all(|file| !file.exists()), "{:?}", state(&at));
+    assert_eq!(
+        journal(&env, "project"),
+        ["install committed", "update aborted"]
+    );
+}
+
+#[test]
+fn a_repair_that_meets_a_block_without_a_row_says_where_it_is_recorded() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    applied(&env, &repo, &[], "", PROJECT);
+    let moved = repo.with_file_name("moved");
+    fs::rename(&repo, &moved).unwrap();
+    let report = applied(&env, &moved, &[], "repair", PROJECT);
+    assert!(notes(&report).contains("nothing to repair"), "{report}");
+    assert!(notes(&report).contains("another journal"), "{report}");
+}
+
+#[test]
+fn an_unsure_old_worktree_names_the_way_out() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let other = worktree(&env, &repo);
+    applied(&env, &other, &[], "", PROJECT);
+    killed(&env, &other, &[V2, (AFTER, "1")], "update", PROJECT);
+    put(&other.join(".git"), "gitdir: /nonexistent/blindhunk\n");
+    let out = install(&env, &repo, &[], "repair", PROJECT, true);
+    let (_, error) = failed(out, "git_failed");
+    let message = text(&error, "message");
+    assert!(message.contains("removing that directory"), "{error}");
+}
+
+#[test]
+fn a_repair_that_cannot_end_its_transaction_says_it_may_be_pending() {
+    let env = Env::new();
+    let (repo, files) = mixed(&env);
+    killed(&env, &repo, &[(AFTER, "1")], "", PROJECT);
+    let db = databases(&env).remove(0);
+    let ids = column(&db, "SELECT id FROM transactions");
+    let sql = "CREATE TRIGGER t BEFORE UPDATE ON transactions BEGIN SELECT RAISE(ABORT, 'no'); END";
+    Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+    let out = install(&env, &repo, &[], "repair", PROJECT, true);
+    let (_, error) = failed(out, "store_error");
+    assert!(
+        text(&error, "message").contains("may be pending"),
+        "{error}"
+    );
+    assert_eq!(error["details"]["txn_id"], ids[0], "{error}");
+    let paths = error["details"]["paths"].to_string();
+    assert!(paths.contains(files[0].to_str().unwrap()), "{error}");
+    let remedy = text(&error, "remedy");
+    assert!(remedy.contains("blindhunk install repair --yes"), "{error}");
+}
+
+/// A read error of the journal of the project that is HOME names a `repair` that opens it.
+#[test]
+fn an_unreadable_journal_of_the_home_is_repaired_in_its_directory() {
+    let env = Env::new();
+    let home = elsewhere(&env, "ho me's", true);
+    let other = elsewhere(&env, "second", true);
+    let at: Vars = &[("HOME", home.to_str().unwrap())];
+    applied(&env, &home, at, "", &["--host", "fixture-json"]);
+    // What a killed writer leaves: a log without its index.
+    let db = databases(&env).remove(0);
+    let beside = |suffix: &str| PathBuf::from(format!("{}{suffix}", db.display()));
+    let writer = Connection::open(&db).unwrap();
+    let sql = "PRAGMA journal_mode=WAL; CREATE TABLE z (x); INSERT INTO z VALUES (1)";
+    writer.execute_batch(sql).unwrap();
+    let held = ["", "-wal"].map(|suffix| (beside(suffix), fs::read(beside(suffix)).unwrap()));
+    drop(writer);
+    for (path, bytes) in held {
+        put(&path, bytes);
+    }
+    let args = ["install", "uninstall", "--host", "fixture-json", "--scope"];
+    let args = [&args[..], &["user", "--yes", "--json"]].concat();
+    let (_, error) = failed(call(&env, &other, at, &args), "store_error");
+    let quoted = home.to_str().unwrap().replace('\'', "'\\''");
+    let way = format!("`(cd '{quoted}' && blindhunk install repair --yes)`");
+    assert!(text(&error, "remedy").contains(&way), "{error}");
+    assert!(text(&error, "message").contains(&way), "{error}");
+    assert_eq!(error["details"]["root"], home.to_str().unwrap(), "{error}");
+    applied(&env, &home, at, "repair", &["--host", "fixture-json"]);
+    ok(call(&env, &other, at, &args));
 }

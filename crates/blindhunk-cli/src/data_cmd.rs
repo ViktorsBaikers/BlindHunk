@@ -127,6 +127,8 @@ fn purge_text(r: &PurgeReport) -> String {
         let what = match s.reason {
             None => "pending install".into(),
             Some(purge::LOG_BESIDE_EMPTIED) => "log beside an emptied setup database".into(),
+            Some(purge::NOT_A_FILE) => "setup database is not a regular file".into(),
+            Some(purge::LOG_WITHOUT_DATABASE) => "log without a setup database".into(),
             Some(reason) => format!("setup database not read ({reason})"),
         };
         let _ = writeln!(
@@ -142,12 +144,16 @@ fn purge_text(r: &PurgeReport) -> String {
             .iter()
             .any(|s| s.reason.is_none() && s.scope == scope)
     };
-    let lost: Vec<String> = p
-        .pending
-        .iter()
-        .filter(|s| s.reason == Some(purge::LOG_BESIDE_EMPTIED))
-        .map(|s| format!("`{}-wal`", cell(&s.database)))
+    let of = |reason: &'static str| {
+        p.pending
+            .iter()
+            .filter(move |s| s.reason == Some(reason))
+            .map(|s| cell(&s.database))
+    };
+    let lost: Vec<String> = of(purge::LOG_BESIDE_EMPTIED)
+        .map(|db| format!("`{db}-wal`"))
         .collect();
+    let unfit: Vec<String> = of(purge::NOT_A_FILE).map(|db| format!("`{db}`")).collect();
     let repairs: Vec<&str> = [
         (
             "project",
@@ -172,6 +178,24 @@ fn purge_text(r: &PurgeReport) -> String {
             lost.join(" and ")
         );
     }
+    if !unfit.is_empty() {
+        let _ = writeln!(
+            out,
+            "`--yes` deletes nothing while a setup database is not a regular file; `blindhunk doctor` in its repository says how to replace {}",
+            unfit.join(" and ")
+        );
+    }
+    if r.result.is_none() {
+        for db in of(purge::LOG_WITHOUT_DATABASE) {
+            let _ = writeln!(
+                out,
+                "`--yes` deletes `{db}-wal`: the setup database that it belongs to is gone"
+            );
+        }
+        out.push_str(
+            "the install journal goes too: remove the installed blocks first with `blindhunk install uninstall`\n",
+        );
+    }
     let _ = writeln!(out, "export hint: {}", p.export_hint);
     match r.result {
         Some(done) => {
@@ -183,7 +207,7 @@ fn purge_text(r: &PurgeReport) -> String {
                 let _ = writeln!(out, "still present: {}", cell(id));
             }
         }
-        None if repairs.is_empty() && lost.is_empty() && !p.denied => {
+        None if repairs.is_empty() && lost.is_empty() && unfit.is_empty() && !p.denied => {
             out.push_str("nothing deleted; rerun with --yes to delete these roots\n");
         }
         None => out.push_str("nothing deleted\n"),

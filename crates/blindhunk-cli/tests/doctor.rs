@@ -1146,7 +1146,8 @@ fn the_command_in_the_remedy_heals_the_history() {
         );
         assert_eq!(store_item(&report)["reason"], reason, "{how}");
         assert!(
-            start.elapsed().as_secs() < 8,
+            // A watchdog against a hang, not a measure: load alone must not reach it.
+            start.elapsed().as_secs() < 60,
             "{how}: {:?}",
             start.elapsed()
         );
@@ -3187,4 +3188,27 @@ fn a_pipe_named_like_a_manifest_is_not_read() {
     }
     let report = finishes(&env, &plain);
     assert_eq!(ids(&report, "manifests"), Vec::<String>::new());
+}
+
+#[test]
+fn the_steps_keep_the_policy_of_the_run() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    write(&repo.join("p.toml"), "schema_version = 1\n", 0o644);
+    let said = || {
+        let out = run(&env, &repo, &["doctor", "--policy", "p.toml"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let now = said();
+    assert!(
+        now.contains("next step: blindhunk init --policy=p.toml\n"),
+        "{now}"
+    );
+    assert_eq!(run(&env, &repo, &["init", "--yes"]).status.code(), Some(0));
+    let now = said();
+    assert!(
+        now.contains("next step: blindhunk install --policy=p.toml\n"),
+        "{now}"
+    );
 }

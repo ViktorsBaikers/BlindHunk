@@ -1507,3 +1507,16 @@ fn fix_yes_applies_nothing_that_it_cannot_show() {
     assert_eq!([stable(&env.blindhunk_home), manifest(&repo)], before);
     assert_eq!(mode(&db), 0o644);
 }
+
+#[test]
+fn a_json_fix_list_that_stderr_does_not_take_applies_nothing() {
+    let (env, repo, db) = ac006();
+    let before = [stable(&env.blindhunk_home), manifest(&repo)];
+    let mut cmd = command(&env, &repo, &["doctor", "--fix", "--yes", "--json"]);
+    // Open for reading only.
+    cmd.stderr(fs::File::open("/dev/null").unwrap());
+    let out = cmd.stdout(Stdio::piped()).output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(mode(&db), 0o644);
+    assert_eq!([stable(&env.blindhunk_home), manifest(&repo)], before);
+}

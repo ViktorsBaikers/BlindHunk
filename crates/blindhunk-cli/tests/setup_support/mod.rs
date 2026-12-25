@@ -23,8 +23,16 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_blindhunk");
 /// Whether `said` is a text plan, as a `--yes --json` that writes puts it on standard error:
 /// that of an install command or of `init`.
 fn is_plan(said: &str) -> bool {
-    said.starts_with("writing ")
-        || said.starts_with("scope: ") && said.contains("\nhost_trust_prompt: ")
+    let said = said.trim_end();
+    if said.starts_with("writing ") {
+        let mut rest = said.lines().skip(1);
+        return rest.all(|line| line.starts_with("  ") || line.starts_with("note: "));
+    }
+    said.starts_with("scope: ")
+        && said
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("host_trust_prompt: "))
 }
 
 /// The error object, the last line of the standard error of a `--json` command; only a plan

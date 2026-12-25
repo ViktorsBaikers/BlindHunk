@@ -25,6 +25,7 @@ use self::hosts::{home, host_files, no_home};
 use self::repo::{rerun, shown_path};
 use super::approval;
 use super::fix::{self, Listed, Todo};
+use super::install::policy_word;
 use super::paths::{self, RepoRoot};
 use super::registry::{self, AdapterEntry, Scope};
 use crate::cli::{CliError, DoctorArgs, ErrorCode, Format, PrepareArgs};
@@ -116,7 +117,9 @@ fn fixing(
     if let Some(id) = only {
         fixes.retain(|fix| fix.id == id);
         let why = match fixes.first() {
-            None => Some("no fix has this ID here: `blindhunk doctor --fix` lists the IDs"),
+            None => Some(
+                "no fix has this ID here: `blindhunk doctor --fix` lists the IDs; `prepare-python` and `prepare-typescript` are accepted too",
+            ),
             Some(fix) if args.yes && fix.kind == FixKind::Design => {
                 Some("a design fix is never applied: run it without `--yes`")
             }
@@ -548,7 +551,7 @@ fn assess(ctx: &Ctx) -> Result<(DoctorReport, Option<String>, RepoRoot), CliErro
     let mut all = repo::domains(ctx, &root)?;
     let found = domains(ctx, &root, &root_id, &all);
     all.extend(found.domains);
-    let report = DoctorReport {
+    let mut report = DoctorReport {
         schema_version: SCHEMA_VERSION.to_owned(),
         tier: Tier::Inspect,
         root: Root {
@@ -563,8 +566,32 @@ fn assess(ctx: &Ctx) -> Result<(DoctorReport, Option<String>, RepoRoot), CliErro
         fixes: (!found.fixes.is_empty()).then_some(found.fixes),
         applied: None,
     };
-    let next = next_step(&report, found.first, found.installable, &found.remedies);
+    let mut next = next_step(&report, found.first, found.installable, &found.remedies);
+    if let Some(policy) = &ctx.policy {
+        let word = policy_word(policy);
+        let items = report.domains.iter_mut().flat_map(|d| &mut d.items);
+        let fixes = report.fixes.iter_mut().flatten();
+        let remedies = items.map(|item| &mut item.remedy);
+        for step in remedies
+            .chain(fixes.map(|fix| &mut fix.remedy))
+            .chain([&mut next])
+        {
+            if let Some(step) = step.as_mut().filter(|step| reads_policy(step)) {
+                step.push_str(&word);
+            }
+        }
+    }
     Ok((report, next, root))
+}
+
+/// Whether `step` is a command that reads `--policy`: without the one of this run no bound
+/// applies.
+fn reads_policy(step: &str) -> bool {
+    let flags = |command| {
+        step.strip_prefix(command)
+            .is_some_and(|rest: &str| rest.is_empty() || rest.starts_with(" --"))
+    };
+    step == "blindhunk init" || flags("blindhunk install") || flags("blindhunk install update")
 }
 
 /// Whether `step` is one command that a shell runs as printed: what a remedy adds to a command,

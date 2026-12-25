@@ -93,13 +93,39 @@ fn finished(out: Output) -> Output {
     out
 }
 
-/// Whether `reason` ends in the product's words for one Docker call that got no answer in its 30 s.
+/// What the product puts before the words of a failed Docker call, besides the two that name a
+/// container or a step of `prepare`.
+const BEFORE_CALL: [&str; 10] = [
+    "cannot prepare the container",
+    "cannot copy the inputs",
+    "cannot start docker exec",
+    "cannot read docker exec",
+    "cannot wait for docker exec",
+    "collection failed",
+    "isolated cap attribution failed",
+    "docker inspect",
+    "python runner unavailable",
+    "typescript runner unavailable",
+];
+
+/// Whether `reason` is, as a whole, the product's words for Docker calls that got no answer in
+/// their 30 s.
 fn stalled(reason: &str) -> bool {
-    reason
-        .trim_end()
-        .strip_suffix(" ran past 30 s")
-        .and_then(|head| head.rsplit_once("docker "))
-        .is_some_and(|(_, call)| !call.is_empty() && call.bytes().all(|b| b.is_ascii_lowercase()))
+    let mut parts = reason.trim_end().split("; the run had failed: ");
+    parts.all(|mut part| {
+        while let Some((head, rest)) = part.split_once(": ") {
+            let known = BEFORE_CALL.contains(&head)
+                || head.starts_with("cannot remove ")
+                || head.starts_with("prepare failed at step ");
+            if !known {
+                return false;
+            }
+            part = rest;
+        }
+        part.strip_prefix("docker ")
+            .and_then(|call| call.strip_suffix(" ran past 30 s"))
+            .is_some_and(|call| !call.is_empty() && call.bytes().all(|b| b.is_ascii_lowercase()))
+    })
 }
 
 /// A cell that the runner itself failed, not the code under test.
@@ -151,11 +177,25 @@ fn past_stalls_to<T>(told: &mut dyn Write, mut step: impl FnMut() -> Result<T, S
 
 /// `step` of the adapter `rt`, past stalls. An adapter keeps its first discovery, so a stalled
 /// attempt is followed by one of a new adapter.
-fn observe<R>(rt: &mut R, new: &impl Fn() -> R, step: impl Fn(&R) -> Observation) -> Observation {
+fn observe<R: Runtime>(
+    rt: &mut R,
+    new: &impl Fn() -> R,
+    step: impl Fn(&R) -> Observation,
+) -> Observation {
     past_stalls(|| {
+        // The scratch directory of an adapter of this process is in the system's temporary one.
+        let temp = std::env::temp_dir();
+        let before = bh_work(&temp);
         let obs = step(rt);
         match obs.remedy.as_deref().filter(|r| broke(&obs) && stalled(r)) {
             Some(reason) => {
+                let mut said = reason.to_owned();
+                for risk in rt.execution().iter().flat_map(|e| &e.residual_risks) {
+                    said = said + "\n" + risk;
+                }
+                let mut scratch = bh_work(&temp);
+                scratch.retain(|name| !before.contains(name));
+                assert_named(std::process::id(), &scratch, &said);
                 *rt = new();
                 Err(reason.to_owned())
             }
@@ -187,6 +227,8 @@ fn only_a_stalled_docker_call_is_tolerated() {
         "docker rm ran past 30 s and npm ci failed",
         "docker removal of container 137692a7c8ed is already in progress",
         "npm error code EINTEGRITY",
+        "npm ci failed; docker rm ran past 30 s",
+        "prepare failed at step 2/3 (npm ci): npm ci failed: docker rm ran past 30 s",
     ] {
         assert!(!stalled(other), "{other}");
         let beside = format!("{npm}error: {other}\n");
@@ -291,9 +333,12 @@ fn docker(args: &[&str]) -> Output {
     Command::new("docker").args(args).output().unwrap()
 }
 
+fn said(out: &Output) -> String {
+    text(&out.stderr) + &text(&out.stdout)
+}
+
 /// A stalled attempt may leave something behind, but nothing that its output does not name.
-fn assert_named(pid: u32, scratch: &[String], out: &Output) {
-    let said = text(&out.stderr) + &text(&out.stdout);
+fn assert_named(pid: u32, scratch: &[String], said: &str) {
     // The product names a container by its name, not by its ID.
     let name = |line: &String| {
         let id = line.split(' ').next().unwrap_or_default();
@@ -324,7 +369,7 @@ fn clean(tmp: &Path, command: &mut Command) -> Result<Output, String> {
     let pid = child.id();
     let out = finished(child.wait_with_output().unwrap());
     if let Some(reason) = stalled_run(&out) {
-        assert_named(pid, &bh_work(tmp), &out);
+        assert_named(pid, &bh_work(tmp), &said(&out));
         return Err(reason);
     }
     assert_eq!(owned_by(pid), Vec::<String>::new(), "{}", text(&out.stderr));
@@ -1042,8 +1087,10 @@ fn prepare_apply_installs_only_hash_pinned_entries() {
         if both.iter().all(|(_, out)| ended(out))
             && let Some(reason) = both.iter().find_map(|(_, out)| stalled_run(out))
         {
-            for (pid, out) in &both {
-                assert_named(*pid, &[], out);
+            // The two share `tmp`, so either may name what is left in it.
+            let told: String = both.iter().map(|(_, out)| said(out)).collect();
+            for (pid, _) in &both {
+                assert_named(*pid, &bh_work(tmp.path()), &told);
             }
             return Err(reason);
         }
@@ -1649,10 +1696,7 @@ fn demo_reports_each_tier_and_refusal_validate_against_schema() {
         ),
         ("refusal", &JSON[..], none, 2, TrustTier::Isolated, refused),
     ] {
-        let out = past_stalls(|| {
-            let out = run(tmp.path(), &home, args);
-            stalled_run(&out).map_or(Ok(out), Err)
-        });
+        let out = past_stalls(|| clean(tmp.path(), &mut blindhunk(tmp.path(), &home, args)));
         assert_eq!(
             out.status.code(),
             Some(code),

@@ -404,7 +404,7 @@ pub struct Entry {
 /// A path that is not UTF-8 must not make a report fail.
 fn lossy<S: Serializer>(path: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error> {
     path.as_deref()
-        .map(Path::to_string_lossy)
+        .map(|path| cell(&path.to_string_lossy()))
         .serialize(serializer)
 }
 

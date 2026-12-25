@@ -6,7 +6,7 @@ mod setup_support;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Output, Stdio};
 
 use serde_json::Value;
 use setup_support::{Env, command, doctor_mixed, error_object, git, manifest, run};
@@ -83,6 +83,13 @@ fn init_dry_run_then_yes_then_output_exists() {
 
     let (code, message) = refused(&env, &repo, &[]);
     assert_eq!(code, "output_exists", "{message}");
+    // A clone holds the committed file: it is approved, not moved aside.
+    let out = run(&env, &repo, &["init", "--json"]);
+    let remedy = error_object(&out.stderr)["error"]["remedy"].to_string();
+    assert!(
+        remedy.starts_with("\"run `blindhunk config approve` to use it"),
+        "{remedy}"
+    );
     assert_eq!(
         run(&env, &repo, &["init", "--dry-run"]).status.code(),
         Some(3)
@@ -315,4 +322,17 @@ fn a_linked_or_odd_key_is_refused_before_the_file_is_written() {
         );
         assert!(!repo.join(FILE).exists());
     }
+}
+
+#[test]
+fn a_plan_that_stderr_does_not_take_writes_nothing() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let tree = manifest(&repo);
+    let mut cmd = command(&env, &repo, &["init", "--yes", "--json"]);
+    // Open for reading only.
+    cmd.stderr(fs::File::open("/dev/null").unwrap());
+    let out = cmd.stdout(Stdio::piped()).output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(manifest(&repo), tree);
 }

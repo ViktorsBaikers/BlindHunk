@@ -231,6 +231,18 @@ fn plan_lists_hosts_scope_actions_digests_capabilities() {
             "{printed}"
         );
     }
+    for (kind, rel, current) in [
+        ("insert-block", AGENTS, digest(&repo.join(AGENTS))),
+        ("create", TOML, "absent".into()),
+    ] {
+        let entry = format!(
+            "  {kind} {}\n    current: {}\n    intended: {}\n",
+            repo.join(rel).display(),
+            current,
+            text(action(&listed, rel), "intended_digest"),
+        );
+        assert!(printed.contains(&entry), "{entry}{printed}");
+    }
     for part in [
         "scope: project\n",
         "hosts: agents-md, fixture-toml, fixture-json\n",
@@ -2384,4 +2396,52 @@ fn kept_files_and_broken_markers_have_remedies_of_their_own() {
         remedy.contains("both marker lines") && remedy.contains("aside"),
         "{kept}"
     );
+}
+
+/// The managed block of `agents-md` around a body that is not its own, with a marker that fits it.
+fn foreign() -> Vec<u8> {
+    block::render(Format::Markdown, "agents-md", "main", 1, "not ours\n", "\n")
+}
+
+#[test]
+fn a_block_with_a_foreign_body_and_a_fitting_marker_is_never_passed_over() {
+    let one = &["install", "--host", "agents-md", "--yes", "--json"];
+    // Without a journal row: it stays, and the plan says so.
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let held = [&b"mine\n\n"[..], &foreign()].concat();
+    put(&repo.join(AGENTS), &held);
+    let listed = plan(run(&env, &repo, one));
+    let agents = action(&listed, AGENTS);
+    assert_eq!(agents["action"], "none", "{listed}");
+    let note = text(agents, "note");
+    assert!(note.contains("no journal row records"), "{note}");
+    assert_eq!(read(&repo.join(AGENTS)), held);
+
+    // With a row that records another region: the user's edit.
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    ok(run(&env, &repo, one));
+    let ours = String::from_utf8(read(&repo.join(AGENTS))).unwrap();
+    let start = ours.find("<!-- >>> blindhunk:").unwrap();
+    let held = [&ours.as_bytes()[..start], &foreign()].concat();
+    put(&repo.join(AGENTS), &held);
+    let out = run(&env, &repo, one);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(error_object(&out.stderr)["error"]["code"], "user_modified");
+    assert_eq!(read(&repo.join(AGENTS)), held);
+}
+
+#[test]
+fn a_json_plan_that_stderr_does_not_take_applies_nothing() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let tree = manifest(&repo);
+    let mut cmd = command(&env, &repo, APPLY);
+    // Open for reading only.
+    cmd.stderr(fs::File::open("/dev/null").unwrap());
+    let out = cmd.stdout(Stdio::piped()).output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(manifest(&repo), tree);
+    assert_eq!(states(&env), Vec::<String>::new());
 }

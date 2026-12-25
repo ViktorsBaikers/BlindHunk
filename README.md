@@ -155,7 +155,7 @@ These commands check a repository and machine and wire BlindHunk into a coding h
 | --- | --- |
 | `doctor` | Reports readiness by domain, each item `available`, `missing`, `untrusted`, `unverified` or `incompatible` with a remedy; writes nothing |
 | `doctor --fix` | Previews fixes. With `--yes` it applies only the safe local ones: store directories, store permissions and recovery of a pending install. `--fix prepare-python` or `prepare-typescript` runs `demo prepare`; design fixes are never applied |
-| `init` | Proposes a minimal `.blindhunk.toml`; with `--yes` writes it, never over an existing file, and approves it |
+| `init` | For a repository without `.blindhunk.toml`: proposes a minimal one; with `--yes` writes it and approves it, never over an existing file |
 | `config explain` | Lists every effective setting with its origin, file, digest and the layer that bounded it |
 | `config approve` | Approves the bytes that `.blindhunk.toml` holds at that moment; an unapproved or later changed file is not applied. Linked worktrees share one approval |
 | `install` | Plans the managed adapter blocks; `update`, `rollback`, `repair` and `uninstall` change what is installed |
@@ -165,6 +165,18 @@ that text is on stderr before the first write, and stdout holds the one JSON doc
 to `demo prepare`. `config approve` has no preview: read the file before you run it. The file that `init` proposes holds
 `schema_version` and only the keys that differ from the defaults, which in a directory without git is
 `core.incremental = false`.
+
+**Team.** Commit `.blindhunk.toml` and `AGENTS.md`. After a clone, a colleague does not run `init`: the file is there.
+They read it, run `blindhunk config approve`, and then `blindhunk install`, which reports the committed block as
+installed elsewhere and changes nothing. A policy is a file of the same form that you trust and pass with `--policy`;
+the repository may only tighten what it sets. A minimal one:
+
+```toml
+schema_version = 1
+
+[repair]
+max_iterations = 1
+```
 
 **Scope.** `--scope project`, the default, writes only below the repository root; `--scope user` writes only below
 `HOME`, and only this flag selects it: nothing in a repository can. The one released adapter is `agents-md`, a managed
@@ -178,6 +190,10 @@ applying. `blindhunk install repair` previews returning every file to the last c
 `blindhunk install repair --yes` applies it (add `--scope user` for the user scope); `blindhunk doctor --fix --yes` does
 it too. A pending file that you edited meanwhile is kept and reported as `user_modified`, and the install is then no
 longer pending.
+
+A root is known by its path. The approvals and the install journal belong to whatever repository stands at that path,
+also to another one: `repair` there creates again the blocks that were recorded at that path, and says so. A repository
+that was moved, or a directory where `git init` ran later, has another root ID and another journal.
 
 **`user_modified`.** A managed block edited inside, or one that lost a marker line, is never overwritten or removed:
 that file is kept, the others are processed, and the command exits 3 listing the kept files. Restore the block to its
@@ -316,6 +332,9 @@ links (FAT/exFAT, CIFS, some FUSE) the archive is created in place with an exclu
 replacing a file. Export reads only the `data` directory: a damaged `cache` directory never blocks it. A `data`
 directory that is a symlink or lacks a valid `.blindhunk-store` marker is a `store_error` (exit 3) naming the path
 and reason, never an empty archive, and so is a run history that cannot be examined.
+
+A recovery step of `doctor` names a root ID. `blindhunk data purge --all` without `--yes` deletes nothing and lists the
+path of each ID whose run history can be read.
 
 `blindhunk data purge (--root ID|ALIAS | --all)` previews by default: it lists each root's ID, alias, canonical path,
 run, task-start and cache-entry counts and bytes, prints an export hint and `nothing deleted` (JSON `applied: false`;

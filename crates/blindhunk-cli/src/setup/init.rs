@@ -82,7 +82,11 @@ fn store(root: &RepoRoot) -> Result<Location, CliError> {
 
 fn exists(path: &Path) -> CliError {
     let path = cell(&path.display().to_string());
-    CliError::new(ErrorCode::OutputExists, format!("`{path}` already exists"))
+    let mut error = CliError::new(ErrorCode::OutputExists, format!("`{path}` already exists"));
+    error.remedy = Some(
+        "run `blindhunk config approve` to use it; to propose a new one, move it aside and rerun {run}",
+    );
+    error
 }
 
 fn unwritable(path: &Path, e: &std::io::Error) -> CliError {

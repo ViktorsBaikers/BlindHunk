@@ -691,7 +691,7 @@ pub(super) fn apply(
 }
 
 /// The files of a transaction, each once, printable.
-fn shown_paths(rows: &[FileRow]) -> Vec<String> {
+pub(super) fn shown_paths(rows: &[FileRow]) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for row in rows.iter().filter(|row| row.block != DIRECTORY) {
         let path = cell(&row.path);

@@ -2574,3 +2574,71 @@ fn the_preview_offers_no_deletion_while_a_database_or_lock_file_is_not_permitted
         );
     }
 }
+
+/// A root with a pending install in its log: the database and what the log holds.
+fn pending_log(w: &World) -> (PathBuf, PathBuf, Vec<u8>) {
+    let id = w.root_of(&w.demo("app"));
+    let db = w.store().setup(SetupScope::Project(&id)).unwrap();
+    db.begin(TxnKind::Install, None, &[]).unwrap();
+    let database = w.home.join("data/roots").join(&id).join("setup.sqlite");
+    let wal = PathBuf::from(format!("{}-wal", database.display()));
+    let held = fs::read(&wal).unwrap();
+    (database, wal, held)
+}
+
+#[test]
+fn a_linked_setup_database_keeps_the_log_beside_it() {
+    let w = World::new();
+    let (database, wal, held) = pending_log(&w);
+    let aside = w.tmp.path().join("aside.sqlite");
+    fs::rename(&database, &aside).unwrap();
+    symlink(&aside, &database).unwrap();
+    fs::write(&wal, &held).unwrap();
+
+    let text = String::from_utf8(w.run(&["data", "purge", "--all"]).stdout).unwrap();
+    assert!(text.contains("not a regular file"), "{text}");
+    assert!(!text.contains("rerun with --yes"), "{text}");
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    assert_eq!(p["pending"][0]["reason"], "not_a_regular_file", "{p}");
+    let needles = ["not a regular file", "blindhunk doctor"];
+    assert_refused(&w, &["data", "purge", "--all", "--yes", "--json"], &needles);
+    assert_eq!(fs::read(&wal).unwrap(), held);
+}
+
+#[test]
+fn a_log_without_a_setup_database_is_named_before_it_is_deleted() {
+    let w = World::new();
+    let (database, wal, held) = pending_log(&w);
+    fs::remove_file(&database).unwrap();
+    fs::write(&wal, held).unwrap();
+
+    let text = String::from_utf8(w.run(&["data", "purge", "--all"]).stdout).unwrap();
+    let named = format!("`--yes` deletes `{}`", wal.display());
+    assert!(text.contains(&named), "{text}");
+    assert!(text.contains("`blindhunk install uninstall`"), "{text}");
+    let p = w.json(&["data", "purge", "--all", "--json"]);
+    assert_eq!(p["pending"][0]["reason"], "log_without_database", "{p}");
+    let help = String::from_utf8(w.run(&["data", "purge", "--help"]).stdout).unwrap();
+    assert!(help.contains("install uninstall"), "{help}");
+    w.json(&["data", "purge", "--all", "--yes", "--json"]);
+    assert!(!wal.exists());
+}
+
+#[test]
+fn a_purge_that_cannot_remove_a_file_midway_says_which_and_keeps_it() {
+    let w = World::new();
+    let id = w.root_of(&w.demo("app"));
+    let data = w.home.join("data");
+    let history = w.history_db(&id);
+    // The roots are removed first: the key, in this directory, then cannot be.
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o500)).unwrap();
+    let out = w.run(&["data", "purge", "--all", "--yes", "--json"]);
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let error = error_of(&out);
+    assert_eq!(error["code"], "store_error", "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains(data.to_str().unwrap()), "{message}");
+    assert!(!history.exists(), "{message}");
+    assert!(data.join("key").is_file(), "{message}");
+}

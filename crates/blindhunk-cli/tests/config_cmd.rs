@@ -992,3 +992,22 @@ fn a_linked_key_is_refused_and_its_target_left_as_it_was() {
     assert!(message(&refusal).ends_with(&want), "{refusal}");
     assert_eq!(manifest(env.root.path()), before);
 }
+
+#[test]
+fn the_json_of_approve_and_explain_holds_no_raw_control_character_of_a_path() {
+    let env = Env::new();
+    let dir = env
+        .root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("a\u{202e}b\u{1b}c");
+    fs::create_dir(&dir).unwrap();
+    git(&env, &dir, &["init", "-q"]);
+    configure(&dir, "[integration]\nhooks = false\n");
+    for args in [APPROVE, EXPLAIN] {
+        let text = json_of(&env, &dir, args).to_string();
+        assert!(!text.contains(['\u{202e}', '\u{1b}']), "{args:?}: {text}");
+        assert!(!text.contains("\\u001b"), "{text}");
+    }
+}

@@ -84,7 +84,7 @@ fn explained(
     let fault = approval::store_fault(&data, &id)?;
     let reason = unsure.or(fault).or(why);
     let path = root.path.join(approval::FILE);
-    let path = path.to_string_lossy();
+    let path = cell(&path.to_string_lossy());
     let body = if args.format() == Format::Json {
         pretty(&json!({
             "repo": {"state": state, "path": path, "digest": digest, "reason": reason},
@@ -157,7 +157,7 @@ pub fn approve(args: &ConfigArgs, out: &mut dyn Write) -> Result<u8, CliError> {
     let body = if text {
         "approved\n".to_owned()
     } else {
-        pretty(&json!({"path": path.to_string_lossy(), "digest": digest}))
+        pretty(&json!({"path": cell(&path.to_string_lossy()), "digest": digest}))
     };
     write_report(out, &body, "approval", 0).map_err(|mut e| {
         e.message = format!("the approval is recorded, but {}", e.message);

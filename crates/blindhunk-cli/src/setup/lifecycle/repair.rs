@@ -21,16 +21,18 @@ use crate::setup::block::shown;
 use crate::setup::guard::{ScopeRoot, io_failed};
 use crate::setup::install::{Action, Plan, Planned, pause_before_apply, with_flags};
 use crate::setup::journal::{
-    Left, apply, by_file, by_root, is_block, plan_revert, recover_pending, root_of, store_error,
-    unpublished,
+    Left, apply, by_file, by_root, is_block, plan_revert, recover_pending, repair_flag, root_of,
+    shown_paths, store_error, unpublished,
 };
 use crate::setup::registry::{self, Scope};
+
+/// A scope root of a pending transaction, or why nothing is restored below it.
+pub(super) type Below = Result<Rc<ScopeRoot>, &'static str>;
 
 /// A transaction that `repair` finds pending.
 pub(super) struct Pending {
     pub(super) id: String,
-    /// Its rows by scope root; `None` for a root that is not there any more.
-    pub(super) parts: Vec<(Option<Rc<ScopeRoot>>, Vec<FileRow>)>,
+    pub(super) parts: Vec<(Below, Vec<FileRow>)>,
 }
 
 /// What the apply under the lock did.
@@ -79,7 +81,7 @@ impl<'a> Plans<'a> {
             }
             let mut stuck = false;
             for (root, rows) in &txn.parts {
-                let Some(root) = root else { continue };
+                let Ok(root) = root else { continue };
                 for (path, fault) in recover_pending(root, rows) {
                     if fault.left == Left::Removed {
                         continue;
@@ -111,11 +113,23 @@ impl<'a> Plans<'a> {
             }
             if stuck {
                 done.stays.push(cell(&txn.id));
-            } else if let Err(error) = db.abort(&txn.id) {
-                done.broken = Some(store_error(error));
+            } else if let Err(e) = db.abort(&txn.id) {
+                let (name, flag) = (session.scope.as_str(), repair_flag(session.scope));
+                let id = cell(&txn.id);
+                let mut error = store_error(e);
+                error.message = format!(
+                    "transaction {id} of the {name} scope could not be marked aborted, so it may be pending (`blindhunk install repair{flag} --yes` ends it): {}",
+                    error.message
+                );
+                let rows: Vec<FileRow> = txn.parts.iter().flat_map(|(_, r)| r.clone()).collect();
+                error.details = Some(json!({"txn_id": id, "paths": shown_paths(&rows)}));
+                error.pending = Some(flag);
+                // The abort may have reached the disk in spite of the error.
+                error.unsure = true;
+                done.broken = Some(error);
             } else {
                 done.aborted.push(cell(&txn.id));
-                repaired |= txn.parts.iter().any(|(root, _)| root.is_some());
+                repaired |= txn.parts.iter().any(|(root, _)| root.is_ok());
             }
         }
         // Planned again from what the files hold now, and reported so.
@@ -203,18 +217,38 @@ impl<'a> Plans<'a> {
                 let absent = |e: std::io::Error| {
                     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
                 };
+                let missing = |path: &Path| path.symlink_metadata().is_err_and(absent);
+                // A file that the transaction creates says nothing by being absent.
+                let emptied = || {
+                    let files = || rows.iter().filter(|r| is_block(r));
+                    files().any(|r| r.pre_digest.is_some())
+                        && files().all(|r| {
+                            let temp = r.temp.as_deref().map(|temp| at.join(temp));
+                            missing(Path::new(&r.path)) && temp.is_none_or(|temp| missing(&temp))
+                        })
+                };
+                // Why, in the note and for each file of the doctor preview.
                 let gone = if at == base {
                     None
-                } else if at.symlink_metadata().is_err_and(absent) {
-                    Some("which is not there any more")
+                } else if missing(&at) {
+                    Some(("which is not there any more", "is gone with its worktree"))
                 } else if self.session.scope == Scope::Project && replaced(&at, &self.session.id)? {
-                    Some("where another directory stands now")
+                    Some((
+                        "where another directory stands now",
+                        "has another directory in place of its worktree",
+                    ))
+                } else if emptied() {
+                    // Another worktree may have taken the path (DEC-059 (8)).
+                    Some((
+                        "where none of them is there any more, so the worktree may have moved",
+                        "is missing, as its worktree may have moved,",
+                    ))
                 } else {
                     None
                 };
                 let root = if at == base {
-                    Some(Rc::clone(&self.session.base))
-                } else if let Some(gone) = gone {
+                    Ok(Rc::clone(&self.session.base))
+                } else if let Some((gone, why)) = gone {
                     let then = if alone {
                         "it is only marked aborted"
                     } else {
@@ -223,19 +257,19 @@ impl<'a> Plans<'a> {
                     self.notes.push(format!(
                         "transaction {id} changed files below `{shown_at}`, {gone}: {then}"
                     ));
-                    None
+                    Err(why)
                 } else {
                     self.notes.push(format!(
                         "transaction {id} changed files below `{shown_at}`, and is repaired there"
                     ));
                     let held = ScopeRoot::hold(at.clone());
-                    Some(held.map_err(|e| {
+                    Ok(held.map_err(|e| {
                         let mut error = io_failed("open", &at, &e);
                         error.remedy = Some(MAKE_WRITABLE);
                         error
                     })?)
                 };
-                if let Some(root) = &root {
+                if let Ok(root) = &root {
                     for rows in by_file(&rows).iter().rev() {
                         self.pending_file(root, rows, planned);
                     }
@@ -379,7 +413,10 @@ impl<'a> Plans<'a> {
         if row.block.is_empty() {
             file.separate = true;
             match &file.bytes {
-                None => Self::write_whole(file, entry.id, row.adapter_version, region.to_vec()),
+                None => {
+                    recorded_here(file);
+                    Self::write_whole(file, entry.id, row.adapter_version, region.to_vec());
+                }
                 Some(bytes) if !self.ours(row, &file_digest(bytes), true) => {
                     self.refused(file, row, DIFFERS.into());
                 }
@@ -389,7 +426,10 @@ impl<'a> Plans<'a> {
         }
         let expected = self.expected(row, format, true);
         match region_gate(file.working(), format, entry.id, &row.block, &expected) {
-            Gate::Gone => self.insert_recorded(file, entry, format, row, region),
+            Gate::Gone => {
+                recorded_here(file);
+                self.insert_recorded(file, entry, format, row, region);
+            }
             Gate::Edited(why) => self.refused(file, row, why),
             Gate::Ours { .. } => {}
         }
@@ -415,12 +455,22 @@ impl<'a> Plans<'a> {
         self.recreate(&self.session.base, None, planned);
         // A transaction of another scope root can have left that root without blocks.
         for (root, rows) in pending.iter().flat_map(|txn| &txn.parts) {
-            let Some(root) = root.as_ref().filter(|r| r.path != self.base()) else {
+            let Ok(root) = root else { continue };
+            if root.path == self.base() {
                 continue;
-            };
+            }
             let only = rows.iter().map(|r| r.path.as_str()).collect();
             self.recreate(root, Some(&only), planned);
         }
+    }
+}
+
+/// The note on a file that gets again what a row records: the path may hold another repository by
+/// now (DEC-059 (7)).
+fn recorded_here(file: &mut File) {
+    let note = "an install at this path recorded it";
+    if !file.notes.iter().any(|held| held == note) {
+        file.notes.push(note.to_owned());
     }
 }
 
@@ -433,8 +483,15 @@ fn replaced(at: &Path, id: &str) -> Result<bool, CliError> {
     let failed = |e| paths::git_failed(&e);
     let found = paths::repo_root(at).map_err(failed)?;
     // Without a sure root nothing tells whose it is, so the transaction stays pending.
-    paths::refuse_unsure_root(&found)?;
-    Ok(found.path != at || paths::root_id(&found).map_err(failed)? != id)
+    paths::refuse_unsure_root(&found).map_err(|mut error| {
+        let at = cell(&at.display().to_string());
+        let out = format!("; if `{at}` is not needed any more, removing that directory leads out");
+        error.message.push_str(&out);
+        error
+    })?;
+    // A link above it leads to the same directory, not to another one.
+    let real = at.canonicalize().map_err(|e| io_failed("open", at, &e))?;
+    Ok(found.path != real || paths::root_id(&found).map_err(failed)? != id)
 }
 
 const UPGRADE_FIRST: &str =
@@ -499,12 +556,12 @@ pub(in crate::setup) fn repair_files(
             })
             .collect();
         let gone = pending.iter().flat_map(|txn| &txn.parts);
-        let gone = gone.filter(|(root, _)| root.is_none());
-        for rows in gone.flat_map(|(_, rows)| by_file(rows)) {
-            if let Some(row) = rows.iter().find(|row| row.temp.is_some()) {
-                let path = cell(&row.path);
-                let why = "is gone with its worktree and is only marked aborted";
-                left.push(format!("`{path}` {why}"));
+        for (why, rows) in gone.filter_map(|(root, rows)| Some((root.as_ref().err()?, rows))) {
+            for rows in by_file(rows) {
+                if let Some(row) = rows.iter().find(|row| row.temp.is_some()) {
+                    let path = cell(&row.path);
+                    left.push(format!("`{path}` {why} and is only marked aborted"));
+                }
             }
         }
         // With a pending file stuck the transaction stays open, so no deleted block is created
