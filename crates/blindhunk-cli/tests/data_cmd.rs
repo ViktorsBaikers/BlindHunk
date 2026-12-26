@@ -2639,6 +2639,63 @@ fn a_purge_that_cannot_remove_a_file_midway_says_which_and_keeps_it() {
     assert_eq!(error["code"], "store_error", "{error}");
     let message = error["message"].as_str().unwrap();
     assert!(message.contains(data.to_str().unwrap()), "{message}");
+    assert!(
+        message.contains(data.join("key").to_str().unwrap()),
+        "{message}"
+    );
     assert!(!history.exists(), "{message}");
     assert!(data.join("key").is_file(), "{message}");
+}
+
+#[test]
+fn a_log_moved_aside_in_its_directory_survives_the_purge() {
+    let w = World::new();
+    let (database, wal, held) = pending_log(&w);
+    fs::write(&database, "").unwrap();
+    let kept = PathBuf::from(format!("{}.kept", wal.display()));
+    fs::write(&kept, &held).unwrap();
+    let _ = fs::remove_file(&wal);
+
+    let out = w.run(&["data", "purge", "--all", "--yes", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let message = error_of(&out)["message"].to_string();
+    assert!(message.contains("purge incomplete"), "{message}");
+    assert_eq!(fs::read(&kept).unwrap(), held);
+    assert!(!database.exists());
+}
+
+#[test]
+fn the_preview_offers_no_yes_that_an_unfit_log_would_refuse() {
+    for how in [
+        "linked",
+        "dangling",
+        "a directory",
+        "no access",
+        "read only",
+    ] {
+        let w = World::new();
+        let id = w.root_of(&w.demo("app"));
+        let history = w.history_db(&id);
+        let wal = PathBuf::from(format!("{}-wal", history.display()));
+        let _ = fs::remove_file(&wal);
+        match how {
+            "linked" => {
+                fs::write(w.out("other"), "theirs").unwrap();
+                symlink(w.out("other"), &wal).unwrap();
+            }
+            "dangling" => symlink(w.out("nowhere"), &wal).unwrap(),
+            "a directory" => fs::create_dir(&wal).unwrap(),
+            _ => {
+                fs::write(&wal, "log").unwrap();
+                let mode = if how == "read only" { 0o400 } else { 0o000 };
+                fs::set_permissions(&wal, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+
+        let text = String::from_utf8(w.run(&["data", "purge", "--all"]).stdout).unwrap();
+        let out = w.run(&["data", "purge", "--all", "--yes", "--json"]);
+        assert_eq!(out.status.code(), Some(3), "{how}: {out:?}");
+        assert!(history.exists(), "{how}");
+        assert!(!text.contains("rerun with --yes"), "{how}: {text}");
+    }
 }

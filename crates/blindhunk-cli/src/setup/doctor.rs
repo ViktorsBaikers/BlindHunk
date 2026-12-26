@@ -143,7 +143,11 @@ fn fixing(
     let asked = |id: &str| only.is_none_or(|only| only == id);
     let mechanical: Vec<&Listed> = listing.iter().filter(|l| asked(&l.fix.id)).collect();
     let text = args.format() == Format::Text;
-    let mut said = if text { listed(&fixes) } else { String::new() };
+    let mut said = if text {
+        listed(args, &fixes)
+    } else {
+        String::new()
+    };
     let nothing = "nothing to apply: no mechanical fix applies here\n";
     // Without a fix that can be applied, `--yes` has nothing to offer.
     let applies = |l: &&Listed| !matches!(l.todo, Todo::Unlisted(_));
@@ -166,7 +170,7 @@ fn fixing(
     let aside = if text || !writes {
         Ok(())
     } else {
-        approval::show_aside(err, &listed(&fixes))
+        approval::show_aside(err, &listed(args, &fixes))
     };
     approval::show(out, &said).and(aside).map_err(|e| {
         let why = format!("cannot write the fixes, so nothing was applied: {e}");
@@ -274,8 +278,9 @@ fn fixing(
 }
 
 /// The fixes as a person reads them, mechanical ones first.
-fn listed(fixes: &[Fix]) -> String {
-    let mut out = "fixes (`blindhunk doctor` reports what else is open):\n".to_owned();
+fn listed(args: &DoctorArgs, fixes: &[Fix]) -> String {
+    let policy = args.policy.as_deref().map(policy_word).unwrap_or_default();
+    let mut out = format!("fixes (`blindhunk doctor{policy}` reports what else is open):\n");
     for fix in fixes {
         let kind = match fix.kind {
             FixKind::Mechanical => "mechanical",

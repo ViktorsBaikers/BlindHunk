@@ -220,6 +220,12 @@ fn only_a_stalled_docker_call_is_tolerated() {
     ] {
         assert!(stalled_run(&run(err.clone())).is_some(), "{err}");
     }
+    let twice =
+        format!("{rm}; the run had failed: cannot copy the inputs: docker cp ran past 30 s");
+    assert!(stalled(&twice), "{twice}");
+    let after_a_failure =
+        format!("{rm}; the run had failed: cannot copy the inputs: exit 1: no space");
+    assert!(!stalled(&after_a_failure), "{after_a_failure}");
     for other in [
         "the cleanup deadline of a stopped run passed",
         "the df calls ran past their shared 30 s",

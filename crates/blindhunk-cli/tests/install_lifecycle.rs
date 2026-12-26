@@ -3,8 +3,10 @@
 
 mod setup_support;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -734,7 +736,10 @@ fn update_and_uninstall_keep_trust_state() {
             // It writes no block that the host has to trust (REQ-019).
             "uninstall" => assert_eq!(report["host_trust_prompt"], "none", "{report}"),
             // The version that it restores.
-            "rollback" => assert_eq!(report["hosts"][0]["version"], 1, "{report}"),
+            "rollback" => {
+                assert_eq!(report["hosts"][0]["version"], 1, "{report}");
+                assert_eq!(report["host_trust_prompt"], "expected", "{report}");
+            }
             _ => {}
         }
         assert_eq!((state(&kept), trusted(&settings)), before, "{step}");
@@ -3524,4 +3529,213 @@ fn an_unreadable_journal_of_the_home_is_repaired_in_its_directory() {
     assert_eq!(error["details"]["root"], home.to_str().unwrap(), "{error}");
     applied(&env, &home, at, "repair", &["--host", "fixture-json"]);
     ok(call(&env, &other, at, &args));
+}
+
+/// What a killed writer leaves beside `db`: a log without its index.
+fn leftover_log(db: &Path) {
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let writer = Connection::open(db).unwrap();
+    let sql = "PRAGMA journal_mode=WAL; CREATE TABLE z (x); INSERT INTO z VALUES (1)";
+    writer.execute_batch(sql).unwrap();
+    let held = [db.to_owned(), wal].map(|path| (fs::read(&path).unwrap(), path));
+    drop(writer);
+    for (bytes, path) in held {
+        put(&path, bytes);
+    }
+}
+
+/// A file that the transaction itself deleted is no sign that the worktree moved (DEC-059 (8)).
+#[test]
+fn a_killed_delete_in_a_linked_worktree_is_restored_from_the_main_one() {
+    for (action, fix) in [
+        ("uninstall", false),
+        ("rollback", false),
+        ("uninstall", true),
+    ] {
+        let env = Env::new();
+        let repo = doctor_mixed(&env);
+        let other = worktree(&env, &repo);
+        let at = [other.join(AGENTS)];
+        fs::remove_file(&at[0]).unwrap();
+        applied(&env, &other, &[], "", AGENTS_ONLY);
+        chmod(&at[0], 0o600);
+        let installed = state(&at);
+        killed(&env, &other, &[(AFTER, "1")], action, AGENTS_ONLY);
+        assert_eq!(state(&at), [None], "{action}");
+        if fix {
+            let out = call(&env, &repo, &[], &["doctor", "--fix", "--yes"]);
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+        } else {
+            let report = applied(&env, &repo, &[], "repair", AGENTS_ONLY);
+            assert!(notes(&report).contains("is repaired there"), "{report}");
+        }
+        assert_eq!(state(&at), installed, "{action} {fix}");
+    }
+}
+
+/// DEC-058 (1): a link in the place of the root keeps the transaction pending.
+#[test]
+fn a_link_in_place_of_a_worktree_keeps_its_transaction_pending() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let other = worktree(&env, &repo);
+    let at = [AGENTS, TOML, JSON].map(|rel| other.join(rel));
+    applied(&env, &other, &[], "", PROJECT);
+    let installed = state(&at);
+    killed(&env, &other, &[V2, (AFTER, "1")], "update", PROJECT);
+    let away = repo.with_file_name("away");
+    fs::rename(&other, &away).unwrap();
+    symlink(repo.with_file_name("unmounted"), &other).unwrap();
+    let out = install(&env, &repo, &[], "repair", PROJECT, true);
+    failed(out, "io_error");
+    assert_eq!(
+        journal(&env, "project"),
+        ["install committed", "update pending"]
+    );
+    fs::remove_file(&other).unwrap();
+    fs::rename(&away, &other).unwrap();
+    applied(&env, &repo, &[], "repair", PROJECT);
+    assert_eq!(state(&at), installed);
+}
+
+#[test]
+fn a_file_that_a_repair_puts_back_says_where_it_was_recorded() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    fs::remove_file(repo.join(AGENTS)).unwrap();
+    applied(&env, &repo, &[], "", AGENTS_ONLY);
+    killed(&env, &repo, &[(AFTER, "1")], "uninstall", AGENTS_ONLY);
+    for yes in [false, true] {
+        let report = ok(install(&env, &repo, &[], "repair", AGENTS_ONLY, yes));
+        assert_eq!(action(&report, AGENTS)["action"], "create", "{report}");
+        let said = "an install at this path recorded it";
+        assert!(notes(&report).contains(said), "{report}");
+    }
+}
+
+#[test]
+fn a_home_that_is_not_utf8_is_named_without_a_panic() {
+    let env = Env::new();
+    let top = env.root.path().canonicalize().unwrap();
+    let home = top.join(OsStr::from_bytes(b"h\xffx"));
+    fs::create_dir(&home).unwrap();
+    git(&env, &home, &["init", "-q"]);
+    let other = elsewhere(&env, "second", true);
+    put(&home.join(".blindhunk.toml"), "schema_version = 1\n");
+    let at_home = |cwd: &Path, args: &[&str]| {
+        let mut cmd = command(&env, cwd, args);
+        cmd.env("HOME", &home).output().unwrap()
+    };
+    let out = at_home(&home, &["config", "approve"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    leftover_log(&databases(&env).remove(0));
+    let args = ["install", "uninstall", "--scope", "user", "--yes", "--json"];
+    let (_, error) = failed(at_home(&other, &args), "store_error");
+    assert_eq!(
+        error["details"]["root"],
+        home.display().to_string(),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_yes_run_names_the_repair_that_the_preview_names() {
+    let env = Env::new();
+    let home = elsewhere(&env, "the home", true);
+    let at: Vars = &[("HOME", home.to_str().unwrap())];
+    let user = ["--host", "fixture-json", "--scope", "user"];
+    applied(&env, &home, at, "", &user);
+    let db = databases(&env)
+        .into_iter()
+        .find(|db| db.parent().unwrap().ends_with("user"));
+    leftover_log(&db.unwrap());
+    let args = ["install", "uninstall", "--host", "fixture-json", "--json"];
+    for yes in [&[][..], &["--yes"]] {
+        let args = [&args[..], yes].concat();
+        let (_, error) = failed(call(&env, &home, at, &args), "store_error");
+        let way = "`blindhunk install repair --scope user --yes`";
+        assert!(text(&error, "remedy").contains(way), "{yes:?}: {error}");
+    }
+}
+
+#[test]
+fn a_hint_without_a_readable_configuration_promises_no_install() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    put(
+        &env.blindhunk_home.join("config/config.toml"),
+        "nonsense = 1\n",
+    );
+    let report = ok(install(&env, &repo, &[], "uninstall", AGENTS_ONLY, false));
+    let said = "installs it unless the configuration switches it off";
+    assert!(notes(&report).contains(said), "{report}");
+}
+
+#[test]
+fn a_switched_off_host_keeps_what_an_install_recorded_in_order() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let agents = repo.join(AGENTS);
+    let config = env.blindhunk_home.join("config/config.toml");
+    let item = |vars: Vars, id: &str| {
+        let out = call(&env, &repo, vars, &["doctor", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let domains = report["domains"].as_array().unwrap().iter();
+        let items = domains
+            .filter(|d| d["name"] == "adapters")
+            .flat_map(|d| d["items"].as_array().unwrap());
+        let found = items.into_iter().find(|i| i["id"] == id);
+        found.unwrap().clone()
+    };
+    applied(&env, &repo, &[], "", AGENTS_ONLY);
+    let v1 = read(&agents);
+    let off = "schema_version = 1\n[integration]\nskills = false\nhooks = false\nmcp = \"off\"\n";
+    put(&config, off);
+    // The version 2 journal, and the block of version 1 back in the file.
+    applied(&env, &repo, &[V2], "update", AGENTS_ONLY);
+    let v2 = read(&agents);
+    put(&agents, &v1);
+    let found = item(&[V2], "agents-md");
+    assert_eq!(found["remedy"], "blindhunk install update", "{found}");
+    applied(&env, &repo, &[V2], "update", AGENTS_ONLY);
+    assert_eq!(read(&agents), v2);
+    applied(&env, &repo, &[V2], "uninstall", AGENTS_ONLY);
+    assert!(!string(&agents).contains("blindhunk:"));
+
+    // Nothing of the host is in the file, so it is not asked to parse.
+    put(&repo.join(TOML), "a = = 1\n");
+    let found = item(&[], "fixture-toml");
+    assert_eq!(found["status"], "missing", "{found}");
+    assert!(text(&found, "remedy").starts_with("set "), "{found}");
+
+    // A separate file of a switched-off host is judged like a block.
+    let json = &["--host", "fixture-json"];
+    fs::remove_file(&config).unwrap();
+    applied(&env, &repo, &[], "", json);
+    put(&config, off);
+    let report = ok(install(&env, &repo, &[], "", json, false));
+    let removes = "`blindhunk install uninstall --host fixture-json` removes it";
+    assert!(notes(&report).contains(removes), "{report}");
+    edit(&repo.join(JSON), "true", "false");
+    let out = install(&env, &repo, &[], "", json, true);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("removes it"));
+}
+
+#[test]
+fn a_home_that_may_have_moved_is_not_called_a_worktree() {
+    let env = Env::new();
+    let home = elsewhere(&env, "first", true);
+    let other = elsewhere(&env, "second", true);
+    let at: Vars = &[("HOME", home.to_str().unwrap())];
+    let user = ["--host", "fixture-json", "--scope", "user"];
+    applied(&env, &home, at, "", &user);
+    let vars = [at[0], V2, (AFTER, "1")];
+    killed(&env, &home, &vars, "update", &user);
+    fs::remove_file(home.join(JSON)).unwrap();
+    let at: Vars = &[("HOME", other.to_str().unwrap())];
+    let report = ok(install(&env, &other, at, "repair", &user, false));
+    let said = "so the home directory may have moved";
+    assert!(notes(&report).contains(said), "{report}");
 }

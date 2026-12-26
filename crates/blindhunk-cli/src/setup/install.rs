@@ -286,6 +286,15 @@ pub(super) fn in_file(path: &Path, mut error: CliError) -> CliError {
     error
 }
 
+/// How a note about a file ends: with the way to `install`, which writes nothing of a switched-off
+/// host.
+fn then_install(flags: &str, off: bool) -> String {
+    match off {
+        true => String::new(),
+        false => format!(", then run `blindhunk install{flags}`"),
+    }
+}
+
 /// A separate file is BlindHunk's own: it is created, or left as it is.
 fn separate(
     written: &Written,
@@ -294,6 +303,7 @@ fn separate(
     entry: &AdapterEntry,
     target: &Target,
     current: Option<&(Vec<u8>, String)>,
+    off: bool,
 ) -> Result<Outcome, CliError> {
     let body: String = target.blocks.iter().map(|b| b.body).collect();
     let mut outcome = Outcome::default();
@@ -327,8 +337,9 @@ fn separate(
             } else if recorded.is_some() {
                 format!("holds another version; run `blindhunk install update{flags}`")
             } else {
+                let then = then_install(flags, off);
                 format!(
-                    "holds another version, which no journal row of this scope records; move it aside, then run `blindhunk install{flags}`"
+                    "holds another version, which no journal row of this scope records; move it aside{then}"
                 )
             });
         }
@@ -349,12 +360,18 @@ pub(super) fn holds_body(bytes: &[u8], region: &block::Region, body: &str) -> bo
     std::str::from_utf8(&bytes[region.body.clone()]).is_ok_and(|held| held.lines().eq(body.lines()))
 }
 
+fn joined(notes: impl Iterator<Item = String>) -> Option<String> {
+    let notes: Vec<String> = notes.collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
 /// The missing blocks of one file, or why it is kept.
 fn managed(
     written: &Written,
     flags: &str,
     at: &Guarded,
     owners: &[(&AdapterEntry, &Target)],
+    off: &[&str],
     current: Option<&(Vec<u8>, String)>,
 ) -> Result<Outcome, CliError> {
     let mut bytes = current.map(|(bytes, _)| bytes.clone()).unwrap_or_default();
@@ -365,8 +382,11 @@ fn managed(
     let mut unrecorded = false;
     let mut elsewhere = Vec::new();
     for &(entry, target) in owners {
+        let then = then_install(flags, off.contains(&entry.id));
         for body in target.blocks {
             match block::locate(&bytes, target.format, entry.id, body.id) {
+                // Nothing of a switched-off host is inserted.
+                Located::Absent if off.contains(&entry.id) => {}
                 Located::Absent => missing.push((entry, target.format, body)),
                 // The version is what the marker says; line ends are the user's business.
                 Located::Present(found) => {
@@ -388,7 +408,7 @@ fn managed(
                                 None if !ours => {
                                     by_hand = true;
                                     format!(
-                                        "no journal row records {block}, and its body is not the one that install writes; remove it by hand with both marker lines, then run `blindhunk install{flags}`"
+                                        "no journal row records {block}, and its body is not the one that install writes; remove it by hand with both marker lines{then}"
                                     )
                                 }
                                 None => {
@@ -399,9 +419,15 @@ fn managed(
                                 Some(_) => continue,
                             }
                         }
-                        Ordering::Greater => format!(
-                            "{block} is version {version}, written by a newer blindhunk; upgrade blindhunk"
-                        ),
+                        Ordering::Greater => match written.recorded(at, entry) {
+                            Some(newer) if newer >= version => format!(
+                                "{block} is version {version}, written by a newer blindhunk; upgrade blindhunk"
+                            ),
+                            // Only the marker says so.
+                            _ => format!(
+                                "{block} is marked version {version}, which this build does not know; upgrade blindhunk"
+                            ),
+                        },
                         Ordering::Less => match written.recorded(at, entry) {
                             Some(newer) if newer > entry.version => format!(
                                 "{block} is recorded as version {newer}, written by a newer blindhunk; upgrade blindhunk"
@@ -412,7 +438,7 @@ fn managed(
                             _ => {
                                 by_hand = true;
                                 format!(
-                                    "{block} is of an older version, which no journal row of this scope records; remove it by hand with both marker lines, then run `blindhunk install{flags}`"
+                                    "{block} is of an older version, which no journal row of this scope records; remove it by hand with both marker lines{then}"
                                 )
                             }
                         },
@@ -440,6 +466,28 @@ fn managed(
     if outcome.note.is_none() && !elsewhere.is_empty() {
         outcome.note = Some(elsewhere.join("; "));
     }
+    // A block that its adapter does not write here is only named; a recorded one is for the
+    // commands that act on the journal.
+    let strays = block::markers(&bytes, owners[0].1.format).unwrap_or_default();
+    let strays = strays.iter().filter_map(|region| {
+        let marker = &region.marker;
+        let (entry, _) = owners.iter().find(|(e, _)| e.id == marker.adapter)?;
+        let writes = |t: &Target| t.blocks.iter().any(|b| b.id == marker.block);
+        let written_here = owners.iter().any(|(e, t)| e.id == entry.id && writes(t));
+        if written_here || written.block(at, entry, &marker.block).is_some() {
+            return None;
+        }
+        let id = shown(&marker.adapter);
+        let name = shown(&format!("{}:{}", marker.adapter, marker.block));
+        let upgrade = match marker.version > entry.version {
+            true => "upgrade blindhunk, or ",
+            false => "",
+        };
+        Some(format!(
+            "`{id}` does not write block `{name}` into this file; {upgrade}remove it by hand with both marker lines"
+        ))
+    });
+    outcome.note = joined(outcome.note.take().into_iter().chain(strays));
     if stays {
         return Ok(outcome);
     }
@@ -462,7 +510,8 @@ fn managed(
     Ok(outcome)
 }
 
-/// What is said of a host with every capability switched off: `install` writes nothing of it.
+/// What is said of a host with every capability switched off, beside what is said of the file:
+/// `install` writes nothing of it, and `uninstall` is named only for what it removes.
 fn left_out(
     written: &Written,
     scope: Scope,
@@ -472,22 +521,28 @@ fn left_out(
     cause: &str,
 ) -> String {
     let mut note = format!("{cause}, so `install` writes nothing of `{}`", entry.id);
-    if written.recorded(at, entry).is_some() {
+    // Of each recorded block that the file holds, whether it stands as recorded.
+    let intact: Vec<bool> = current.map_or_else(Vec::new, |(bytes, _)| {
+        if target.strategy == Strategy::SeparateFile {
+            let recorded = written.block(at, entry, "");
+            return recorded.map(|whole| whole == bytes).into_iter().collect();
+        }
+        let blocks = target.blocks.iter().filter_map(|body| {
+            let region = written.block(at, entry, body.id)?;
+            match block::locate(bytes, target.format, entry.id, body.id) {
+                Located::Present(found) => Some(found.ends(bytes, region)),
+                Located::Absent => None,
+                Located::Unverified(_) => Some(false),
+            }
+        });
+        blocks.collect()
+    });
+    if !intact.is_empty() && intact.iter().all(|&intact| intact) {
         let flags = run_flags([entry.id], scope);
         let _ = write!(
             note,
             "; what is installed stays, and `blindhunk install uninstall{flags}` removes it"
         );
-    } else if target.strategy == Strategy::ManagedBlock
-        && let Some((bytes, _)) = current
-    {
-        for body in target.blocks {
-            let found = block::locate(bytes, target.format, entry.id, body.id);
-            if let Located::Present(_) = found {
-                let name = format!("{}:{}", entry.id, body.id);
-                let _ = write!(note, "; {}", installed_elsewhere(&name));
-            }
-        }
     }
     note
 }
@@ -518,34 +573,35 @@ fn targets(
     let (mode, dir_mode) = scope.modes();
     let mut actions = Vec::new();
     let mut changes = Vec::new();
-    for (rel, mut owners) in files {
+    for (rel, owners) in files {
         let at = guard_target(root, rel)?;
         let current = match at.found {
             Some(_) => Some(read(&at)?),
             None => None,
         };
-        let whole = owners[0].1.strategy == Strategy::SeparateFile;
-        let mut off = Vec::new();
-        owners.retain(|&owner| {
-            let switched = effective.and_then(|e| switched_off(e, owner.0.capabilities));
-            let Some((cause, _)) = switched else {
-                return true;
-            };
-            let current = current.as_ref();
-            off.push(left_out(written, scope, &at, owner, current, &cause));
-            false
-        });
-        let mut outcome = match owners.first() {
-            None => Outcome::default(),
-            Some(&(entry, target)) if whole => {
-                separate(written, flags, &at, entry, target, current.as_ref())?
-            }
-            Some(_) => managed(written, flags, &at, &owners, current.as_ref())?,
+        let (entry, target) = owners[0];
+        let whole = target.strategy == Strategy::SeparateFile;
+        let off: Vec<_> = owners
+            .iter()
+            .filter_map(|&owner| {
+                let switched = effective.and_then(|e| switched_off(e, owner.0.capabilities));
+                switched.map(|(cause, _)| (owner, cause))
+            })
+            .collect();
+        let ids: Vec<&str> = off.iter().map(|((entry, _), _)| entry.id).collect();
+        let held = current.as_ref();
+        // What the file holds is judged alike for a switched-off host; nothing is added for it.
+        let mut outcome = if !whole {
+            managed(written, flags, &at, &owners, &ids, held)?
+        } else if held.is_none() && !ids.is_empty() {
+            Outcome::default()
+        } else {
+            separate(written, flags, &at, entry, target, held, !ids.is_empty())?
         };
-        if !off.is_empty() {
-            let said = outcome.note.take().into_iter().chain(off);
-            outcome.note = Some(said.collect::<Vec<_>>().join("; "));
-        }
+        let left = off
+            .iter()
+            .map(|(owner, cause)| left_out(written, scope, &at, *owner, held, cause));
+        outcome.note = joined(outcome.note.take().into_iter().chain(left));
         refuse_too_large(&at.path, outcome.bytes.as_deref())?;
         if outcome.bytes.is_some() {
             refuse_unwritable(&at)?;
@@ -1017,8 +1073,8 @@ pub(super) type Files<'a> = dyn Fn(&str) -> Result<Vec<FileRow>, StoreError> + '
 pub(super) fn guard_store(data: &Location, id: &str, scope: Scope) -> Result<(), CliError> {
     let accessible = "make the store directory that holds the path named in the message accessible, then rerun {run}";
     refuse_hidden_store(data, id, scope, accessible)?;
-    let keep = "move the log named in the message aside and keep it, then rerun {run}";
-    let link = "move the link named in the message aside, then rerun {run}";
+    let keep = "move the log named in the message aside and keep it, out of its directory, then rerun {run}";
+    let link = "move the link named in the message aside, out of its directory, then rerun {run}";
     databases(data, id, scope)
         .iter()
         .try_for_each(|db| approval::refuse_leftover(db, keep, accessible, link))
@@ -1089,8 +1145,8 @@ pub(super) fn before_plan<H, C, J>(
         let db = store.setup(session.journal()).map_err(store_error)?;
         session.locked = Some((store, lock));
         let files = |txn: &str| db.files(txn);
-        let read = journaled(&session, db.transactions(), &files)?;
-        (read, approvals(&session)?)
+        let read = journaled(&session, db.transactions(), &files).map_err(named_cure)?;
+        (read, approvals(&session).map_err(named_cure)?)
     } else {
         // The approvals lie in the same database, so they meet its fault first.
         let config = approvals(&session).map_err(named_cure)?;

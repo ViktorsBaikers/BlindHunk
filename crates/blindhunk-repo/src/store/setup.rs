@@ -375,7 +375,8 @@ impl SetupView {
         // Opening an emptied database for writing drops what the log holds, and the repair
         // refuses it too.
         if purge::lost_log(&self.path).unwrap_or(false) {
-            return format!("move `{}-wal` aside and keep it", self.path.display());
+            let log = self.path.display();
+            return format!("move `{log}-wal` aside and keep it, out of this directory");
         }
         let user = self.path.parent().is_some_and(|d| d.ends_with(USER_DIR));
         let scope = if user { " --scope user" } else { "" };

@@ -203,14 +203,31 @@ fn push(out: &mut Entries, path: &Path, dir: bool) -> bool {
     false
 }
 
-/// Whether `name` is the store file `known`: a database with its sidecars and backups, or the lock
-/// file alone.
+/// Whether `name` is the store file `known` exactly as blindhunk or SQLite writes it: a database,
+/// its migration backups and their temporary files (`migrate`), the copies that `cache repair`
+/// moved aside, each also with a sidecar; the lock file alone. What a user moved aside is not one.
 pub(super) fn is_store_name(name: &OsStr, known: &str) -> bool {
+    let Some(rest) = name.as_bytes().strip_prefix(known.as_bytes()) else {
+        return false;
+    };
     if known == LOCK {
-        name == known
-    } else {
-        name.as_bytes().starts_with(known.as_bytes())
+        return rest.is_empty();
     }
+    let rest = [b"-wal".as_slice(), b"-shm", b"-journal"]
+        .iter()
+        .find_map(|&sidecar| rest.strip_suffix(sidecar))
+        .unwrap_or(rest);
+    let number = |n: &[u8]| !n.is_empty() && n.iter().all(u8::is_ascii_digit);
+    if let Some(backup) = rest.strip_prefix(b".bak-v") {
+        let digits = backup.iter().take_while(|b| b.is_ascii_digit()).count();
+        let (version, temp) = backup.split_at(digits);
+        let random = |hex: &[u8]| hex.len() == 16 && hex.iter().all(u8::is_ascii_hexdigit);
+        return number(version)
+            && (temp.is_empty() || temp.strip_prefix(b".tmp-").is_some_and(random));
+    }
+    // `.corrupt-<seconds>`, with `-<n>` where that name was taken.
+    let moved = |stamp: &[u8]| stamp.split(|&b| b == b'-').all(number);
+    rest.is_empty() || known == "cache.sqlite" && rest.strip_prefix(b".corrupt-").is_some_and(moved)
 }
 
 /// The regular files of `dir` that are one of the store files `known`.
@@ -222,7 +239,15 @@ fn push_named(out: &mut Entries, dir: &Path, known: &[&str]) {
     };
     for entry in all {
         let name = entry.file_name();
-        if known.iter().any(|k| is_store_name(&name, k)) {
+        // Wider than what `purge` deletes: a copy that a user made there holds the same data.
+        let of = |&k: &&str| {
+            if k == LOCK {
+                name == k
+            } else {
+                name.as_bytes().starts_with(k.as_bytes())
+            }
+        };
+        if known.iter().any(of) {
             push(out, &entry.path(), false);
         }
     }

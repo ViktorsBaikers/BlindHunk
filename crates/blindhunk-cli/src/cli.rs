@@ -1059,7 +1059,7 @@ impl OutputOpts {
 #[derive(Args, Debug)]
 #[command(after_help = DOCTOR_AFTER_HELP)]
 pub struct DoctorArgs {
-    /// Preview the safe local fixes, or only the fix ID (`prepare-python`, `prepare-typescript`)
+    /// Preview the safe local fixes, or only the fix ID (`prepare-python`, `prepare-typescript` or one that `--fix` lists)
     #[arg(long, value_name = "ID", num_args = 0..=1)]
     pub fix: Option<Option<String>>,
     /// Apply what --fix previews

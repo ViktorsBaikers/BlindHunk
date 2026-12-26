@@ -25,7 +25,7 @@ use crate::setup::approval;
 use crate::setup::block::{self, Region, shown};
 use crate::setup::config::{Effective, switched_off};
 use crate::setup::guard::{Guarded, Refusal, denied};
-use crate::setup::install::{self, holds_body, installed_elsewhere};
+use crate::setup::install::{self, holds_body, installed_elsewhere, run_flags};
 use crate::setup::journal::{Net, repair_command, repair_flag, replay, root_of, same_file};
 use crate::setup::parse::{check_would_be, json_without_duplicates};
 use crate::setup::paths::{self, RepoRoot};
@@ -1091,15 +1091,41 @@ impl<'a> Adapters<'a> {
                 };
                 // `update` acts on what is recorded, whatever is switched off.
                 let off = self.entry(id).and_then(|entry| self.off(entry));
-                let off = off.filter(|_| finding.does != Does::Update);
-                if let Some((cause, _)) = &off {
+                let mut off = off.filter(|_| finding.does != Does::Update);
+                // What goes by hand goes without the host: `install` writes nothing of it.
+                let by_hand = off.is_some() && finding.does == Does::ThenInstall;
+                let missing = finding.item.status == Status::Missing;
+                // The key is the cause of what is missing only.
+                if let Some((cause, _)) = off.as_ref().filter(|_| missing || !by_hand) {
                     let detail = finding.item.detail.take().unwrap_or_default();
                     finding.item.detail = Some(format!("{detail}; {cause}"));
+                }
+                let mut keep_off = String::new();
+                if by_hand {
+                    let then = format!(", then run {}", install_command(id, scope));
+                    if let Some(remedy) = &mut finding.item.remedy {
+                        *remedy = remedy.replace(&then, ", then rerun blindhunk doctor");
+                    }
+                    finding.does = Does::Change;
+                    off = None;
+                } else if off.is_some()
+                    && missing
+                    && journal.net.installed.iter().any(|row| {
+                        row.adapter == *id
+                            && (finding.block.is_empty() || row.block == finding.block)
+                            && finding.item.path == Some(shown_path(Path::new(&row.path)))
+                    })
+                {
+                    // A recorded block that is gone also leads out with the host kept off.
+                    let flags = run_flags([id.as_str()], scope);
+                    keep_off = format!(
+                        ", or, to keep it off, run `blindhunk install repair{flags} --yes`, then `blindhunk install uninstall{flags} --yes`"
+                    );
                 }
                 let layer = blocked.map(|layer| format!("fix the item `{layer}`"));
                 let first = layer.or_else(|| off.map(|(_, set)| set));
                 if let (Some(first), Some(remedy)) = (first, &mut finding.item.remedy) {
-                    *remedy = format!("{first} first, then {run}{remedy}");
+                    *remedy = format!("{first} first, then {run}{remedy}{keep_off}");
                 }
             }
         }

@@ -178,11 +178,16 @@ schema_version = 1
 max_iterations = 1
 ```
 
+Your own settings are in `config.toml`, in the same form: `$BLINDHUNK_HOME/config/config.toml`, else
+`$XDG_CONFIG_HOME/blindhunk/config.toml` or `~/.config/blindhunk/config.toml`; on macOS
+`~/Library/Application Support/blindhunk/config/config.toml`.
+
 **Scope.** `--scope project`, the default, writes only below the repository root; `--scope user` writes only below
 `HOME`, and only this flag selects it: nothing in a repository can. The one released adapter is `agents-md`, a managed
 block in the project's `AGENTS.md`, and it has the project scope only, so no released adapter installs with
 `--scope user`. A host whose capabilities are all switched off in `[integration]` (`skills = false` for `agents-md`)
-gets no block: `install` and `doctor` name the key, and `install uninstall` removes what is already there.
+gets no block: `install` names the key, `doctor` names it when the block is missing, and `install uninstall` removes
+what the install journal of this checkout records.
 `claude-code`, `codex`, `pi`, `omp` and `opencode` are refused as `adapter_unsupported`. `update`,
 `rollback`, `repair` and `uninstall` act on one scope at a time, on the adapters installed there or on those of
 `--host`; repeat them with `--scope user` for the user scope.

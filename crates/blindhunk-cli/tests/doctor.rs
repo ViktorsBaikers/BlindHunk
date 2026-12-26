@@ -1146,8 +1146,7 @@ fn the_command_in_the_remedy_heals_the_history() {
         );
         assert_eq!(store_item(&report)["reason"], reason, "{how}");
         assert!(
-            // A watchdog against a hang, not a measure: load alone must not reach it.
-            start.elapsed().as_secs() < 60,
+            start.elapsed().as_secs() < 8,
             "{how}: {:?}",
             start.elapsed()
         );
@@ -3211,4 +3210,24 @@ fn the_steps_keep_the_policy_of_the_run() {
         now.contains("next step: blindhunk install --policy=p.toml\n"),
         "{now}"
     );
+}
+
+#[test]
+fn a_doctor_that_cannot_write_its_report_repeats_the_policy() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let policy = env.root.path().join("p.toml");
+    fs::write(&policy, "schema_version = 1\n").unwrap();
+    let flag = format!("--policy={}", policy.display());
+    let mut cmd = command(&env, &repo, &["doctor", &flag, "--json"]);
+    cmd.stdout(fs::File::create("/dev/full").unwrap());
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains(&format!("blindhunk doctor {flag}")), "{said}");
+
+    let out = run(&env, &repo, &["doctor", "--fix", &flag]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let header = format!("fixes (`blindhunk doctor {flag}` reports what else is open):");
+    assert!(said.starts_with(&header), "{said}");
 }

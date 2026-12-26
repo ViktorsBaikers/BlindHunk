@@ -96,7 +96,7 @@ fn examine(db: &Path) -> Option<Leftover> {
         _ => holds.then(|| {
             let log = log.display();
             let why = format!(
-                "{log} is left beside a missing or empty database; move it aside and keep it"
+                "{log} is left beside a missing or empty database; move it aside and keep it, out of this directory"
             );
             Leftover::Lost(why)
         }),
@@ -303,9 +303,9 @@ fn record(id: &str, digest: &str, data: &Location) -> Result<(), CliError> {
     let db = data.data.join("roots").join(id).join("setup.sqlite");
     refuse_leftover(
         &db,
-        "move the log named in the message aside and keep it, then rerun `blindhunk config approve`",
+        "move the log named in the message aside and keep it, out of its directory, then rerun `blindhunk config approve`",
         "make the store directory that holds the path named in the message accessible, then rerun `blindhunk config approve`",
-        "move the link named in the message aside, then rerun `blindhunk config approve`",
+        "move the link named in the message aside, out of its directory, then rerun `blindhunk config approve`",
     )?;
     Store::open(data)
         .and_then(|store| store.setup(SetupScope::Project(id)))

@@ -218,20 +218,29 @@ impl<'a> Plans<'a> {
                     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
                 };
                 let missing = |path: &Path| path.symlink_metadata().is_err_and(absent);
-                // A file that the transaction creates says nothing by being absent.
+                // A file that the transaction creates or deletes says nothing by being absent, and
+                // a link in the place of the root keeps the transaction pending (DEC-058 (1)).
                 let emptied = || {
                     let files = || rows.iter().filter(|r| is_block(r));
-                    files().any(|r| r.pre_digest.is_some())
+                    let deletes = |r: &FileRow| r.pre_digest.is_some() && r.post_digest.is_none();
+                    !at.is_symlink()
+                        && files().any(|r| r.pre_digest.is_some())
+                        && !files().any(deletes)
                         && files().all(|r| {
                             let temp = r.temp.as_deref().map(|temp| at.join(temp));
                             missing(Path::new(&r.path)) && temp.is_none_or(|temp| missing(&temp))
                         })
                 };
+                let user = self.session.scope == Scope::User;
                 // Why, in the note and for each file of the doctor preview.
                 let gone = if at == base {
                     None
                 } else if missing(&at) {
-                    Some(("which is not there any more", "is gone with its worktree"))
+                    let why = match user {
+                        true => "is gone with its home directory",
+                        false => "is gone with its worktree",
+                    };
+                    Some(("which is not there any more", why))
                 } else if self.session.scope == Scope::Project && replaced(&at, &self.session.id)? {
                     Some((
                         "where another directory stands now",
@@ -239,10 +248,16 @@ impl<'a> Plans<'a> {
                     ))
                 } else if emptied() {
                     // Another worktree may have taken the path (DEC-059 (8)).
-                    Some((
-                        "where none of them is there any more, so the worktree may have moved",
-                        "is missing, as its worktree may have moved,",
-                    ))
+                    Some(match user {
+                        true => (
+                            "where none of them is there any more, so the home directory may have moved",
+                            "is missing, as its home directory may have moved,",
+                        ),
+                        false => (
+                            "where none of them is there any more, so the worktree may have moved",
+                            "is missing, as its worktree may have moved,",
+                        ),
+                    })
                 } else {
                     None
                 };
@@ -333,7 +348,10 @@ impl<'a> Plans<'a> {
                 listed.intended_digest = change.bytes.as_deref().map(file_digest);
                 listed.action = match (&change.bytes, &change.before) {
                     (None, _) => Action::Delete,
-                    (_, None) => Action::Create,
+                    (_, None) => {
+                        listed.note = Some(RECORDED_HERE.to_owned());
+                        Action::Create
+                    }
                     _ if listed.separate => Action::SeparateFile,
                     _ => Action::ReplaceBlock,
                 };
@@ -465,12 +483,13 @@ impl<'a> Plans<'a> {
     }
 }
 
+const RECORDED_HERE: &str = "an install at this path recorded it";
+
 /// The note on a file that gets again what a row records: the path may hold another repository by
 /// now (DEC-059 (7)).
 fn recorded_here(file: &mut File) {
-    let note = "an install at this path recorded it";
-    if !file.notes.iter().any(|held| held == note) {
-        file.notes.push(note.to_owned());
+    if !file.notes.iter().any(|held| held == RECORDED_HERE) {
+        file.notes.push(RECORDED_HERE.to_owned());
     }
 }
 

@@ -174,7 +174,7 @@ fn purge_text(r: &PurgeReport) -> String {
     if !lost.is_empty() {
         let _ = writeln!(
             out,
-            "`--yes` deletes nothing while a log lies beside an emptied setup database; move {} aside and keep it",
+            "`--yes` deletes nothing while a log lies beside an emptied setup database; move {} aside and keep it, out of this directory",
             lost.join(" and ")
         );
     }

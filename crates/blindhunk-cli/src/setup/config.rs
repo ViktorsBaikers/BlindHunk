@@ -315,6 +315,7 @@ impl Key {
             path: None,
             digest: None,
             bounded_by: pinned.then_some(Layer::Builtin),
+            held_by: None,
         };
         let mut policy: Option<(Setting, Option<&Path>)> = None;
         for layer in layers {
@@ -356,8 +357,11 @@ impl Key {
                 } else {
                     limit.map(|(_, by, _)| by)
                 },
+                held_by: None,
             };
         }
+        let held = policy.filter(|&(set, _)| set == entry.value);
+        entry.held_by = held.and_then(|(_, file)| file.map(Path::to_owned));
         Ok(entry)
     }
 
@@ -399,6 +403,9 @@ pub struct Entry {
     /// The layer whose value `origin` was not allowed to loosen: `policy` also over a default
     /// that it permits to raise, `builtin` for a safety or single-valued key.
     pub bounded_by: Option<Layer>,
+    /// The policy file that sets this very value, so that no other layer can undo it.
+    #[serde(skip)]
+    pub held_by: Option<PathBuf>,
 }
 
 /// A path that is not UTF-8 must not make a report fail.
@@ -659,7 +666,7 @@ pub fn requested_capabilities(effective: &Effective, adapter: &[Capability]) -> 
 }
 
 /// For an adapter whose capabilities are all switched off: what did so, as a note says it, and
-/// what to set to turn one on. `None` while one is on, and for an adapter that has none.
+/// what to do to turn one on. `None` while one is on, and for an adapter that has none.
 pub(super) fn switched_off(
     effective: &Effective,
     adapter: &[Capability],
@@ -668,6 +675,7 @@ pub(super) fn switched_off(
         return None;
     }
     let (mut causes, mut cures) = (Vec::new(), Vec::new());
+    let (mut held, mut policy) = (Vec::new(), String::new());
     for &capability in adapter {
         let (key, off, on) = switch(capability);
         let entry = effective.get(key)?;
@@ -676,7 +684,21 @@ pub(super) fn switched_off(
         let file = cell(&file.display().to_string());
         let layer = entry.origin.as_str();
         causes.push(format!("`{key}` is `{off}` in the {layer} layer ({file})"));
-        cures.push(format!("`{key}` to `{on}` in {file}"));
+        match &entry.held_by {
+            Some(path) => {
+                held.push(format!("`{key}`"));
+                policy = cell(&path.display().to_string());
+            }
+            None => cures.push(format!("`{key}` to `{on}` in {file}")),
+        }
     }
-    Some((causes.join(" and "), format!("set {}", cures.join(" or "))))
+    // A policy is not the reader's to edit: its owner decides.
+    let cure = match cures.is_empty() {
+        true => format!(
+            "have the owner of the policy {policy} allow {}",
+            held.join(" or ")
+        ),
+        false => format!("set {}", cures.join(" or ")),
+    };
+    Some((causes.join(" and "), cure))
 }

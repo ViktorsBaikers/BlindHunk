@@ -211,11 +211,22 @@ pub(super) fn lost_log(db: &Path) -> Result<bool, StoreError> {
     Ok(held_log(db)? && lstat(db)?.is_some_and(|m| m.is_file() && m.len() == 0))
 }
 
-/// Whether a `-wal` that holds something lies beside `db`.
-fn held_log(db: &Path) -> Result<bool, StoreError> {
+fn log_of(db: &Path) -> PathBuf {
     let mut log = db.as_os_str().to_owned();
     log.push("-wal");
-    Ok(lstat(Path::new(&log))?.is_some_and(|m| m.len() > 0))
+    log.into()
+}
+
+/// Whether a `-wal` that holds something lies beside `db`.
+fn held_log(db: &Path) -> Result<bool, StoreError> {
+    Ok(lstat(&log_of(db))?.is_some_and(|m| m.len() > 0))
+}
+
+/// Whether a `-wal` lies beside the database `db` that cannot be opened with it, so `apply` refuses.
+fn unfit_log(db: &Path) -> bool {
+    let log = log_of(db);
+    is_file(db).unwrap_or(false)
+        && lstat(&log).is_ok_and(|m| m.is_some_and(|m| !m.is_file() || denied(&log)))
 }
 
 /// The preview's entry for one scope, read without changing anything.
@@ -412,8 +423,10 @@ pub fn plan(location: &Location, scope: PurgeScope) -> Result<PurgePlan, RootErr
         store_dirs,
         dirs,
     };
-    let may_not =
-        scope_dirs(&plan).any(|(dir, names)| names.iter().any(|name| denied(&dir.join(name))));
+    let may_not = scope_dirs(&plan).any(|(dir, names)| {
+        let mut files = names.iter().map(|name| dir.join(name));
+        files.any(|file| denied(&file) || unfit_log(&file))
+    });
     plan.denied = may_not;
     Ok(plan)
 }
@@ -439,9 +452,7 @@ fn lock(db: &Path) -> Result<Option<Connection>, StoreError> {
         conn.busy_timeout(StoreOptions::default().busy_timeout)?;
         // A refused purge leaves every byte: closing must not move a `-wal` that holds writes into
         // the database. An empty one, which this or the preview's open made, still goes.
-        let mut wal = db.as_os_str().to_owned();
-        wal.push("-wal");
-        if std::fs::symlink_metadata(wal).is_ok_and(|m| m.len() > 0) {
+        if std::fs::symlink_metadata(log_of(db)).is_ok_and(|m| m.len() > 0) {
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         }
         conn.execute_batch("BEGIN EXCLUSIVE")?;
@@ -558,7 +569,7 @@ fn lock_databases(
     // `install repair` refuses such a database too, so this comes first.
     if !lost.is_empty() {
         return Err(StoreError::Store(format!(
-            "refusing to purge: a log beside an emptied setup database, which may hold a pending install, lies in {}; move the `-wal` beside it aside and keep it, then rerun; nothing was deleted",
+            "refusing to purge: a log beside an emptied setup database, which may hold a pending install, lies in {}; move the `-wal` beside it aside and keep it, out of this directory, then rerun; nothing was deleted",
             lost.join(" and ")
         )));
     }
@@ -1392,5 +1403,46 @@ mod tests {
         .unwrap();
         assert!(lock(&alias.join("link.sqlite")).is_err());
         assert!(open_readonly(&alias.join("link.sqlite")).unwrap().is_none());
+    }
+
+    #[test]
+    fn purge_deletes_only_the_names_that_blindhunk_and_sqlite_write() {
+        let w = world();
+        drop(w.store.setup(SetupScope::Project(ROOT)).unwrap());
+        drop(w.store.cache_db(ROOT, "app", &w.at.data).unwrap());
+        let (data, cache) = (w.root(ROOT), w.at.cache.join("roots").join(ROOT));
+        let tmp = format!("history.sqlite.bak-v1.tmp-{}", "0a".repeat(8));
+        let ours = [
+            data.join("setup.sqlite-journal"),
+            data.join("history.sqlite.bak-v12"),
+            data.join(&tmp),
+            data.join(format!("{tmp}-journal")),
+            cache.join("cache.sqlite.bak-v1"),
+            cache.join("cache.sqlite.corrupt-1700000000"),
+            cache.join("cache.sqlite.corrupt-1700000000-2-wal"),
+        ];
+        let theirs = [
+            data.join("setup.sqlite.old"),
+            data.join("setup.sqlite.old-wal"),
+            data.join("setup.sqlite-wal.kept"),
+            data.join("setup.sqlite-wal-wal"),
+            data.join("history.sqlite.bak-v1.kept"),
+            data.join("history.sqlite.bak-v"),
+            data.join("history.sqlite.bak-v1.tmp-0a"),
+            data.join("history.sqlite.corrupt-1700000000"),
+            cache.join("cache.sqlite.corrupt-old"),
+        ];
+        for file in ours.iter().chain(&theirs) {
+            std::fs::write(file, "old").unwrap();
+        }
+        let done = apply(&plan(&w.at, PurgeScope::All).unwrap()).unwrap();
+        assert_eq!(done.remaining_roots, [ROOT]);
+        for file in &ours {
+            assert!(!file.exists(), "{}", file.display());
+        }
+        for file in &theirs {
+            assert!(file.exists(), "{}", file.display());
+        }
+        assert!(!data.join("setup.sqlite").exists());
     }
 }
