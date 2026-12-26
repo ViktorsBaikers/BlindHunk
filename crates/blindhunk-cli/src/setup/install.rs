@@ -686,13 +686,13 @@ pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Resu
 /// The effective configuration and what the repository file counts for. An approval that cannot
 /// be read and an invalid file refuse the command (DEC-046).
 pub(super) fn configured(
-    args: &InstallArgs,
+    policy: Option<&Path>,
     session: &Session,
 ) -> Result<(Effective, &'static str), CliError> {
     let (root, data, id) = (&session.root, &session.data, &session.id);
     let fix = FIX_FILE;
-    let (effective, state) = approval::effective_for(root, args.policy.as_deref())
-        .map_err(|e| approval::config_failed(e, fix))?;
+    let (effective, state) =
+        approval::effective_for(root, policy).map_err(|e| approval::config_failed(e, fix))?;
     let state = match state {
         RepoState::Absent => "absent",
         RepoState::Applied { .. } => "applied",
@@ -1198,7 +1198,7 @@ fn install(args: &InstallArgs, out: &mut dyn Write, err: &mut dyn Write) -> Resu
     let (session, hosts, (effective, repo_config), written) = before_plan(
         args,
         |scope| select(&all, &args.host, scope),
-        |session| configured(args, session),
+        |session| configured(args.policy.as_deref(), session),
         |session, transactions, files| {
             let (scope, base) = (session.scope, &session.base.path);
             let locked = session.locked.is_some();

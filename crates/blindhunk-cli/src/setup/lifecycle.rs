@@ -16,7 +16,7 @@ use blindhunk_repo::store::setup::{FileRow, Txn, TxnKind, TxnState};
 use blindhunk_repo::walk;
 
 use super::block::{self, Located, shown};
-use super::config::{Effective, requested_capabilities};
+use super::config::{Effective, requested_capabilities, switched_off};
 use super::guard::{
     Guarded, ScopeRoot, guard_unpublished, io_failed, refuse_too_large, refuse_unwritable,
     scope_guard,
@@ -300,6 +300,8 @@ struct Plans<'a> {
     trusts: bool,
     /// The hosts of which `rollback` kept a file.
     held: Vec<&'a str>,
+    /// What a hint asks which hosts are switched off; `None` while it is not read.
+    effective: Option<&'a Effective>,
 }
 
 impl<'a> Plans<'a> {
@@ -327,6 +329,7 @@ impl<'a> Plans<'a> {
             stuck: Vec::new(),
             trusts: false,
             held: Vec::new(),
+            effective: None,
         }
     }
 
@@ -381,11 +384,55 @@ impl<'a> Plans<'a> {
         self.journal.other.iter().find(|r| same_block(r, row))
     }
 
+    /// `hosts` without the ones that the configuration switches off; when that leaves none, why
+    /// `install` with `flags` writes nothing and what to set.
+    fn switched_on<'h>(
+        &self,
+        hosts: &[&'h AdapterEntry],
+        flags: &str,
+    ) -> Result<Vec<&'h AdapterEntry>, String> {
+        let mut on = Vec::new();
+        let (mut causes, mut cures) = (Vec::new(), Vec::new());
+        for &host in hosts {
+            let off = self
+                .effective
+                .and_then(|e| switched_off(e, host.capabilities));
+            match off {
+                None => on.push(host),
+                Some((cause, cure)) if !causes.contains(&cause) => {
+                    causes.push(cause);
+                    cures.push(cure);
+                }
+                Some(_) => {}
+            }
+        }
+        if !on.is_empty() || causes.is_empty() {
+            return Ok(on);
+        }
+        Err(format!(
+            "{}, so `blindhunk install{flags}` writes nothing; {} to turn it on",
+            causes.join(" and "),
+            cures.join(" or ")
+        ))
+    }
+
+    /// Ends a promise that `install` writes; unread, the configuration may switch a host off.
+    fn unless_off(&self) -> &'static str {
+        match self.effective {
+            Some(_) => "",
+            None => " unless the configuration switches it off",
+        }
+    }
+
     /// What names the way to install, with what nothing is installed without.
     fn install_hint(&self) -> String {
         if self.named.is_none() && select(self.all, &[], self.session.scope).is_err() {
-            return "no host installs at --scope user here; `blindhunk install` installs it into a repository"
-                .to_owned();
+            let project = select(self.all, &[], Scope::Project).unwrap_or_default();
+            let way = self.switched_on(&project, "").err().unwrap_or_else(|| {
+                let unless = self.unless_off();
+                format!("`blindhunk install` installs it into a repository{unless}")
+            });
+            return format!("no host installs at --scope user here; {way}");
         }
         let default = select(self.all, &[], self.session.scope).unwrap_or_default();
         self.install_way(self.named.unwrap_or(&default), &self.flags)
@@ -394,8 +441,11 @@ impl<'a> Plans<'a> {
     /// What names the way to install `hosts` with `flags`: `install` writes nothing where their
     /// blocks are there already.
     fn install_way(&self, hosts: &[&AdapterEntry], flags: &str) -> String {
-        if would_write(&self.session.base, hosts, self.session.scope) {
-            return format!("`blindhunk install{flags}` installs it");
+        let on = self.switched_on(hosts, flags);
+        let writable = on.as_deref().unwrap_or_default();
+        if would_write(&self.session.base, writable, self.session.scope) {
+            let unless = self.unless_off();
+            return format!("`blindhunk install{flags}` installs it{unless}");
         }
         let recorded = hosts.iter().map(|e| e.id);
         let theirs: Vec<&str> = recorded
@@ -415,9 +465,12 @@ impl<'a> Plans<'a> {
                 other.as_str()
             );
         }
-        format!(
-            "its files hold it already, with no journal row: remove its blocks and files by hand, then `blindhunk install{flags}` records what it writes"
-        )
+        on.err().unwrap_or_else(|| {
+            let unless = self.unless_off();
+            format!(
+                "its files hold it already, with no journal row: remove its blocks and files by hand, then `blindhunk install{flags}` records what it writes{unless}"
+            )
+        })
     }
 
     /// Says for each named host that has nothing here that it is not installed.
@@ -1067,13 +1120,23 @@ impl<'a> Plans<'a> {
             .collect()
     }
 
-    /// The remedy where nothing can be rolled back: it names a command only when that one writes
-    /// a file, which `rollback` can then revert.
-    fn way_to_a_change(&self) -> &'static str {
+    /// The remedy where nothing can be rolled back, and what the message then adds: it names a
+    /// command only when that one writes a file, which `rollback` can then revert.
+    fn way_to_a_change(&self) -> (&'static str, Option<String>) {
         let default = select(self.all, &[], self.session.scope).unwrap_or_default();
         let hosts = self.named.unwrap_or(&default);
-        if would_write(&self.session.base, hosts, self.session.scope) {
-            return "nothing to roll back: the latest change was a rollback or an uninstall; run `blindhunk install{flags}` first, then {run}";
+        let on = self.switched_on(hosts, "");
+        let writable = on.as_deref().unwrap_or_default();
+        if would_write(&self.session.base, writable, self.session.scope) {
+            let remedy = match self.effective {
+                Some(_) => {
+                    "nothing to roll back: the latest change was a rollback or an uninstall; run `blindhunk install{flags}` first, then {run}"
+                }
+                None => {
+                    "nothing to roll back: the latest change was a rollback or an uninstall; run `blindhunk install{flags}` first where the configuration leaves the host on, then {run}"
+                }
+            };
+            return (remedy, None);
         }
         let mut probe = Plans::new(
             self.session,
@@ -1083,9 +1146,21 @@ impl<'a> Plans<'a> {
             self.named,
         );
         if probe.update().is_ok() && !probe.changes.is_empty() {
-            return "nothing to roll back: the latest change was a rollback or an uninstall; run `blindhunk install update{flags}` first, then {run}";
+            return (
+                "nothing to roll back: the latest change was a rollback or an uninstall; run `blindhunk install update{flags}` first, then {run}",
+                None,
+            );
         }
-        "nothing to roll back: the latest change was a rollback or an uninstall, and there is nothing to install or update here"
+        match on {
+            Err(off) if would_write(&self.session.base, hosts, self.session.scope) => (
+                "nothing to roll back: the latest change was a rollback or an uninstall; turn on what the message names, run `blindhunk install{flags}`, then {run}",
+                Some(off),
+            ),
+            _ => (
+                "nothing to roll back: the latest change was a rollback or an uninstall, and there is nothing to install or update here",
+                None,
+            ),
+        }
     }
 
     /// The refusal of a `rollback` whose latest change is `latest`, with the hosts that `--host`
@@ -1104,7 +1179,11 @@ impl<'a> Plans<'a> {
         );
         let others = self.still_rolls_back();
         if others.is_empty() {
-            error.remedy = Some(self.way_to_a_change());
+            let (remedy, off) = self.way_to_a_change();
+            error.remedy = Some(remedy);
+            if let Some(off) = off {
+                let _ = write!(error.message, "; {off}");
+            }
         } else {
             error
                 .message
@@ -1426,12 +1505,18 @@ fn run(
         // Only `update` adds anything, so only it reads the configuration (DEC-055).
         |session| {
             (action == InstallAction::Update)
-                .then(|| configured(args, session))
+                .then(|| configured(args.policy.as_deref(), session))
                 .transpose()
         },
         |session, transactions, files| read_journal(action, session, transactions, files),
     )?;
+    // The others read it for their hints alone, so there a failure to read it is none of theirs.
+    let hinted = match config {
+        Some(_) => None,
+        None => configured(None, &session).ok(),
+    };
     let mut plans = Plans::new(&session, action, &all, &journal, named.as_deref());
+    plans.effective = config.as_ref().or(hinted.as_ref()).map(|(e, _)| e);
     plans.unknown_rows();
     let mut rollback_of = None;
     let mut pending = Vec::new();
@@ -1471,7 +1556,7 @@ fn run(
         changes: std::mem::take(&mut plans.changes),
     };
     let root = cell(&session.base.path.display().to_string());
-    let repo_config = config.map_or("not read", |(_, state)| state);
+    let repo_config = config.as_ref().map_or("not read", |&(_, state)| state);
     let default_hosts = args.host.is_empty();
     let before = Report {
         root: root.clone(),

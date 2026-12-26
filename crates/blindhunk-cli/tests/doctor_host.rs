@@ -3416,6 +3416,17 @@ fn a_host_directory_with_its_own_repository_is_part_of_this_checkout() {
         );
         let next = format!("next step: blindhunk install repair{flag}");
         assert_eq!(text(&env, &repo).1, next);
+        let policy = env.root.path().join("policy.toml");
+        write(&policy, "schema_version = 1\n");
+        let mut cmd = command(&env, &repo, &["doctor", "--json", "--policy"]);
+        let now = parse(&cmd.arg(&policy).output().unwrap());
+        let found = item(&now, "adapters", &format!("fixture-toml{at}"));
+        let under = format!("doctor --policy={} --fix", policy.display());
+        assert_eq!(
+            found["remedy"],
+            repair.replace("doctor --fix", &under),
+            "{now}"
+        );
     }
 }
 

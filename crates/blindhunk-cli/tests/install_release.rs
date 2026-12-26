@@ -125,3 +125,36 @@ fn release_switched_off_host_gets_no_block() {
     );
     assert!(!ok(&["doctor"]).contains("next step: blindhunk install"));
 }
+
+/// DEC-059 (1): for a switched-off host, no other command promises that `install` installs it.
+#[test]
+fn release_hints_name_the_key_that_switches_a_host_off() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    let run = |args: &[&str]| {
+        run(
+            &env,
+            &repo,
+            &[args, &["--host", "agents-md", "--json"]].concat(),
+        )
+    };
+    for args in [
+        &["install", "--yes"][..],
+        &["install", "uninstall", "--yes"],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    }
+    let user = env.blindhunk_home.join("config");
+    fs::create_dir_all(&user).unwrap();
+    let off = "schema_version = 1\n[integration]\nskills = false\n";
+    fs::write(user.join("config.toml"), off).unwrap();
+    let cause = "`integration.skills` is `false` in the user layer";
+    for action in ["update", "uninstall", "rollback"] {
+        let out = run(&["install", action]);
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.contains(cause), "{action}: {said}");
+        assert!(!said.contains("installs it"), "{action}: {said}");
+    }
+}

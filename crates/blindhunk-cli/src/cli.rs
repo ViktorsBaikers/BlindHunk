@@ -481,6 +481,10 @@ impl CliError {
         if self.command == Some("prepare") {
             remedy = crate::prepare::as_called(&remedy);
         }
+        // Of `doctor` the flags are its `--policy` alone, which not every text holds a place for.
+        if self.command == Some("doctor") && !flags.is_empty() {
+            crate::setup::doctor::name_policy(&mut remedy, flags);
+        }
         remedy
     }
 

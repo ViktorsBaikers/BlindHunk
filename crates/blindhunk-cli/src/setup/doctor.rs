@@ -52,6 +52,10 @@ pub fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8, CliError> {
+    run(args, out, err).map_err(|error| of_run(args, error))
+}
+
+fn run(args: &DoctorArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, CliError> {
     let refused = |message| Err(CliError::new(ErrorCode::InvalidArgument, message));
     match &args.fix {
         Some(Some(id)) if id.is_empty() => {
@@ -259,6 +263,7 @@ fn fixing(
     };
     // Each later one is told here; the first one ends the run and gives its code.
     for e in failures {
+        let e = of_run(args, e);
         let e = match e.command {
             Some(_) => e,
             None => e.in_command("doctor"),
@@ -578,6 +583,8 @@ fn assess(ctx: &Ctx) -> Result<(DoctorReport, Option<String>, RepoRoot), CliErro
     let mut next = next_step(&report, found.first, found.installable, &found.remedies);
     if let Some(policy) = &ctx.policy {
         let word = policy_word(policy);
+        // The `policy` item then offers to leave `--policy` out, so no step behind it insists.
+        let gone = !ctx.cwd.join(policy).exists();
         let items = report.domains.iter_mut().flat_map(|d| &mut d.items);
         let fixes = report.fixes.iter_mut().flatten();
         let texts = items.flat_map(|item| [&mut item.remedy, &mut item.detail]);
@@ -585,6 +592,7 @@ fn assess(ctx: &Ctx) -> Result<(DoctorReport, Option<String>, RepoRoot), CliErro
             .chain(fixes.map(|fix| &mut fix.remedy))
             .chain([&mut next])
             .flatten()
+            .filter(|text| !(gone && text.starts_with("fix the item `policy` first")))
         {
             name_policy(text, &word);
         }
@@ -592,24 +600,52 @@ fn assess(ctx: &Ctx) -> Result<(DoctorReport, Option<String>, RepoRoot), CliErro
     Ok((report, next, root))
 }
 
-/// Adds `word`, the `--policy` of this run, to a command of `text` that reads it: without it no
-/// bound applies.
-fn name_policy(text: &mut String, word: &str) {
-    const AGAIN: &str = "rerun blindhunk doctor";
-    if reads_policy(text) {
-        text.push_str(word);
-    } else if text.contains(AGAIN) {
-        *text = text.replace(AGAIN, &format!("{AGAIN}{word}"));
+/// Adds `word`, the `--policy` of this run, to each command of `text` that reads it and is a step
+/// to take: without it no bound applies.
+pub(crate) fn name_policy(text: &mut String, word: &str) {
+    // `install update` is before `install`, which starts it.
+    const READS: [&str; 4] = ["doctor", "init", "install update", "install"];
+    const OTHER: [&str; 3] = [" repair", " rollback", " uninstall"];
+    let mut from = 0;
+    while let Some(found) = text[from..].find("blindhunk ") {
+        let start = from + found;
+        from = start + "blindhunk ".len();
+        let before = text[..start].trim_end_matches('`');
+        // Else the sentence only speaks of the command.
+        let step = before.is_empty()
+            || ["run ", "then ", "or ", "&& "]
+                .iter()
+                .any(|lead| before.ends_with(lead));
+        let rest = &text[from..];
+        let whole = |command: &&&str| {
+            rest.strip_prefix(**command).is_some_and(|after| {
+                !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+            })
+        };
+        let Some(length) = READS.iter().find(whole).map(|command| command.len()) else {
+            continue;
+        };
+        let after = &rest[length..];
+        let flags = after.split(['`', ',', ';', ')']).next().unwrap_or_default();
+        if step
+            && !OTHER.iter().any(|other| after.starts_with(other))
+            && !flags.contains(" --policy")
+            && !flags.contains(" --help")
+        {
+            text.insert_str(from + length, word);
+            from += length + word.len();
+        }
     }
 }
 
-/// Whether `step` is a command that reads `--policy`.
-fn reads_policy(step: &str) -> bool {
-    let flags = |command| {
-        step.strip_prefix(command)
-            .is_some_and(|rest: &str| rest.is_empty() || rest.starts_with(" --"))
-    };
-    step == "blindhunk init" || flags("blindhunk install") || flags("blindhunk install update")
+/// An error of this run, whose remedy then names its `--policy` too.
+fn of_run(args: &DoctorArgs, mut error: CliError) -> CliError {
+    if matches!(error.command, None | Some("doctor"))
+        && let Some(policy) = &args.policy
+    {
+        error.flags = Some(Box::new(policy_word(policy)));
+    }
+    error
 }
 
 /// Whether `step` is one command that a shell runs as printed: what a remedy adds to a command,
@@ -738,6 +774,36 @@ mod tests {
             assert_eq!(refused.code, ErrorCode::InvalidArgument, "{line:?}");
             assert!(refused.message.contains(said), "{}", refused.message);
             assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn every_step_that_reads_the_policy_names_it() {
+        let word = policy_word(Path::new("a b'c.toml"));
+        // `{}` is where the flag goes; a form without it stays as it is.
+        for form in [
+            "blindhunk doctor{} --fix --yes",
+            "blindhunk init{}",
+            "blindhunk install{} --host claude-code --scope user",
+            "blindhunk install update{}",
+            "fix it, then rerun blindhunk doctor{}",
+            "run blindhunk doctor{} in a work tree of this repository",
+            "run `blindhunk init{}` to propose one",
+            "move it aside, then run `blindhunk install{}`, then rerun `blindhunk doctor{} --fix`",
+            "upgrade blindhunk, then run blindhunk install repair (or blindhunk doctor{} --fix --yes)",
+            "`(cd /a && blindhunk install{})`",
+            "blindhunk install repair --scope user",
+            "run `blindhunk config approve`, then `blindhunk install rollback` or `blindhunk install uninstall`",
+            "run `blindhunk cache repair`; then run `blindhunk data purge`",
+            "only if blindhunk doctor still names the path after it",
+            "do what the `store` item of `blindhunk doctor` says",
+            "blindhunk install --host x --policy=other.toml",
+            "blindhunk doctor --fix prepare-python --policy=other.toml --yes",
+            "`blindhunk doctor --help` lists the accepted flags",
+        ] {
+            let mut text = form.replace("{}", "");
+            name_policy(&mut text, &word);
+            assert_eq!(text, form.replace("{}", &word));
         }
     }
 
