@@ -2,9 +2,11 @@
 //!
 //! Only plumbing that never refreshes the index, applies a filter, textconv or external diff, or
 //! runs a hook: no `status`, `diff`, `diff-index`, `diff-files` and no `cat-file --filters`. The
-//! environment is cleared but for `PATH`, the character type, the time zone and where their files
-//! are, global and system config are disabled, fsmonitor is forced off and `core.hooksPath` points
-//! at a private empty directory. Revisions always follow `--end-of-options`.
+//! one porcelain command is `log`, for history statistics, with what could run a program turned off
+//! ([`Git::log_numstat`]). The environment is cleared but for `PATH`, the character type, the time
+//! zone and where their files are, global and system config are disabled, fsmonitor is forced off
+//! and `core.hooksPath` points at a private empty directory. Revisions always follow
+//! `--end-of-options`.
 
 use crate::record::Mode;
 use std::collections::HashSet;
@@ -28,6 +30,8 @@ pub const MAX_LISTING_BYTES: usize = 512 * 1024 * 1024;
 /// Largest blob whose bytes are read (EDGE-006).
 pub const MAX_BLOB_BYTES: u64 = crate::walk::MAX_FILE_BYTES;
 const MAX_STDERR_BYTES: u64 = 64 * 1024;
+/// The `why` of the `Protocol` error for a listing above `MAX_LISTING_BYTES`.
+pub const LISTING_CAP: &str = "listing exceeds 512 MiB";
 
 /// What stands behind a name that gives no commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +129,13 @@ impl fmt::Display for GitError {
 }
 
 impl std::error::Error for GitError {}
+
+impl GitError {
+    /// Whether a listing was larger than `MAX_LISTING_BYTES`.
+    pub fn is_listing_cap(&self) -> bool {
+        matches!(self, Self::Protocol(why) if why == LISTING_CAP)
+    }
+}
 
 /// What is told apart about a `.git` entry that is no work tree's repository; Git's own message
 /// says the rest.
@@ -270,14 +281,18 @@ fn supervise<T: Send>(
     })
 }
 
-fn read_capped(mut stdout: ChildStdout) -> Result<Vec<u8>, GitError> {
+fn read_capped(stdout: ChildStdout) -> Result<Vec<u8>, GitError> {
+    read_up_to(stdout, MAX_LISTING_BYTES)
+}
+
+fn read_up_to(source: impl Read, cap: usize) -> Result<Vec<u8>, GitError> {
     let mut buf = Vec::new();
-    (&mut stdout)
-        .take(MAX_LISTING_BYTES as u64 + 1)
+    source
+        .take(cap as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(GitError::Io)?;
-    if buf.len() > MAX_LISTING_BYTES {
-        return Err(protocol("listing exceeds 512 MiB"));
+    if buf.len() > cap {
+        return Err(protocol(LISTING_CAP));
     }
     Ok(buf)
 }
@@ -298,6 +313,100 @@ fn safe_path(path: &[u8]) -> Result<Vec<u8>, GitError> {
         )));
     }
     Ok(path.to_vec())
+}
+
+/// What stands before the revision of [`Git::log_numstat`]. Repository config cannot make it run a
+/// signature check (`log.showSignature`, so no `gpg.program`; `--no-show-signature`), a textconv or
+/// external diff driver (`--no-textconv`, `--no-ext-diff`) or read a mailmap or notes
+/// (`--no-mailmap`, `--no-notes`), nor break the framing or hide what is read: an order file that
+/// fails the run (`diff.orderFile`), a re-encoded subject or framing (`i18n.logOutputEncoding`), a
+/// root commit without its files (`log.showRoot`), files outside the current directory left out
+/// (`diff.relative`), a submodule bump left out (`diff.ignoreSubmodules`, `.gitmodules`), color
+/// codes (`color.ui`), counts lost above a low `core.bigFileThreshold`.
+/// Counts and renames still follow `diff.algorithm`, `diff.renameLimit` and the `binary` of a
+/// `diff.<driver>` that an attribute names. Only the first parent of a merge is walked and compared.
+const LOG_ARGS: [&str; 26] = [
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "diff.orderFile=/dev/null",
+    "-c",
+    "i18n.logOutputEncoding=UTF-8",
+    "-c",
+    "log.showRoot=true",
+    "-c",
+    "diff.relative=false",
+    "-c",
+    "core.bigFileThreshold=512m",
+    "log",
+    "--first-parent",
+    "--diff-merges=first-parent",
+    "--numstat",
+    "-M",
+    "--no-textconv",
+    "--no-ext-diff",
+    "--no-color",
+    "--no-show-signature",
+    "--no-notes",
+    "--no-mailmap",
+    "--ignore-submodules=none",
+    "-z",
+    "--format=%x01%H%x00%ct%x00%s",
+];
+
+/// The `-z` output of [`LOG_ARGS`]: for each commit `\x01<id>`, the time and the subject, then its
+/// entries `added TAB deleted TAB path`, the first after a newline; a rename has an empty path and
+/// the two names follow. Every field is taken by position, so no subject or name is read as another.
+fn parse_log(out: &[u8]) -> Result<Vec<LogCommit>, GitError> {
+    let mut fields = out.split(|b| *b == 0);
+    let cut = || protocol("log output is cut off");
+    let mut commits: Vec<LogCommit> = Vec::new();
+    while let Some(field) = fields.next() {
+        let field = field.strip_prefix(b"\n").unwrap_or(field);
+        if field.is_empty() {
+            continue;
+        }
+        if let Some(id) = field.strip_prefix(b"\x01") {
+            if id.is_empty() || !id.iter().all(u8::is_ascii_hexdigit) {
+                return Err(protocol("bad commit id in the log"));
+            }
+            commits.push(LogCommit {
+                commit: text(id)?.to_owned(),
+                // A broken committer line gives no date, or one beyond any clock.
+                time: text(fields.next().ok_or_else(cut)?)?.parse().unwrap_or(0),
+                subject: fields.next().ok_or_else(cut)?.to_vec(),
+                files: Vec::new(),
+            });
+            continue;
+        }
+        let bad = || protocol("bad numstat entry");
+        let count = |count: &[u8]| match count {
+            b"-" => Ok(None),
+            count => text(count)?.parse().map(Some).map_err(|_| bad()),
+        };
+        let mut parts = field.splitn(3, |b| *b == b'\t');
+        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(bad());
+        };
+        let (added, deleted) = (count(added)?, count(deleted)?);
+        let (old_path, path) = match path {
+            b"" => {
+                // The output ends in a NUL, so a cut rename leaves an empty name.
+                let mut name = || fields.next().filter(|n| !n.is_empty()).ok_or_else(cut);
+                (Some(name()?.to_vec()), name()?.to_vec())
+            }
+            path => (None, path.to_vec()),
+        };
+        let commit = commits.last_mut().ok_or_else(bad)?;
+        commit.files.push(NumstatEntry {
+            path,
+            old_path,
+            added,
+            deleted,
+        });
+    }
+    Ok(commits)
 }
 
 /// `NUL`-terminated records, the last one included.
@@ -328,6 +437,27 @@ pub struct IndexEntry {
     pub oid: String,
     pub stage: u8,
     pub path: Vec<u8>,
+}
+
+/// One commit of [`Git::log_numstat`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogCommit {
+    pub commit: String,
+    /// Committer date in Unix seconds; 0 when the commit gives none.
+    pub time: i64,
+    /// Untrusted text, not necessarily UTF-8.
+    pub subject: Vec<u8>,
+    pub files: Vec<NumstatEntry>,
+}
+
+/// One `--numstat` line; a binary file has no counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NumstatEntry {
+    pub path: Vec<u8>,
+    /// The name before a rename.
+    pub old_path: Option<Vec<u8>>,
+    pub added: Option<u32>,
+    pub deleted: Option<u32>,
 }
 
 /// Where `check-attr` reads `.gitattributes` from.
@@ -1141,12 +1271,35 @@ impl Git {
         self.ls_files_others(&["--ignored", "--directory"])
     }
 
-    /// Whether each path has `linguist-generated` set, reading attribute files from `source`.
+    /// The first-parent history of `head`, newest first, at most `max` commits, each with the
+    /// `--numstat` of its change against that parent. With `ignore_ws`, changes in white space and
+    /// blank lines count nothing.
+    /// A path is as the commit holds it, `..` or absolute too: only compare it, never open it.
+    pub fn log_numstat(
+        &self,
+        head: &str,
+        max: u32,
+        ignore_ws: bool,
+    ) -> Result<Vec<LogCommit>, GitError> {
+        let count = format!("--max-count={max}");
+        let mut args = LOG_ARGS.to_vec();
+        args.push(&count);
+        if ignore_ws {
+            args.extend(["-w", "--ignore-blank-lines"]);
+        }
+        // The last `--` keeps `head` from being taken for a file of the work tree.
+        args.extend(["--end-of-options", head, "--"]);
+        parse_log(&self.ok(&args, b"")?)
+    }
+
+    /// Whether each path has each of `attrs` set, one row per path in the order of `attrs`,
+    /// reading attribute files from `source`.
     pub fn check_attr(
         &self,
         source: AttrSource<'_>,
         paths: &[Vec<u8>],
-    ) -> Result<Vec<bool>, GitError> {
+        attrs: &[&str],
+    ) -> Result<Vec<Vec<bool>>, GitError> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -1155,9 +1308,13 @@ impl Git {
             AttrSource::Index => Some("--cached".to_owned()),
             AttrSource::Tree(tree) => Some(format!("--source={tree}")),
         };
+        // git refuses to run without an attribute.
+        if attrs.is_empty() {
+            return Ok(vec![Vec::new(); paths.len()]);
+        }
         let mut args = vec!["check-attr", "-z", "--stdin"];
         args.extend(source.as_deref());
-        args.push("linguist-generated");
+        args.extend(attrs);
         let input: Vec<u8> = paths
             .iter()
             .flat_map(|p| p.iter().chain(&[0]))
@@ -1165,12 +1322,17 @@ impl Git {
             .collect();
         let out = self.ok(&args, &input)?;
         let recs = records(&out)?;
-        if recs.len() != paths.len() * 3 {
+        // For each path, `path NUL attribute NUL value NUL` for each attribute in order.
+        if recs.len() != paths.len() * attrs.len() * 3 {
             return Err(protocol("check-attr answered a different number of paths"));
         }
         Ok(recs
-            .chunks(3)
-            .map(|c| matches!(c[2], b"set" | b"true"))
+            .chunks(3 * attrs.len())
+            .map(|path| {
+                path.chunks(3)
+                    .map(|c| matches!(c[2], b"set" | b"true"))
+                    .collect()
+            })
             .collect())
     }
 
@@ -1275,6 +1437,27 @@ impl Git {
 pub(crate) mod tests {
     use super::*;
     use std::process::Command as Std;
+
+    #[test]
+    fn a_log_whose_framing_is_broken_is_an_error() {
+        let why = |out: &[u8]| parse_log(out).unwrap_err().to_string();
+        // The output ends inside a header or a rename, at a field or with an empty name.
+        for out in [
+            &b"\x01ab"[..],
+            b"\x01ab\x001",
+            b"\x01ab\x001\0s\0\n0\t0\t",
+            b"\x01ab\x001\0s\0\n0\t0\t\0",
+            b"\x01ab\x001\0s\0\n0\t0\t\0old\0",
+        ] {
+            assert!(why(out).contains("cut off"), "{out:?}: {}", why(out));
+        }
+        for out in [&b"\x01\x001\0s\0"[..], b"\x01xy\x001\0s\0"] {
+            assert!(why(out).contains("bad commit id"), "{out:?}: {}", why(out));
+        }
+        for out in [&b"1\t0\ta\0"[..], b"\x01ab\x001\0s\0\nx\t0\ta\0"] {
+            assert!(why(out).contains("bad numstat"), "{out:?}: {}", why(out));
+        }
+    }
 
     #[test]
     fn timeout_kills_child() {
@@ -1506,8 +1689,9 @@ pub(crate) mod tests {
         assert_eq!(git.ls_files_ignored().unwrap(), [b"ignored.txt".to_vec()]);
         let paths = [b"gen.txt".to_vec(), b"other.txt".to_vec()];
         assert_eq!(
-            git.check_attr(AttrSource::Worktree, &paths).unwrap(),
-            [true, false]
+            git.check_attr(AttrSource::Worktree, &paths, &["linguist-generated"])
+                .unwrap(),
+            [[true], [false]]
         );
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(Git::new(outside.path()).unwrap().toplevel().unwrap(), None);
@@ -1571,6 +1755,14 @@ pub(crate) mod tests {
             .ok(&["config", "--get", "protocol.ssh.allow"], b"")
             .unwrap();
         assert_eq!(out, b"never\n");
+    }
+
+    #[test]
+    fn a_listing_above_its_cap_is_told_apart() {
+        assert_eq!(read_up_to(&b"1234"[..], 4).unwrap(), b"1234");
+        let err = read_up_to(&b"12345"[..], 4).unwrap_err();
+        assert!(err.is_listing_cap(), "{err}");
+        assert!(!protocol("listing is not NUL terminated").is_listing_cap());
     }
 
     #[test]

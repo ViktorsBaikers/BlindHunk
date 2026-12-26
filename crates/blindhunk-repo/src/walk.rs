@@ -188,6 +188,25 @@ fn read_at(dir: &OwnedFd, name: &CStr) -> io::Result<ReadOutcome> {
     })
 }
 
+/// Longest link text [`read_link`] gives.
+pub const MAX_LINK_BYTES: usize = 4096;
+
+fn within(text: Vec<u8>, cap: usize) -> io::Result<Vec<u8>> {
+    if text.len() > cap {
+        let why = format!("link text is longer than {cap} bytes");
+        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    }
+    Ok(text)
+}
+
+/// The text of the symlink `rel` below `root`, at most [`MAX_LINK_BYTES`] (`InvalidData` above).
+/// Nothing is followed: a symlink in a parent position is an error, as is an entry that is no
+/// symlink (`InvalidInput`).
+pub fn read_link(root: &Path, rel: &str) -> io::Result<Vec<u8>> {
+    let (dir, name) = open_parent(root, rel)?;
+    within(read_link_at(&dir, &name)?, MAX_LINK_BYTES)
+}
+
 /// Reads `rel` (relative, `/`-separated, no `..`) below `root`; a symlink in a parent position or a
 /// missing path is an error.
 pub fn read_file(root: &Path, rel: &str) -> io::Result<ReadOutcome> {
@@ -471,6 +490,50 @@ mod tests {
         assert!(read_file(&root, "link/f").is_err());
         assert!(read_file(&root, "gone").is_err());
         assert!(read_file(&root, "../outside/f").is_err());
+    }
+
+    #[test]
+    fn read_link_is_bounded_and_never_follows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink("../../outside/f", root.join("sub/link")).unwrap();
+        symlink("x", outside.join("l")).unwrap();
+        symlink("sub", root.join("inside")).unwrap();
+        symlink(&outside, root.join("out")).unwrap();
+        fs::write(root.join("f"), "x").unwrap();
+        assert_eq!(read_link(&root, "sub/link").unwrap(), b"../../outside/f");
+        assert_eq!(
+            read_link(&root, "out").unwrap(),
+            outside.as_os_str().as_bytes()
+        );
+        assert_eq!(MAX_LINK_BYTES, 4096);
+        // The longest text that Linux stores.
+        let long = "a".repeat(MAX_LINK_BYTES - 1);
+        symlink(&long, root.join("long")).unwrap();
+        assert_eq!(read_link(&root, "long").unwrap(), long.as_bytes());
+        assert_eq!(
+            within(vec![b'a'; MAX_LINK_BYTES], MAX_LINK_BYTES)
+                .unwrap()
+                .len(),
+            MAX_LINK_BYTES
+        );
+        let over = within(vec![b'a'; MAX_LINK_BYTES + 1], MAX_LINK_BYTES).unwrap_err();
+        assert_eq!(over.kind(), io::ErrorKind::InvalidData);
+        let kind = |rel: &str| read_link(&root, rel).unwrap_err().kind();
+        assert_eq!(kind("f"), io::ErrorKind::InvalidInput);
+        assert_eq!(kind("sub"), io::ErrorKind::InvalidInput);
+        assert_eq!(kind("gone"), io::ErrorKind::NotFound);
+        // A link in a parent position is not followed, whether it stays inside or not.
+        for rel in ["inside/link", "out/l"] {
+            assert_eq!(kind(rel), io::ErrorKind::NotADirectory, "{rel}");
+        }
+        for rel in ["../outside/l", "/etc/mtab", "sub/../sub/link", "sub/link\0"] {
+            assert_eq!(kind(rel), io::ErrorKind::InvalidInput, "{rel:?}");
+        }
+        assert!(read_link(&root, "sub/link/").is_err());
+        assert!(read_link(&root, "").is_err());
     }
 
     #[test]

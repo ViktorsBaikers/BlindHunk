@@ -26,7 +26,7 @@ const UNMARKED: &str = "has no .blindhunk-store marker";
 /// The newest schema of the database named `path`, when it is one.
 fn latest(path: &Path) -> Option<u32> {
     let migrations = match path.file_name()?.to_str()? {
-        "history.sqlite" => &MIGRATIONS,
+        "history.sqlite" => &MIGRATIONS[..],
         "cache.sqlite" => &CACHE_MIGRATIONS,
         "setup.sqlite" => &SETUP_MIGRATIONS,
         _ => return None,

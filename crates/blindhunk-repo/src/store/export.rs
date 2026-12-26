@@ -1,15 +1,19 @@
 //! `export.v1`: a sanitized JSON archive of private run history.
 //!
-//! Only run manifests and task-start digests leave the store. The per-store key, cache payloads and
-//! canonical root paths never do, and every string passes through the history redaction again.
+//! Only run manifests, task-start digests and runtime observations leave the store. The per-store
+//! key, cache payloads, canonical root paths and the host paths of a mounted model never do, and
+//! every string passes through the history redaction again.
 //!
 //! No file digest leaves as the plain BLAKE3, which anyone could confirm for a guessable file such
-//! as `.env`: a task-start entry `digest`, and every `digest`, `key` and `policy`/`requirements`
-//! class identity of a run's component proofs, is `BLAKE3-keyed(store key, "task-start\0" || stored
-//! value)` in hex. Equal values stay equal, but can be checked only with the key.
+//! as `.env`: a task-start entry `digest`, every `digest`, `key` and `policy`/`requirements`
+//! class identity of a run's component proofs, and the two file digests of an observation, is
+//! `BLAKE3-keyed(store key, "task-start\0" || stored value)` in hex. Equal values stay equal, but
+//! can be checked only with the key.
 
 use super::redact::{redact_argv, redact_json};
-use super::{Location, RootError, StoreError, db_err, discover_in, open_readonly, select};
+use super::{
+    Location, RootError, StoreError, db_err, discover_in, observations, open_readonly, select,
+};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,6 +35,7 @@ pub struct ExportRoot {
     pub root_alias: Option<String>,
     pub runs: Vec<Value>,
     pub task_starts: Vec<Value>,
+    pub observations: Vec<Value>,
 }
 
 /// Archive of every root, or of the one `selector` (root ID or unique alias) names. Looks only at
@@ -63,7 +68,11 @@ pub fn export(
     }
     let mut roots = Vec::with_capacity(found.len());
     for f in found {
-        let (runs, task_starts) = match &f.data {
+        let Exported {
+            runs,
+            task_starts,
+            observations,
+        } = match &f.data {
             Some(dir) => read_history(&dir.join("history.sqlite"), location)?,
             None => Default::default(),
         };
@@ -72,6 +81,7 @@ pub fn export(
             root_alias: f.root.root_alias,
             runs,
             task_starts,
+            observations,
         });
     }
     Ok(ExportArchive {
@@ -81,9 +91,17 @@ pub fn export(
     })
 }
 
+/// What one history holds, as it leaves the store.
+#[derive(Default)]
+struct Exported {
+    runs: Vec<Value>,
+    task_starts: Vec<Value>,
+    observations: Vec<Value>,
+}
+
 /// Nothing only while there is no history: one that cannot be examined, or is no regular file,
 /// fails, so that an archive never leaves runs out without saying so.
-fn read_history(db: &Path, location: &Location) -> Result<(Vec<Value>, Vec<Value>), StoreError> {
+fn read_history(db: &Path, location: &Location) -> Result<Exported, StoreError> {
     let Some(conn) = open_readonly(db)? else {
         return match std::fs::symlink_metadata(db) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Default::default()),
@@ -94,10 +112,11 @@ fn read_history(db: &Path, location: &Location) -> Result<(Vec<Value>, Vec<Value
             ))),
         };
     };
-    Ok((
-        runs(&conn, db, location)?,
-        task_starts(&conn, db, location)?,
-    ))
+    Ok(Exported {
+        runs: runs(&conn, db, location)?,
+        task_starts: task_starts(&conn, db, location)?,
+        observations: observed(&conn, db, location)?,
+    })
 }
 
 fn store_key(location: &Location) -> Result<[u8; 32], StoreError> {
@@ -109,7 +128,14 @@ fn store_key(location: &Location) -> Result<[u8; 32], StoreError> {
 }
 
 /// Fields that are a file digest, or are hashed from file digests without a key.
-const DIGEST_FIELDS: [&str; 4] = ["digest", "key", "policy", "requirements"];
+const DIGEST_FIELDS: [&str; 6] = [
+    "digest",
+    "key",
+    "policy",
+    "requirements",
+    "caller_digest",
+    "callee_digest",
+];
 
 /// Replaces every non-empty string under a digest field with its keyed form (see the module note).
 fn rekey_digests(value: &mut Value, key: &[u8; 32]) {
@@ -130,6 +156,18 @@ fn rekey_digests(value: &mut Value, key: &[u8; 32]) {
             }
         }
         _ => {}
+    }
+}
+
+/// Where a mounted model lay on this host stays in the store (DEC-040 (4)).
+fn drop_mount_paths(components: &mut Value) {
+    for component in components.as_array_mut().into_iter().flatten() {
+        if component["kind"] == "model-mount"
+            && let Some(mount) = component.as_object_mut()
+        {
+            mount.remove("source");
+            mount.remove("blob");
+        }
     }
 }
 
@@ -179,6 +217,7 @@ fn runs(conn: &Connection, db: &Path, location: &Location) -> Result<Vec<Value>,
                 None => *key.insert(store_key(location)?),
             };
             rekey_digests(components, &key);
+            drop_mount_paths(components);
         }
         // Only `{name, hash}` entries are keyed fingerprints; a legacy `[name, value]` pair or a map
         // could hold a raw value, so anything else is dropped.
@@ -252,4 +291,21 @@ fn task_starts(
         out.push(ts);
     }
     Ok(out)
+}
+
+fn observed(conn: &Connection, db: &Path, location: &Location) -> Result<Vec<Value>, StoreError> {
+    let rows = observations::read(conn).map_err(|e| db_err(db, e))?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = store_key(location)?;
+    rows.into_iter()
+        .map(|row| {
+            let mut row =
+                serde_json::to_value(row).map_err(|e| StoreError::Store(e.to_string()))?;
+            rekey_digests(&mut row, &key);
+            redact_json(&mut row);
+            Ok(row)
+        })
+        .collect()
 }

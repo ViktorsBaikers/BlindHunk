@@ -12,10 +12,12 @@ use crate::record::{
 use crate::snapshot::Snapshot;
 use crate::snapshot::select::in_scope;
 use crate::store::{Store, StoreError};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Named in an `identity_unavailable` refusal when `--paths` hides the `unknown`-class files that
@@ -107,7 +109,9 @@ pub struct KeyMaterial {
     pub inclusion: Inclusion,
     pub comparison: bool,
     pub matched: Vec<Tuple>,
-    pub unknown: Vec<Tuple>,
+    /// Shared by all keys of one [`keys`] call.
+    #[serde(serialize_with = "<[Tuple]>::serialize")]
+    pub unknown: Arc<[Tuple]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,7 +131,8 @@ impl CacheKey {
 pub enum Refusal {
     Undeclared,
     IdentityUnavailable {
-        paths: Vec<String>,
+        /// Refusals of one [`keys`] call with the same paths beside its blocked ones share the list.
+        paths: Arc<[String]>,
     },
     /// A `Dep::Path` that is not a normalised workspace-relative path.
     InvalidDependency(String),
@@ -293,6 +298,229 @@ fn unseen(deps: &[Dep], record: &SnapshotRecord, opaque: &[String]) -> Vec<Strin
     out
 }
 
+/// One file of one side, as every key sees it.
+struct Scanned<'a> {
+    side: Side,
+    path: &'a str,
+    mode: &'static str,
+    class: Class,
+    /// The content digest; `None` when the content cannot be told.
+    digest: Option<&'a str>,
+}
+
+impl Scanned<'_> {
+    fn tuple(&self, digest: &str) -> Tuple {
+        Tuple {
+            side: self.side,
+            path: self.path.to_owned(),
+            mode: self.mode.into(),
+            digest: digest.to_owned(),
+        }
+    }
+}
+
+/// The list of a refusal that adds paths of its own to the blocked ones, by those paths.
+type Merged = HashMap<Vec<String>, Arc<[String]>>;
+
+/// What all keys over one snapshot share: each file is classified once.
+struct Scan<'a> {
+    record: &'a SnapshotRecord,
+    /// The gitlinks and nested repositories of both sides.
+    opaque: Vec<String>,
+    files: Vec<Scanned<'a>>,
+    by_path: HashMap<&'a str, Vec<usize>>,
+    /// The `unknown`-class tuples, the same in every key that is not refused.
+    unknown: Arc<[Tuple]>,
+    /// Paths that block every key: not text, or `unknown`-class with nothing to stand for them.
+    /// Sorted, each once.
+    blocked: Arc<[String]>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(snapshot: &'a Snapshot) -> Self {
+        let mut scan = Self {
+            record: &snapshot.record,
+            opaque: Vec::new(),
+            files: Vec::new(),
+            by_path: HashMap::new(),
+            unknown: [].into(),
+            blocked: [].into(),
+        };
+        let (mut unknown, mut blocked) = (Vec::new(), Vec::new());
+        for side in [Side::Base, Side::Head] {
+            let Some(files) = snapshot.files(side) else {
+                continue;
+            };
+            for e in files.iter() {
+                if e.mode == Mode::Gitlink
+                    || matches!(
+                        e.content,
+                        Err(IncompleteReason::Submodule | IncompleteReason::NestedRepository)
+                    )
+                {
+                    scan.opaque.push(e.path.clone());
+                }
+                if e.non_utf8 {
+                    blocked.push(e.path.clone());
+                    continue;
+                }
+                let opaque = e.content.as_ref().err().copied().or(files
+                    .is_lfs_pointer(&e.path)
+                    .then_some(IncompleteReason::LfsPointer));
+                let (digest, stand_in) = match (opaque, &e.oid, &e.content) {
+                    (None, _, Ok(d)) => (Some(d.digest.as_str()), None),
+                    (Some(reason), Some(oid), _) => {
+                        (None, Some(format!("incomplete:{}:{oid}", reason.as_str())))
+                    }
+                    _ => (None, None),
+                };
+                let file = Scanned {
+                    side,
+                    path: &e.path,
+                    mode: e.mode.as_str(),
+                    class: classify(&e.path),
+                    digest,
+                };
+                // Unnamed, an `unknown` file may stand for its Git object id; a named one is
+                // refused by `key` without its digest.
+                if file.class == Class::Unknown {
+                    match digest.or(stand_in.as_deref()) {
+                        Some(digest) => unknown.push(file.tuple(digest)),
+                        None => blocked.push(e.path.clone()),
+                    }
+                }
+                scan.by_path
+                    .entry(&e.path)
+                    .or_default()
+                    .push(scan.files.len());
+                scan.files.push(file);
+            }
+        }
+        scan.opaque.sort();
+        scan.opaque.dedup();
+        scan.unknown = sorted(unknown).into();
+        blocked.sort();
+        blocked.dedup();
+        scan.blocked = blocked.into();
+        scan
+    }
+
+    /// The files that `deps` name.
+    fn matched(&self, deps: &[Dep]) -> HashSet<usize> {
+        let mut out = HashSet::new();
+        for dep in deps {
+            match dep {
+                Dep::Path(p) => out.extend(self.by_path.get(p.as_str()).into_iter().flatten()),
+                Dep::Class { class, glob } => {
+                    let pattern = Pattern::new(glob);
+                    out.extend((0..self.files.len()).filter(|&at| {
+                        let file = &self.files[at];
+                        file.class == *class && pattern.matches(file.path)
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    fn key(
+        &self,
+        component: &Component,
+        inputs: &KeyInputs,
+        merged: &mut Merged,
+    ) -> Result<CacheKey, Refusal> {
+        let Deps::Declared(deps) = &component.deps else {
+            return Err(Refusal::Undeclared);
+        };
+        if let Some(bad) = deps.iter().find_map(|d| match d {
+            Dep::Path(p) if !normalised(p) => Some(p),
+            _ => None,
+        }) {
+            return Err(Refusal::InvalidDependency(bad.clone()));
+        }
+        let record = self.record;
+        let mut missed = uncovered(deps, &record.inclusion.paths);
+        missed.extend(unseen(deps, record, &self.opaque));
+        if !record.inclusion.paths.is_empty() {
+            missed.push(UNSCOPED_UNKNOWN.to_owned());
+        }
+        if !missed.is_empty() {
+            return Err(Refusal::IdentityUnavailable {
+                paths: missed.into(),
+            });
+        }
+
+        // `own`: the unavailable paths that the blocked ones lack.
+        let (mut matched, mut own) = (vec![], vec![]);
+        for at in self.matched(deps) {
+            let file = &self.files[at];
+            match file.digest {
+                Some(digest) => matched.push(file.tuple(digest)),
+                None => {
+                    let blocked = |p: &String| p.as_str().cmp(file.path);
+                    if self.blocked.binary_search_by(blocked).is_err() {
+                        own.push(file.path.to_owned());
+                    }
+                }
+            }
+        }
+        if !own.is_empty() {
+            own.sort();
+            own.dedup();
+            let paths = merged.entry(own).or_insert_with_key(|own| {
+                let mut all = [&self.blocked[..], own].concat();
+                all.sort();
+                all.into()
+            });
+            let paths = Arc::clone(paths);
+            return Err(Refusal::IdentityUnavailable { paths });
+        }
+        if !self.blocked.is_empty() {
+            let paths = Arc::clone(&self.blocked);
+            return Err(Refusal::IdentityUnavailable { paths });
+        }
+
+        let mut variant_binding = inputs.variant_binding.clone();
+        variant_binding.sort();
+        let material = KeyMaterial {
+            schema: KEY_SCHEMA,
+            component: ComponentId {
+                kind: component.kind.clone(),
+                version: component.version,
+            },
+            runner_version: inputs.runner_version.clone(),
+            analyzer_version: inputs.analyzer_version.clone(),
+            command_template: inputs.command_template.clone(),
+            env_fingerprint: inputs.env_fingerprint.clone(),
+            platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            classification_version: record.classification_version.clone(),
+            policy: inputs.policy.clone(),
+            requirements: inputs.requirements.clone(),
+            seed: inputs.seed,
+            coverage_mapping: inputs.coverage_mapping.clone(),
+            variant_binding,
+            selection: record.selection.mode,
+            inclusion: Inclusion {
+                untracked: record.inclusion.untracked,
+                paths: {
+                    let mut p = record.inclusion.paths.clone();
+                    p.sort();
+                    p
+                },
+                ignored: record.inclusion.ignored.clone(),
+            },
+            comparison: record.comparison.status == ComparisonStatus::Available,
+            matched: sorted(matched),
+            unknown: Arc::clone(&self.unknown),
+        };
+        let json = serde_json::to_vec(&material).expect("key material serializes");
+        Ok(CacheKey {
+            id: blake3::hash(&json).to_hex().to_string(),
+            material,
+        })
+    }
+}
+
 /// The REQ-008 key of `component` over `snapshot`, or the reason it can never be reused.
 ///
 /// Keys are built from every file of both sides (not the changed ones), so a moved base or head
@@ -303,128 +531,20 @@ pub fn key(
     inputs: &KeyInputs,
     snapshot: &Snapshot,
 ) -> Result<CacheKey, Refusal> {
-    let Deps::Declared(deps) = &component.deps else {
-        return Err(Refusal::Undeclared);
-    };
-    if let Some(bad) = deps.iter().find_map(|d| match d {
-        Dep::Path(p) if !normalised(p) => Some(p),
-        _ => None,
-    }) {
-        return Err(Refusal::InvalidDependency(bad.clone()));
-    }
-    let record = &snapshot.record;
-    let mut missed = uncovered(deps, &record.inclusion.paths);
-    let mut opaque: Vec<String> = [Side::Base, Side::Head]
-        .into_iter()
-        .filter_map(|side| snapshot.files(side))
-        .flat_map(|files| files.iter())
-        .filter(|e| {
-            e.mode == Mode::Gitlink
-                || matches!(
-                    e.content,
-                    Err(IncompleteReason::Submodule | IncompleteReason::NestedRepository)
-                )
-        })
-        .map(|e| e.path.clone())
-        .collect();
-    opaque.sort();
-    opaque.dedup();
-    missed.extend(unseen(deps, record, &opaque));
-    if !record.inclusion.paths.is_empty() {
-        missed.push(UNSCOPED_UNKNOWN.to_owned());
-    }
-    if !missed.is_empty() {
-        return Err(Refusal::IdentityUnavailable { paths: missed });
-    }
+    Scan::new(snapshot).key(component, inputs, &mut Merged::new())
+}
 
-    let (mut matched, mut unknown, mut unavailable) = (vec![], vec![], vec![]);
-    for side in [Side::Base, Side::Head] {
-        let Some(files) = snapshot.files(side) else {
-            continue;
-        };
-        for e in files.iter() {
-            let is_unknown = classify(&e.path) == Class::Unknown;
-            let is_matched = matches_dep(deps, &e.path);
-            // A name that is not text cannot be matched against anything: it blocks every key.
-            let opaque = if e.non_utf8 {
-                Some(IncompleteReason::NonUtf8Path)
-            } else {
-                e.content.as_ref().err().copied().or(files
-                    .is_lfs_pointer(&e.path)
-                    .then_some(IncompleteReason::LfsPointer))
-            };
-            if !(is_matched || is_unknown || e.non_utf8) {
-                continue;
-            }
-            // A matched file must be readable; an `unknown` one may stand for its Git object id.
-            let digest = match (opaque, &e.oid, &e.content) {
-                (None, _, Ok(d)) => d.digest.clone(),
-                (Some(reason), Some(oid), _) if !is_matched && !e.non_utf8 => {
-                    format!("incomplete:{}:{oid}", reason.as_str())
-                }
-                _ => {
-                    unavailable.push(e.path.clone());
-                    continue;
-                }
-            };
-            let tuple = Tuple {
-                side,
-                path: e.path.clone(),
-                mode: e.mode.as_str().into(),
-                digest,
-            };
-            if is_unknown {
-                unknown.push(tuple.clone());
-            }
-            if is_matched {
-                matched.push(tuple);
-            }
-        }
-    }
-    unavailable.sort();
-    unavailable.dedup();
-    if !unavailable.is_empty() {
-        return Err(Refusal::IdentityUnavailable { paths: unavailable });
-    }
-
-    let mut variant_binding = inputs.variant_binding.clone();
-    variant_binding.sort();
-    let material = KeyMaterial {
-        schema: KEY_SCHEMA,
-        component: ComponentId {
-            kind: component.kind.clone(),
-            version: component.version,
-        },
-        runner_version: inputs.runner_version.clone(),
-        analyzer_version: inputs.analyzer_version.clone(),
-        command_template: inputs.command_template.clone(),
-        env_fingerprint: inputs.env_fingerprint.clone(),
-        platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-        classification_version: record.classification_version.clone(),
-        policy: inputs.policy.clone(),
-        requirements: inputs.requirements.clone(),
-        seed: inputs.seed,
-        coverage_mapping: inputs.coverage_mapping.clone(),
-        variant_binding,
-        selection: record.selection.mode,
-        inclusion: Inclusion {
-            untracked: record.inclusion.untracked,
-            paths: {
-                let mut p = record.inclusion.paths.clone();
-                p.sort();
-                p
-            },
-            ignored: record.inclusion.ignored.clone(),
-        },
-        comparison: record.comparison.status == ComparisonStatus::Available,
-        matched: sorted(matched),
-        unknown: sorted(unknown),
-    };
-    let json = serde_json::to_vec(&material).expect("key material serializes");
-    Ok(CacheKey {
-        id: blake3::hash(&json).to_hex().to_string(),
-        material,
-    })
+/// [`key`] of every component over one snapshot, in order, which is read through once for all.
+pub fn keys(
+    components: &[(Component, KeyInputs)],
+    snapshot: &Snapshot,
+) -> Vec<Result<CacheKey, Refusal>> {
+    let scan = Scan::new(snapshot);
+    let mut merged = Merged::new();
+    components
+        .iter()
+        .map(|(component, inputs)| scan.key(component, inputs, &mut merged))
+        .collect()
 }
 
 /// What a reuse rests on; goes into the new run manifest.
@@ -550,6 +670,29 @@ impl Cache {
     /// A stored result only when its payload still matches its checksum and length; anything
     /// else is a miss (`cache repair` quarantines it).
     pub fn lookup(&self, key: &CacheKey) -> Result<Lookup, StoreError> {
+        let found = self.read(key)?;
+        if matches!(found, Lookup::Hit { .. }) {
+            self.touch(&[key])?;
+        }
+        Ok(found)
+    }
+
+    /// [`Cache::lookup`] of every key, in order; the hits are marked as used in one transaction.
+    pub fn lookup_many(&self, keys: &[CacheKey]) -> Result<Vec<Lookup>, StoreError> {
+        let found = keys
+            .iter()
+            .map(|key| self.read(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let hits: Vec<&CacheKey> = keys
+            .iter()
+            .zip(&found)
+            .filter_map(|(key, l)| matches!(l, Lookup::Hit { .. }).then_some(key))
+            .collect();
+        self.touch(&hits)?;
+        Ok(found)
+    }
+
+    fn read(&self, key: &CacheKey) -> Result<Lookup, StoreError> {
         let row = self
             .conn
             .query_row(
@@ -584,18 +727,6 @@ impl Cache {
                 reason: MissReason::CorruptEntry,
             });
         };
-        // Recency is advisory: a busy store must not turn a proven hit into a miss.
-        if let Err(e) = self.conn.execute(
-            "UPDATE entries SET used_at = ?1 WHERE key = ?2",
-            params![now(), key.as_str()],
-        ) {
-            match StoreError::from(e) {
-                busy @ StoreError::Busy(_) => {
-                    (self.warn)(&format!("cache used_at not updated: {busy}"));
-                }
-                other => return Err(other),
-            }
-        }
         Ok(Lookup::Hit {
             payload,
             proof: Box::new(DependencyProof {
@@ -608,6 +739,31 @@ impl Cache {
         })
     }
 
+    /// Recency is advisory: a busy store must not turn a proven hit into a miss.
+    fn touch(&self, keys: &[&CacheKey]) -> Result<(), StoreError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let bump = || -> rusqlite::Result<()> {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let at = now();
+            for key in keys {
+                tx.execute(
+                    "UPDATE entries SET used_at = ?1 WHERE key = ?2",
+                    params![at, key.as_str()],
+                )?;
+            }
+            tx.commit()
+        };
+        match bump().map_err(StoreError::from) {
+            Err(busy @ StoreError::Busy(_)) => {
+                (self.warn)(&format!("cache used_at not updated: {busy}"));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     /// Stores `payload` under `key` in one `BEGIN IMMEDIATE` transaction, replacing any entry.
     pub fn put(
         &mut self,
@@ -616,25 +772,52 @@ impl Cache {
         source_run_id: &str,
         payload: &[u8],
     ) -> Result<(), StoreError> {
+        self.write([(key, payload)], worktree_id, source_run_id)
+    }
+
+    /// [`Cache::put`] of every entry in one transaction: all are stored or none.
+    pub fn put_many(
+        &mut self,
+        entries: &[(CacheKey, Vec<u8>)],
+        worktree_id: &str,
+        source_run_id: &str,
+    ) -> Result<(), StoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let entries = entries
+            .iter()
+            .map(|(key, payload)| (key, payload.as_slice()));
+        self.write(entries, worktree_id, source_run_id)
+    }
+
+    fn write<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = (&'a CacheKey, &'a [u8])>,
+        worktree_id: &str,
+        source_run_id: &str,
+    ) -> Result<(), StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let at = now();
-        tx.execute(
-            "INSERT OR REPLACE INTO entries \
-             (key, component, worktree_id, created_at, used_at, bytes, payload, checksum, source_run_id) \
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                key.as_str(),
-                key.material.component.kind,
-                worktree_id,
-                at,
-                i64::try_from(payload.len()).unwrap_or(i64::MAX),
-                payload,
-                checksum(payload),
-                source_run_id,
-            ],
-        )?;
+        for (key, payload) in entries {
+            tx.execute(
+                "INSERT OR REPLACE INTO entries \
+                 (key, component, worktree_id, created_at, used_at, bytes, payload, checksum, source_run_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    key.as_str(),
+                    key.material.component.kind,
+                    worktree_id,
+                    at,
+                    i64::try_from(payload.len()).unwrap_or(i64::MAX),
+                    payload,
+                    checksum(payload),
+                    source_run_id,
+                ],
+            )?;
+        }
         #[cfg(feature = "test-hooks")]
         kill_point();
         tx.commit()?;

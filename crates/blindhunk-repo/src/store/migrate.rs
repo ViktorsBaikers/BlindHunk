@@ -1,7 +1,10 @@
 use super::{StoreError, db_err};
+use rusqlite::config::DbConfig;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -12,16 +15,47 @@ pub struct Migration {
     pub statements: &'static [&'static str],
 }
 
-pub static MIGRATIONS: [Migration; 1] = [Migration {
-    version: 1,
-    statements: &[
-        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-        "CREATE TABLE runs (run_id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL, session TEXT NOT NULL, \
-         command TEXT NOT NULL, started_at TEXT NOT NULL, manifest TEXT NOT NULL)",
-        "CREATE TABLE task_starts (task_start_id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL, \
-         captured_at TEXT NOT NULL, classification_version TEXT NOT NULL, entries TEXT NOT NULL)",
-    ],
-}];
+pub static MIGRATIONS: [Migration; 2] = [
+    Migration {
+        version: 1,
+        statements: &[
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            "CREATE TABLE runs (run_id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL, session TEXT NOT NULL, \
+             command TEXT NOT NULL, started_at TEXT NOT NULL, manifest TEXT NOT NULL)",
+            "CREATE TABLE task_starts (task_start_id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL, \
+             captured_at TEXT NOT NULL, classification_version TEXT NOT NULL, entries TEXT NOT NULL)",
+        ],
+    },
+    Migration {
+        version: 2,
+        statements: &[
+            "CREATE TABLE observations (observation_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, \
+             worktree_id TEXT NOT NULL, tier TEXT NOT NULL, caller_path TEXT NOT NULL, \
+             caller_symbol TEXT NOT NULL, caller_digest TEXT NOT NULL, callee_path TEXT NOT NULL, \
+             callee_symbol TEXT NOT NULL, callee_digest TEXT NOT NULL, recorded_at TEXT NOT NULL)",
+            "CREATE TRIGGER observations_no_update BEFORE UPDATE ON observations \
+             BEGIN SELECT RAISE(ABORT, 'immutable'); END",
+            "CREATE TRIGGER observations_no_delete BEFORE DELETE ON observations \
+             BEGIN SELECT RAISE(ABORT, 'immutable'); END",
+            // A `REPLACE` removes the row it replaces without firing a delete trigger.
+            "CREATE TRIGGER observations_no_replace BEFORE INSERT ON observations \
+             WHEN EXISTS (SELECT 1 FROM observations \
+             WHERE observation_id = NEW.observation_id OR rowid = NEW.rowid) \
+             BEGIN SELECT RAISE(ABORT, 'immutable'); END",
+        ],
+    },
+];
+
+/// How the refusal of a database from a newer blindhunk ends; `StoreError::reason` reads it.
+pub(super) const NEWER_SCHEMA_END: &str = "); upgrade blindhunk";
+
+/// The refusal of a database that a newer blindhunk stamped.
+pub(super) fn newer_schema(path: &Path, found: u32, latest: u32) -> StoreError {
+    StoreError::Store(format!(
+        "{} has schema v{found}, newer than this blindhunk (v{latest}{NEWER_SCHEMA_END}",
+        path.display()
+    ))
+}
 
 pub static CACHE_MIGRATIONS: [Migration; 1] = [Migration {
     version: 1,
@@ -79,7 +113,9 @@ fn backup(conn: &Connection, db: &Path, from: u32) -> Result<Option<PathBuf>, St
     let tmp = sibling(db, &format!(".bak-v{from}.tmp-{}", super::random_hex()?));
     let result = precreate(&tmp)
         .and_then(|()| {
-            conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])
+            // The bytes of the path as they are: a lossy text of them names another file.
+            let into = ValueRef::Text(tmp.as_os_str().as_bytes());
+            conn.execute("VACUUM INTO ?1", [into])
                 .map(drop)
                 .map_err(StoreError::from)
         })
@@ -148,27 +184,40 @@ pub fn open_db(
 ) -> Result<Connection, StoreError> {
     let latest = migrations.last().map_or(0, |m| m.version);
     precreate(path)?;
+    // SQLite keeps the log of a linked database beside its target.
+    let target = path.canonicalize().map_err(|e| StoreError::io(path, &e))?;
+    let log = sibling(&target, "-wal");
+    let had_log = log.symlink_metadata().is_ok();
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    // One deadline covers both retried steps, so they wait about one busy timeout, not two.
+    // One deadline covers the retried steps, so they wait about one busy timeout, not three.
     let deadline = Instant::now() + busy_timeout;
+    let supported = |conn: &Connection| -> Result<u32, StoreError> {
+        let found: u32 = retry_busy(conn, deadline, || {
+            conn.pragma_query_value(None, "user_version", |r| r.get(0))
+        })
+        .map_err(|e| db_err(path, e))?;
+        if found <= latest {
+            return Ok(found);
+        }
+        // Closing must not move a log into the database, and must keep one that was there; without
+        // either, it takes away the empty one that this open made.
+        if had_log || log.metadata().is_ok_and(|m| m.len() > 0) {
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        }
+        Err(newer_schema(path, found, latest))
+    };
+    // Asked before the switch to WAL, which would rewrite a newer database, and again after it.
+    supported(&conn)?;
     retry_busy(&conn, deadline, || {
         conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
     })
     .map_err(|e| db_err(path, e))?;
-    let from: u32 = retry_busy(&conn, deadline, || {
-        conn.pragma_query_value(None, "user_version", |r| r.get(0))
-    })?;
+    let from = supported(&conn)?;
     // Back to the full timeout for the migration and for whoever uses the connection next.
     conn.busy_timeout(busy_timeout)?;
-    if from > latest {
-        return Err(StoreError::Store(format!(
-            "{} has schema v{from}, newer than this blindhunk (v{latest}); upgrade blindhunk",
-            path.display()
-        )));
-    }
     let own = if from > 0 && from < latest {
         backup(&conn, path, from)?
     } else {
@@ -177,7 +226,7 @@ pub fn open_db(
     if from == latest {
         return Ok(conn);
     }
-    migrate_with(&mut conn, migrations).map_err(|e| match StoreError::from(e) {
+    let to = migrate_with(&mut conn, migrations).map_err(|e| match StoreError::from(e) {
         StoreError::Store(m) => StoreError::Store(match known_backup(path, from, own) {
             Some(b) => format!(
                 "migration of {} to v{latest} failed and was rolled back: {m}; the pre-migration backup is {}",
@@ -188,6 +237,10 @@ pub fn open_db(
         }),
         busy => busy,
     })?;
+    // A newer build stamped it between the last look and the lock: nothing was applied.
+    if to > latest {
+        supported(&conn)?;
+    }
     Ok(conn)
 }
 
@@ -225,8 +278,9 @@ mod tests {
                     .collect();
                 jobs.into_iter().map(|j| j.join().unwrap()).collect()
             });
+            let latest = MIGRATIONS.last().unwrap().version;
             assert!(
-                results.iter().all(|r| *r == Ok(1)),
+                results.iter().all(|r| *r == Ok(latest)),
                 "round {round}: {results:?}"
             );
         }
@@ -266,6 +320,31 @@ mod tests {
         conn.pragma_update(None, "user_version", 1).unwrap();
         let bak = backup(&conn, &db, 1).unwrap().unwrap();
         assert_eq!(user_version(&bak), 1);
+    }
+
+    #[test]
+    fn a_version_stamped_while_waiting_for_the_lock_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("h.sqlite");
+        let wait = Duration::from_secs(20);
+        drop(open_db(&db, &MIGRATIONS[..1], wait).unwrap());
+        let newer = Connection::open(&db).unwrap();
+        newer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::scope(|s| {
+            let open = s.spawn(|| open_db(&db, &MIGRATIONS, wait).map(drop));
+            // The backup is made after the last look at the version and before the lock.
+            let end = Instant::now() + wait;
+            while !dir.path().join("h.sqlite.bak-v1").exists() {
+                assert!(Instant::now() < end && !open.is_finished());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            newer
+                .execute_batch("PRAGMA user_version = 3; COMMIT")
+                .unwrap();
+            let err = open.join().unwrap().unwrap_err();
+            assert_eq!(err.reason(), Some("schema_newer"), "{err}");
+        });
+        assert_eq!(user_version(&db), 3);
     }
 
     #[test]

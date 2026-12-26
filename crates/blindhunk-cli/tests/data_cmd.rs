@@ -254,7 +254,16 @@ fn export_archive_and_store_hold_no_secrets() {
     let r = &roots[0];
     let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["root_alias", "root_id", "runs", "task_starts"]);
+    assert_eq!(
+        keys,
+        [
+            "observations",
+            "root_alias",
+            "root_id",
+            "runs",
+            "task_starts"
+        ]
+    );
     assert_eq!(r["root_id"], root.as_str());
     assert_eq!(r["root_alias"], alias.as_str());
     assert_eq!(r["runs"].as_array().unwrap().len(), 1);
@@ -2698,4 +2707,36 @@ fn the_preview_offers_no_yes_that_an_unfit_log_would_refuse() {
         assert!(history.exists(), "{how}");
         assert!(!text.contains("rerun with --yes"), "{how}: {text}");
     }
+}
+
+#[test]
+fn doctor_takes_a_history_one_version_behind_for_a_sound_store() {
+    let w = World::new();
+    let copy = w.demo("app");
+    let db = Connection::open(w.history_db(&w.root_of(&copy))).unwrap();
+    // As the build before the observations left it, until the next run migrates it.
+    db.execute_batch("DROP TABLE observations; PRAGMA user_version = 1")
+        .unwrap();
+    let out = Command::new(BIN)
+        .args(["doctor", "--json"])
+        .current_dir(&copy)
+        .env("HOME", w.tmp.path())
+        .env("BLINDHUNK_HOME", &w.home)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let store: Vec<&Value> = report["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|d| d["items"].as_array().unwrap())
+        .filter(|i| i["id"] == "store")
+        .collect();
+    assert_eq!(store.len(), 1, "{report}");
+    assert_eq!(store[0]["status"], "available", "{}", store[0]);
+    let version: u32 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
 }

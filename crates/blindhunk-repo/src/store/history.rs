@@ -1,7 +1,9 @@
 use super::fingerprint::{EnvHash, env_fingerprint};
+use super::migrate::{MIGRATIONS, newer_schema};
 use super::redact::{redact_argv, redact_json, redact_url};
 use super::{StoreError, random_hex, write_unmoved};
 use crate::classify::Class;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -59,7 +61,7 @@ pub struct TaskStart {
 }
 
 pub struct History {
-    conn: Connection,
+    pub(super) conn: Connection,
     path: PathBuf,
     key: [u8; 32],
 }
@@ -69,12 +71,30 @@ impl History {
         Self { conn, path, key }
     }
 
-    /// One write transaction, refused as busy once the database was purged or moved since the open.
-    fn write<T>(
+    /// One write transaction, refused as busy once the database was purged or moved since the open,
+    /// and as `schema_newer` once a newer blindhunk stamped it. Every write after the migration
+    /// passes here.
+    pub(super) fn write<T>(
         &self,
         f: impl FnOnce(&Transaction) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        write_unmoved(&self.conn, &self.path, StoreError::from, f)
+        let latest = MIGRATIONS.last().map_or(0, |m| m.version);
+        let written = write_unmoved(&self.conn, &self.path, StoreError::from, |tx| {
+            let found: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if found > latest {
+                return Ok(Err(found));
+            }
+            f(tx).map(Ok)
+        })?;
+        match written {
+            Ok(value) => Ok(value),
+            Err(found) => {
+                // Closing must not move the newer build's log into the database.
+                self.conn
+                    .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+                Err(newer_schema(&self.path, found, latest))
+            }
+        }
     }
 
     pub fn record_run(&self, mut m: RunManifest) -> Result<(), StoreError> {

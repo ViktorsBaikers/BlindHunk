@@ -563,7 +563,7 @@ fn snap_with(r: &GitRepo, q: Query) -> Snapshot {
 
 fn refusal_paths(h: &mut Harness, c: &Component, s: &Snapshot) -> Vec<String> {
     match h.run(c, &inputs(), s).err().expect("refused") {
-        Refusal::IdentityUnavailable { paths } => paths,
+        Refusal::IdentityUnavailable { paths } => paths.to_vec(),
         other => panic!("{other:?}"),
     }
 }

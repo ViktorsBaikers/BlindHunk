@@ -4,6 +4,7 @@ pub mod fingerprint;
 pub mod history;
 pub mod location;
 pub mod migrate;
+pub mod observations;
 pub mod purge;
 pub mod readonly;
 pub mod redact;
@@ -41,6 +42,14 @@ impl StoreError {
         match self {
             Self::Store(_) => "store_error",
             Self::Busy(_) => "store_busy",
+        }
+    }
+
+    /// What tells one `store_error` from another, where a caller has to.
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Store(m) if m.ends_with(migrate::NEWER_SCHEMA_END) => Some("schema_newer"),
+            _ => None,
         }
     }
 
@@ -284,13 +293,16 @@ impl Store {
         let migrations: &[Migration] = self.options.migrations.as_deref().unwrap_or(&MIGRATIONS);
         #[cfg(not(feature = "test-hooks"))]
         let migrations: &[Migration] = &MIGRATIONS;
-        let mut conn = open_db(
+        let conn = open_db(
             &dir.join("history.sqlite"),
             migrations,
             self.options.busy_timeout,
         )?;
-        ensure_meta(&mut conn, root_id, alias, root_path)?;
-        Ok(History::new(conn, dir.join("history.sqlite"), self.key))
+        let history = History::new(conn, dir.join("history.sqlite"), self.key);
+        ensure_meta(&history.conn, root_id, alias, root_path, |put| {
+            history.write(put)
+        })?;
+        Ok(history)
     }
 
     pub fn cache_db(
@@ -300,22 +312,27 @@ impl Store {
         root_path: &Path,
     ) -> Result<Connection, StoreError> {
         let dir = self.root_dir(&self.location.cache, root_id)?;
-        let mut conn = open_db(
+        let conn = open_db(
             &dir.join("cache.sqlite"),
             &CACHE_MIGRATIONS,
             self.options.busy_timeout,
         )?;
-        ensure_meta(&mut conn, root_id, alias, root_path)?;
+        ensure_meta(&conn, root_id, alias, root_path, |put| {
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+            put(&tx)?;
+            Ok(tx.commit()?)
+        })?;
         Ok(conn)
     }
 }
 
 /// Writes `root_id`, `root_alias` and the canonical `root_path` only when they differ (no write per open).
 fn ensure_meta(
-    conn: &mut Connection,
+    conn: &Connection,
     root_id: &str,
     alias: &str,
     root_path: &Path,
+    write: impl FnOnce(&dyn Fn(&Transaction) -> rusqlite::Result<()>) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let want = [
         ("root_id", root_id.to_string()),
@@ -334,15 +351,15 @@ fn ensure_meta(
     {
         return Ok(());
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (k, v) in &want {
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            [*k, v.as_str()],
-        )?;
-    }
-    tx.commit()?;
-    Ok(())
+    write(&|tx| {
+        for (k, v) in &want {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                [*k, v.as_str()],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// A root selector that names no root or several; the roots are listed so the caller can show them.

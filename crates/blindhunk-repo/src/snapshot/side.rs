@@ -208,11 +208,11 @@ fn generated_paths(
     source: AttrSource<'_>,
     paths: &[Vec<u8>],
 ) -> Result<HashSet<String>, GitError> {
-    let flags = git.check_attr(source, paths)?;
+    let flags = git.check_attr(source, paths, &["linguist-generated"])?;
     Ok(paths
         .iter()
         .zip(flags)
-        .filter(|(_, generated)| *generated)
+        .filter(|(_, set)| set[0])
         .map(|(path, _)| display_path(path))
         .collect())
 }

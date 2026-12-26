@@ -392,6 +392,21 @@ mod hooks {
         }
     }
 
+    /// The store opened by the version before the injected step.
+    fn open_v1(home: &Path) -> Store {
+        Store::open_with(&loc(home), opts(MIGRATIONS[..1].to_vec())).unwrap()
+    }
+
+    /// The shared `populate`, at v1.
+    fn populate(home: &Path) -> (String, PathBuf) {
+        let store = open_v1(home);
+        let (id, path) = root("m");
+        let h = store.history(&id, "m", &path).unwrap();
+        h.record_run(manifest("r1")).unwrap();
+        h.record_run(manifest("r2")).unwrap();
+        (id, path)
+    }
+
     #[test]
     fn migration_writes_backup_and_runs_in_one_transaction() {
         let home = tempfile::tempdir().unwrap();
@@ -483,7 +498,7 @@ mod hooks {
         for round in 0..6 {
             let home = tempfile::tempdir().unwrap();
             let (id, path) = root("m");
-            let store = Store::open(&loc(home.path())).unwrap();
+            let store = open_v1(home.path());
             let hist = store.history(&id, "m", &path).unwrap();
             for i in 0..4 {
                 let mut m = manifest(&format!("big{i}"));
