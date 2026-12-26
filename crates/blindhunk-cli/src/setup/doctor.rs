@@ -113,6 +113,12 @@ fn fixing(
     let root_id = report.root.root_id.clone();
     let listing = fix::list(&ctx.data, &root, &root_id);
     let mut fixes: Vec<Fix> = listing.iter().map(|l| l.fix.clone()).collect();
+    if let Some(policy) = &ctx.policy {
+        let word = policy_word(policy);
+        for remedy in fixes.iter_mut().filter_map(|fix| fix.remedy.as_mut()) {
+            name_policy(remedy, &word);
+        }
+    }
     fixes.extend(report.fixes.take().unwrap_or_default());
     if let Some(id) = only {
         fixes.retain(|fix| fix.id == id);
@@ -379,7 +385,8 @@ enum Does {
     Change,
     /// Only the user can check a file.
     Look,
-    /// Nothing is to change unless the file holds blocks.
+    /// Nothing is to change unless the file holds blocks, or what the configuration switches
+    /// off is wanted.
     Nothing,
 }
 
@@ -421,7 +428,8 @@ fn domains(ctx: &Ctx, root: &RepoRoot, root_id: &str, seen: &[Domain]) -> Found 
         .and(git)
         .and_then(|git| git.remedy.clone());
     let mut fixes = Vec::new();
-    let policy = policy::policy(ctx, root, root_id, unsure.as_deref(), stored, &mut fixes);
+    let (policy, effective) =
+        policy::policy(ctx, root, root_id, unsure.as_deref(), stored, &mut fixes);
     // What `install` refuses (DEC-046); a repository file that is absent or unapproved is not it.
     let blocked = policy
         .iter()
@@ -438,6 +446,7 @@ fn domains(ctx: &Ctx, root: &RepoRoot, root_id: &str, seen: &[Domain]) -> Found 
     let below = home.as_ref().ok().map(PathBuf::as_path);
     let files = host_files(&entries, root, below, at_home);
     let mut adapters = Adapters::new(&entries, &files, root, &home, at_home);
+    adapters.effective = effective.as_ref();
     let mut project = journal(ctx, root_id, Scope::Project, unsure, stored);
     let mut user = journal(ctx, root_id, Scope::User, None, stored);
     // A project that is the home shares its files with the user scope.
@@ -571,21 +580,30 @@ fn assess(ctx: &Ctx) -> Result<(DoctorReport, Option<String>, RepoRoot), CliErro
         let word = policy_word(policy);
         let items = report.domains.iter_mut().flat_map(|d| &mut d.items);
         let fixes = report.fixes.iter_mut().flatten();
-        let remedies = items.map(|item| &mut item.remedy);
-        for step in remedies
+        let texts = items.flat_map(|item| [&mut item.remedy, &mut item.detail]);
+        for text in texts
             .chain(fixes.map(|fix| &mut fix.remedy))
             .chain([&mut next])
+            .flatten()
         {
-            if let Some(step) = step.as_mut().filter(|step| reads_policy(step)) {
-                step.push_str(&word);
-            }
+            name_policy(text, &word);
         }
     }
     Ok((report, next, root))
 }
 
-/// Whether `step` is a command that reads `--policy`: without the one of this run no bound
-/// applies.
+/// Adds `word`, the `--policy` of this run, to a command of `text` that reads it: without it no
+/// bound applies.
+fn name_policy(text: &mut String, word: &str) {
+    const AGAIN: &str = "rerun blindhunk doctor";
+    if reads_policy(text) {
+        text.push_str(word);
+    } else if text.contains(AGAIN) {
+        *text = text.replace(AGAIN, &format!("{AGAIN}{word}"));
+    }
+}
+
+/// Whether `step` is a command that reads `--policy`.
 fn reads_policy(step: &str) -> bool {
     let flags = |command| {
         step.strip_prefix(command)

@@ -122,3 +122,26 @@ fn the_release_build_agrees_with_a_real_install() {
     let plan = String::from_utf8(kept.stdout).unwrap();
     assert!(plan.contains("\"user_modified\": true"), "{plan}");
 }
+
+#[test]
+fn the_remedies_of_the_listed_fixes_keep_the_policy() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    fs::write(repo.join(".blindhunk.toml"), "schema_version = 1\n").unwrap();
+    let approved = run(&env, &repo, &["config", "approve"]);
+    assert_eq!(approved.status.code(), Some(0), "{approved:?}");
+    let roots = fs::read_dir(env.blindhunk_home.join("data/roots")).unwrap();
+    for root in roots {
+        let db = root.unwrap().path().join("setup.sqlite");
+        fs::remove_file(&db).unwrap();
+        fs::create_dir(&db).unwrap();
+    }
+    let policy = env.root.path().join("policy.toml");
+    fs::write(&policy, "schema_version = 1\n").unwrap();
+    let mut cmd = command(&env, &repo, &["doctor", "--fix", "--json", "--policy"]);
+    cmd.arg(&policy);
+    let fixes = report(cmd)["fixes"].clone();
+    let remedy = fixes[0]["remedy"].as_str().unwrap();
+    let again = format!("rerun blindhunk doctor --policy={}", policy.display());
+    assert!(remedy.ends_with(&again), "{fixes}");
+}

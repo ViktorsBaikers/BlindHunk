@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::approval::{self, RepoState, show, show_aside};
 use super::block::{self, Located, shown};
-use super::config::{Effective, requested_capabilities};
+use super::config::{Effective, requested_capabilities, switched_off};
 use super::guard::{
     Guarded, Refusal, ScopeRoot, guard_target, io_failed, refuse_too_large, refuse_unwritable,
 };
@@ -462,14 +462,46 @@ fn managed(
     Ok(outcome)
 }
 
+/// What is said of a host with every capability switched off: `install` writes nothing of it.
+fn left_out(
+    written: &Written,
+    scope: Scope,
+    at: &Guarded,
+    (entry, target): (&AdapterEntry, &Target),
+    current: Option<&(Vec<u8>, String)>,
+    cause: &str,
+) -> String {
+    let mut note = format!("{cause}, so `install` writes nothing of `{}`", entry.id);
+    if written.recorded(at, entry).is_some() {
+        let flags = run_flags([entry.id], scope);
+        let _ = write!(
+            note,
+            "; what is installed stays, and `blindhunk install uninstall{flags}` removes it"
+        );
+    } else if target.strategy == Strategy::ManagedBlock
+        && let Some((bytes, _)) = current
+    {
+        for body in target.blocks {
+            let found = block::locate(bytes, target.format, entry.id, body.id);
+            if let Located::Present(_) = found {
+                let name = format!("{}:{}", entry.id, body.id);
+                let _ = write!(note, "; {}", installed_elsewhere(&name));
+            }
+        }
+    }
+    note
+}
+
 /// The bytes and the digest of a guarded target that is there.
 type Read<'a> = dyn Fn(&Guarded) -> Result<(Vec<u8>, String), CliError> + 'a;
 
-/// Guards and reads every target of `hosts` once, and says what an install does to it.
+/// Guards and reads every target of `hosts` once, and says what an install does to it under
+/// `effective`; without it no host counts as switched off.
 fn targets(
     root: &Rc<ScopeRoot>,
     written: &Written,
     flags: &str,
+    effective: Option<&Effective>,
     hosts: &[&AdapterEntry],
     scope: Scope,
     read: &Read<'_>,
@@ -486,19 +518,34 @@ fn targets(
     let (mode, dir_mode) = scope.modes();
     let mut actions = Vec::new();
     let mut changes = Vec::new();
-    for (rel, owners) in files {
+    for (rel, mut owners) in files {
         let at = guard_target(root, rel)?;
         let current = match at.found {
             Some(_) => Some(read(&at)?),
             None => None,
         };
-        let (entry, target) = owners[0];
-        let whole = target.strategy == Strategy::SeparateFile;
-        let outcome = if whole {
-            separate(written, flags, &at, entry, target, current.as_ref())?
-        } else {
-            managed(written, flags, &at, &owners, current.as_ref())?
+        let whole = owners[0].1.strategy == Strategy::SeparateFile;
+        let mut off = Vec::new();
+        owners.retain(|&owner| {
+            let switched = effective.and_then(|e| switched_off(e, owner.0.capabilities));
+            let Some((cause, _)) = switched else {
+                return true;
+            };
+            let current = current.as_ref();
+            off.push(left_out(written, scope, &at, owner, current, &cause));
+            false
+        });
+        let mut outcome = match owners.first() {
+            None => Outcome::default(),
+            Some(&(entry, target)) if whole => {
+                separate(written, flags, &at, entry, target, current.as_ref())?
+            }
+            Some(_) => managed(written, flags, &at, &owners, current.as_ref())?,
         };
+        if !off.is_empty() {
+            let said = outcome.note.take().into_iter().chain(off);
+            outcome.note = Some(said.collect::<Vec<_>>().join("; "));
+        }
         refuse_too_large(&at.path, outcome.bytes.as_deref())?;
         if outcome.bytes.is_some() {
             refuse_unwritable(&at)?;
@@ -571,6 +618,7 @@ pub(super) fn preview(
     base: &Path,
     below_home: bool,
     committed: &[FileRow],
+    effective: Option<&Effective>,
     hosts: &[&AdapterEntry],
     scope: Scope,
     read: &Read<'_>,
@@ -585,14 +633,16 @@ pub(super) fn preview(
         dir: Some(base.to_owned()),
     })?;
     // The notes, which the journal shapes, are not looked at.
-    targets(&root, &written(committed, &[]), "", hosts, scope, read)?;
+    let written = written(committed, &[]);
+    targets(&root, &written, "", effective, hosts, scope, read)?;
     Ok(())
 }
 
 /// Whether `install` of `hosts` below `root` would write a file; also when it would refuse,
 /// since it then says why.
 pub(super) fn would_write(root: &Rc<ScopeRoot>, hosts: &[&AdapterEntry], scope: Scope) -> bool {
-    let planned = targets(root, &Written::default(), "", hosts, scope, &read_target);
+    let none = Written::default();
+    let planned = targets(root, &none, "", None, hosts, scope, &read_target);
     planned.map_or(true, |(_, changes)| !changes.is_empty())
 }
 
@@ -606,12 +656,14 @@ pub(super) fn plan(ctx: &Ctx<'_>, hosts: &[&AdapterEntry], scope: Scope) -> Resu
         ctx.root,
         ctx.written,
         &ctx.flags,
+        Some(ctx.effective),
         hosts,
         scope,
         &read_target,
     )?;
     let trusts = hosts
         .iter()
+        .filter(|e| switched_off(ctx.effective, e.capabilities).is_none())
         .flat_map(|e| e.targets)
         .any(Target::needs_trust);
     Ok(Plan {

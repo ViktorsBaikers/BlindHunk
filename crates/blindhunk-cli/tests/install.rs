@@ -332,7 +332,7 @@ fn repo_integration_keys_only_narrow_capabilities() {
     ));
     assert_eq!(user["hosts"][0]["requested_capabilities"], json!(["mcp"]));
 
-    // A block is written for a host with every capability switched off (DEC-048).
+    // No block is written for a host with every capability switched off (DEC-059 (1)).
     configure(&repo, "[integration]\nskills = false\n");
     ok(run(&env, &repo, &["config", "approve"]));
     let args = ["install", "--host", "agents-md"];
@@ -346,7 +346,35 @@ fn repo_integration_keys_only_narrow_capabilities() {
     assert_eq!(applied["hosts"][0]["requested_capabilities"], json!([]));
     assert_eq!(applied["hosts"][0]["version"], 1);
     assert_eq!(applied["default_hosts"], false);
-    assert!(read(&repo.join(AGENTS)).ends_with(b"<<< -->\n"));
+    let agents = String::from_utf8(read(&repo.join(AGENTS))).unwrap();
+    let note = text(action(&applied, AGENTS), "note");
+    assert!(
+        !agents.contains(">>> blindhunk:") && note.contains("`integration.skills`"),
+        "{note}\n{agents}"
+    );
+}
+
+/// DEC-059 (1) over a host with several keys, a separate file and a trust prompt.
+#[test]
+fn switched_off_hosts_expect_no_trust_prompt_and_write_nothing() {
+    let env = Env::new();
+    let repo = doctor_mixed(&env);
+    configure(
+        &repo,
+        "[integration]\nhooks = false\nmcp = \"off\"\nskills = false\n",
+    );
+    ok(run(&env, &repo, &["config", "approve"]));
+    let before = manifest(&repo);
+    let applied = plan(run(&env, &repo, APPLY));
+    assert_eq!(kinds(&applied), ["none", "none", "none"], "{applied}");
+    assert_eq!(applied["host_trust_prompt"], "none", "{applied}");
+    let note = text(action(&applied, TOML), "note");
+    assert!(
+        note.contains("`integration.hooks` is `false`")
+            && note.contains("`integration.mcp` is `off`"),
+        "{note}"
+    );
+    assert_eq!(manifest(&repo), before);
 }
 
 #[test]

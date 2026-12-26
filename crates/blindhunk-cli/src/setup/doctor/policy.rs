@@ -10,7 +10,7 @@ use super::repo::{rerun, shown_path};
 use super::{Ctx, design, item, short, unread_store};
 use crate::cli::ErrorCode;
 use crate::setup::approval::{self, RepoState};
-use crate::setup::config::{self, ConfigError, Layer, LayerSource, LayerValues};
+use crate::setup::config::{self, ConfigError, Effective, Layer, LayerSource, LayerValues};
 use crate::setup::paths::RepoRoot;
 
 /// The item of a layer whose file does not load; a file that cannot be read may be a good one.
@@ -131,7 +131,7 @@ pub(super) fn policy(
     unsure: Option<&str>,
     stored: bool,
     fixes: &mut Vec<Fix>,
-) -> Vec<Item> {
+) -> (Vec<Item>, Option<Effective>) {
     let mut items = vec![Item::new(Layer::Builtin.as_str(), Status::Available)];
     let mut layers = Vec::new();
     let mut add = |(item, layer): (Item, Option<LayerValues>)| {
@@ -204,5 +204,5 @@ pub(super) fn policy(
             None => fixes.push(design(id, path, format!("tighten `{key}`"), remedy)),
         }
     }
-    items
+    (items, config::resolve(&layers).ok())
 }

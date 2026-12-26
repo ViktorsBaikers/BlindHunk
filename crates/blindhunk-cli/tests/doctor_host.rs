@@ -594,7 +594,8 @@ fn policy_tracks_approval_states() {
     };
     let now = under(&policy);
     let remedy = format!(
-        "edit repair.max_iterations in {shown} so that it only tightens the bounding layer, then rerun blindhunk doctor"
+        "edit repair.max_iterations in {shown} so that it only tightens the bounding layer, then rerun blindhunk doctor --policy={}",
+        policy.display()
     );
     expect(
         &now,
@@ -647,8 +648,9 @@ fn policy_tracks_approval_states() {
         json!([shown, user.to_str().unwrap()])
     );
     let both = format!(
-        "edit repair.max_iterations in {shown} and {} so that it only tightens the bounding layer, then rerun blindhunk doctor",
-        user.display()
+        "edit repair.max_iterations in {shown} and {} so that it only tightens the bounding layer, then rerun blindhunk doctor --policy={}",
+        user.display(),
+        policy.display()
     );
     assert_eq!(now["fixes"][0]["remedy"], both);
 

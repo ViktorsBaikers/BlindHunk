@@ -639,16 +639,44 @@ pub fn resolve(layers: &[LayerValues]) -> Result<Effective, ConfigError> {
     Ok(Effective(entries))
 }
 
+/// The key of a capability, the value that switches it off and the one that switches it on.
+fn switch(capability: Capability) -> (&'static str, Setting, &'static str) {
+    match capability {
+        Capability::Hooks => ("integration.hooks", Setting::Bool(false), "true"),
+        Capability::Skills => ("integration.skills", Setting::Bool(false), "true"),
+        Capability::Mcp => ("integration.mcp", Setting::Str("off"), "auto"),
+        Capability::Commands => ("integration.native", Setting::Bool(false), "true"),
+    }
+}
+
 /// The capabilities of an adapter that the configuration leaves on, in the adapter's order.
 pub fn requested_capabilities(effective: &Effective, adapter: &[Capability]) -> Vec<Capability> {
     let on = |capability: &Capability| {
-        let (key, off) = match capability {
-            Capability::Hooks => ("integration.hooks", Setting::Bool(false)),
-            Capability::Skills => ("integration.skills", Setting::Bool(false)),
-            Capability::Mcp => ("integration.mcp", Setting::Str("off")),
-            Capability::Commands => ("integration.native", Setting::Bool(false)),
-        };
+        let (key, off, _) = switch(*capability);
         effective.get(key).is_some_and(|entry| entry.value != off)
     };
     adapter.iter().copied().filter(on).collect()
+}
+
+/// For an adapter whose capabilities are all switched off: what did so, as a note says it, and
+/// what to set to turn one on. `None` while one is on, and for an adapter that has none.
+pub(super) fn switched_off(
+    effective: &Effective,
+    adapter: &[Capability],
+) -> Option<(String, String)> {
+    if adapter.is_empty() || !requested_capabilities(effective, adapter).is_empty() {
+        return None;
+    }
+    let (mut causes, mut cures) = (Vec::new(), Vec::new());
+    for &capability in adapter {
+        let (key, off, on) = switch(capability);
+        let entry = effective.get(key)?;
+        // Every default is on, so a file switched it off.
+        let file = entry.path.as_deref().unwrap_or(Path::new(""));
+        let file = cell(&file.display().to_string());
+        let layer = entry.origin.as_str();
+        causes.push(format!("`{key}` is `{off}` in the {layer} layer ({file})"));
+        cures.push(format!("`{key}` to `{on}` in {file}"));
+    }
+    Some((causes.join(" and "), format!("set {}", cures.join(" or "))))
 }

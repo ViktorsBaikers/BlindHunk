@@ -23,6 +23,7 @@ use super::{Ctx, Does, Remedies, cut, item, lost_log, short, unread_store};
 use crate::cli::ErrorCode;
 use crate::setup::approval;
 use crate::setup::block::{self, Region, shown};
+use crate::setup::config::{Effective, switched_off};
 use crate::setup::guard::{Guarded, Refusal, denied};
 use crate::setup::install::{self, holds_body, installed_elsewhere};
 use crate::setup::journal::{Net, repair_command, repair_flag, replay, root_of, same_file};
@@ -301,6 +302,8 @@ pub(super) struct Adapters<'a> {
     repair: Option<String>,
     /// The unfinished installs without a file here, each an item of doctor's own.
     elsewhere: Vec<Item>,
+    /// Of the layers that `install` would apply.
+    pub(super) effective: Option<&'a Effective>,
 }
 
 impl<'a> Adapters<'a> {
@@ -321,7 +324,14 @@ impl<'a> Adapters<'a> {
             trust: HashMap::new(),
             repair: None,
             elsewhere: Vec::new(),
+            effective: None,
         }
+    }
+
+    /// The cause and the cure of a host that the configuration switches off.
+    fn off(&self, entry: &AdapterEntry) -> Option<(String, String)> {
+        let effective = self.effective?;
+        switched_off(effective, entry.capabilities)
     }
 
     fn entry(&self, id: &str) -> Option<&'a AdapterEntry> {
@@ -622,6 +632,8 @@ impl<'a> Adapters<'a> {
                 let why = "the journal records blocks that are not in the file";
                 let gone = item(Status::Missing, true, why, install);
                 self.add(entry.id, file, "", (gone, Does::Install));
+            } else if self.off(entry).is_some() {
+                // Nothing of it is here, and `install` adds nothing.
             } else if let Some(why) = &broken {
                 let remedy = rerun(format!("make {at} a file that parses"));
                 let item = item(Status::Unverified, false, why.clone(), remedy);
@@ -1019,7 +1031,8 @@ impl<'a> Adapters<'a> {
             }
         };
         let committed = &journal.net.committed;
-        install::preview(base, below_home, committed, hosts, scope, &read)
+        let effective = self.effective;
+        install::preview(base, below_home, committed, effective, hosts, scope, &read)
             .map_err(Withheld::Refused)
     }
 
@@ -1076,8 +1089,17 @@ impl<'a> Adapters<'a> {
                     Does::ThenInstall => "",
                     _ => "run ",
                 };
-                if let (Some(layer), Some(remedy)) = (blocked, &mut finding.item.remedy) {
-                    *remedy = format!("fix the item `{layer}` first, then {run}{remedy}");
+                // `update` acts on what is recorded, whatever is switched off.
+                let off = self.entry(id).and_then(|entry| self.off(entry));
+                let off = off.filter(|_| finding.does != Does::Update);
+                if let Some((cause, _)) = &off {
+                    let detail = finding.item.detail.take().unwrap_or_default();
+                    finding.item.detail = Some(format!("{detail}; {cause}"));
+                }
+                let layer = blocked.map(|layer| format!("fix the item `{layer}`"));
+                let first = layer.or_else(|| off.map(|(_, set)| set));
+                if let (Some(first), Some(remedy)) = (first, &mut finding.item.remedy) {
+                    *remedy = format!("{first} first, then {run}{remedy}");
                 }
             }
         }
@@ -1118,8 +1140,8 @@ impl<'a> Adapters<'a> {
                 .iter()
                 .filter(|(scope, _)| entry.scopes.contains(scope))
                 .find_map(|(_, journal)| journal.unknown.as_ref());
-            let (absent, does) = match unread {
-                Some(unknown) => {
+            let (absent, does) = match (unread, self.off(entry)) {
+                (Some(unknown), _) => {
                     let why = format!("{why}; the install journal cannot be read: {}", unknown.why);
                     // An unsure root: what is below this directory says nothing of the repository.
                     let status = if self.root.root_unsure.is_some() {
@@ -1130,7 +1152,12 @@ impl<'a> Adapters<'a> {
                     let item = item(status, false, why, unknown.remedy.clone());
                     (item, unknown.does)
                 }
-                None => {
+                (None, Some((cause, set))) => {
+                    let why = format!("{why}; {cause}");
+                    let item = item(Status::Missing, true, why, rerun(set));
+                    (item, Does::Nothing)
+                }
+                (None, None) => {
                     let (remedy, does) = match &self.repair {
                         Some(repair) => (repair.clone(), Does::Repair),
                         None => (install, Does::Install),
@@ -1153,13 +1180,15 @@ impl<'a> Adapters<'a> {
             let key = self.key(entry.id, scope);
             self.found.entry(key).or_default().push(finding);
         }
-        // `install` adds every default host at once, or none.
+        // `install` adds every default host at once, or none; a switched-off one adds nothing.
         let hosts: Vec<&AdapterEntry> = self
             .entries
             .iter()
             .filter(|e| e.support == Support::Supported && e.scopes.contains(&Scope::Project))
             .collect();
-        installable = installable && self.preview(&hosts, Scope::Project, project).is_ok();
+        installable = installable
+            && hosts.iter().any(|entry| self.off(entry).is_none())
+            && self.preview(&hosts, Scope::Project, project).is_ok();
         self.settle(journals, blocked);
         let mut items = Vec::new();
         for ((_, adapter, scope), findings) in self.found {

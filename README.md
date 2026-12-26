@@ -181,7 +181,9 @@ max_iterations = 1
 **Scope.** `--scope project`, the default, writes only below the repository root; `--scope user` writes only below
 `HOME`, and only this flag selects it: nothing in a repository can. The one released adapter is `agents-md`, a managed
 block in the project's `AGENTS.md`, and it has the project scope only, so no released adapter installs with
-`--scope user`. `claude-code`, `codex`, `pi`, `omp` and `opencode` are refused as `adapter_unsupported`. `update`,
+`--scope user`. A host whose capabilities are all switched off in `[integration]` (`skills = false` for `agents-md`)
+gets no block: `install` and `doctor` name the key, and `install uninstall` removes what is already there.
+`claude-code`, `codex`, `pi`, `omp` and `opencode` are refused as `adapter_unsupported`. `update`,
 `rollback`, `repair` and `uninstall` act on one scope at a time, on the adapters installed there or on those of
 `--host`; repeat them with `--scope user` for the user scope.
 
