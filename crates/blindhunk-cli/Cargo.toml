@@ -13,11 +13,12 @@ name = "blindhunk"
 path = "src/main.rs"
 
 [features]
-test-hooks = ["blindhunk-repo/test-hooks", "blindhunk-runner/test-hooks"]
+test-hooks = ["blindhunk-repo/test-hooks", "blindhunk-runner/test-hooks", "blindhunk-graph/test-hooks"]
 
 [dependencies]
 blake3 = "1.8"
 blindhunk-core = { path = "../blindhunk-core" }
+blindhunk-graph = { path = "../blindhunk-graph" }
 blindhunk-repo = { path = "../blindhunk-repo" }
 blindhunk-runner = { path = "../blindhunk-runner" }
 clap = { version = "4.6", features = ["derive"] }

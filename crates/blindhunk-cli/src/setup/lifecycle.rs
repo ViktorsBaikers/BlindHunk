@@ -191,7 +191,9 @@ fn from_home(mut error: CliError, home: &Path) -> CliError {
         let there = format!("`(cd {dir} && blindhunk install repair --yes)`");
         error.message = error.message.replace(PLAIN, &there);
         // `json!` of the path itself panics when it is not UTF-8.
-        error.details = Some(serde_json::json!({"root": home.display().to_string()}));
+        error.details = Some(Box::new(
+            serde_json::json!({"root": home.display().to_string()}),
+        ));
         error.remedy = Some(
             "close other blindhunk processes, then run `(cd {root} && blindhunk install repair --yes)`, then rerun {run}",
         );

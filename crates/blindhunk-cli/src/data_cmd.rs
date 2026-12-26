@@ -264,7 +264,7 @@ fn purge_cmd(args: &PurgeArgs, format: Format) -> Result<String, CliError> {
         if let Some(user) = &done.remaining_user {
             details["remaining_user"] = serde_json::json!(user);
         }
-        e.details = Some(details);
+        e.details = Some(Box::new(details));
         return Err(e);
     }
     let report = PurgeReport {

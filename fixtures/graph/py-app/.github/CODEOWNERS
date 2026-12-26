@@ -1,0 +1,5 @@
+/models/ @team-identity
+/serializers/ @team-identity
+/identity/ @team-identity
+/billing/ @team-billing
+/pkgs/ @team-geo

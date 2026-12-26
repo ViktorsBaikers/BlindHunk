@@ -1,0 +1,81 @@
+# Commits of the py-app fixture, oldest first. `rest` takes every file no other commit names,
+# `add` the committed bytes of a file, `write` an earlier version of one.
+
+[[commit]]
+date = "2026-01-05T12:00:00Z"
+message = "build: start the app"
+rest = true
+generate = [
+  { dir = "filler/fmt", name = "fmt_{i}.py", count = 23, text = "VALUE={i}\n" },
+  { dir = "filler/old", name = "old_{i}.py", count = 12, text = "NAME_{i} = {i}\n" },
+]
+[commit.write]
+"utils/b.py" = "def b_value()->int:\n    return 1\n"
+"billing/age.py" = "def is_adult(age: int) -> bool:\n    return age > 18\n"
+
+[[commit]]
+date = "2026-01-12T12:00:00Z"
+message = "feat: add the user model and serializer"
+[commit.write]
+"models/user.py" = "from dataclasses import dataclass\n\n\n@dataclass\nclass User:\n    id: int\n"
+"serializers/user.py" = "from models.user import User\n\n\nclass UserSerializer:\n    fields = [\"id\"]\n\n    def dump(self, user: User) -> dict:\n        return {\"id\": user.id}\n"
+
+[[commit]]
+date = "2026-01-19T12:00:00Z"
+message = "feat: add the a and c helpers"
+[commit.write]
+"utils/a.py" = "def a_value() -> int:\n    return 1\n"
+"utils/c.py" = "def c_value() -> int:\n    return 1\n"
+
+[[commit]]
+date = "2026-01-26T12:00:00Z"
+message = "feat: give users a name"
+[commit.write]
+"models/user.py" = "from dataclasses import dataclass\n\n\n@dataclass\nclass User:\n    id: int\n    name: str\n"
+"serializers/user.py" = "from models.user import User\n\n\nclass UserSerializer:\n    fields = [\"id\", \"name\"]\n\n    def dump(self, user: User) -> dict:\n        return {\"id\": user.id, \"name\": user.name}\n"
+
+[[commit]]
+date = "2026-02-02T12:00:00Z"
+message = "fix: age boundary"
+add = ["billing/age.py"]
+
+[[commit]]
+date = "2026-02-09T12:00:00Z"
+message = "refactor: dump users through the field list"
+add = ["serializers/user.py"]
+[commit.write]
+"models/user.py" = "from dataclasses import dataclass\n\n\n@dataclass\nclass User:\n    \"\"\"A person with an account.\"\"\"\n\n    id: int\n    name: str\n"
+
+[[commit]]
+date = "2026-02-16T12:00:00Z"
+message = "feat: let the a and c helpers count"
+add = ["utils/c.py"]
+[commit.write]
+"utils/a.py" = "def a_value() -> int:\n    return 2\n"
+
+[[commit]]
+date = "2026-02-23T12:00:00Z"
+message = "refactor: move the generated names"
+rename = [{ from = "filler/old", to = "filler/new" }]
+[commit.write]
+"utils/a.py" = "def a_value() -> int:\n    return 3\n"
+"utils/b.py" = "def b_value()->int:\n    return 2\n"
+
+[[commit]]
+date = "2026-03-02T12:00:00Z"
+message = "build: update the vendored library"
+generate = [{ dir = "vendor/lib", name = "lib_{i}.py", count = 1, text = "BUILD = {i}\n" }]
+[commit.write]
+"utils/a.py" = "def a_value()->int:\n    return 4\n"
+"utils/b.py" = "def b_value()->int:\n    return 3\n"
+
+[[commit]]
+date = "2026-03-09T12:00:00Z"
+message = "style: format"
+generate = [{ dir = "filler/fmt", name = "fmt_{i}.py", count = 23, text = "VALUE = {i}\n" }]
+add = ["utils/a.py", "utils/b.py"]
+
+[[commit]]
+date = "2026-03-16T12:00:00Z"
+message = "feat: let admins be users"
+add = ["models/user.py"]

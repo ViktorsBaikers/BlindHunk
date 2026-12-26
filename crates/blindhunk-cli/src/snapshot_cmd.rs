@@ -19,16 +19,16 @@ impl From<Refusal> for CliError {
     fn from(r: Refusal) -> Self {
         let remedy = match &r {
             Refusal::DamagedHead(_) => Some(
-                "run `git fsck` in the repository and repair the HEAD file, the branch ref or the file git names, then rerun `blindhunk snapshot`",
+                "run `git fsck` in the repository and repair the HEAD file, the branch ref or the file git names, then rerun {run}",
             ),
             Refusal::InvalidRevision(rev) if rev.starts_with(":/") => Some(
-                "search from a revision instead, as `<revision>^{/text}` (`HEAD^{/text}`), then rerun `blindhunk snapshot`",
+                "search from a revision instead, as `<revision>^{/text}` (`HEAD^{/text}`), then rerun {run}",
             ),
             Refusal::InvalidRevision(rev) if names_a_path(rev) => Some(
-                "give the revision alone, without `:<path>` (`--paths <path>`, relative to the repository root, limits the result to it); for the index (`:<path>`) use `--staged`; in a `^{/text}` search write `.` for a `{` or `}` of the text; then rerun `blindhunk snapshot`",
+                "give the revision alone, without `:<path>` (`--paths <path>`, relative to the repository root, {paths_effect}); for the index (`:<path>`) use `--staged`; in a `^{/text}` search write `.` for a `{` or `}` of the text; then rerun {run}",
             ),
             Refusal::WarnedRevision { .. } => Some(
-                "give the ref by its full name (`refs/heads/<name>`, `refs/tags/<name>`, `refs/remotes/<remote>/<name>`), or give the full commit ID you mean, which works whatever the warning is about (a reflog, `<ref>@{…}`, for example); then rerun `blindhunk snapshot`",
+                "give the ref by its full name (`refs/heads/<name>`, `refs/tags/<name>`, `refs/remotes/<remote>/<name>`), or give the full commit ID you mean, which works whatever the warning is about (a reflog, `<ref>@{…}`, for example); then rerun {run}",
             ),
             // The list it names is empty: say what fills it.
             Refusal::UnknownTaskStart { known, .. } if known.is_empty() => Some(
@@ -62,7 +62,7 @@ impl From<Refusal> for CliError {
             ),
         };
         Self {
-            details,
+            details: details.map(Box::new),
             remedy,
             ..Self::new(code, r.to_string())
         }
@@ -105,24 +105,24 @@ fn git_remedy(e: &GitError) -> Option<&'static str> {
             DotGitFault::Bare => {
                 "run blindhunk in a linked worktree of this repository (`git worktree list` shows them), or, if the directory is meant to be its work tree, set `core.bare` to false in the file that `git config --show-origin --get core.bare` names"
             }
-            DotGitFault::Inside => "run `blindhunk snapshot` on a directory of the work tree",
+            DotGitFault::Inside => "run {run} on a directory of the work tree",
             DotGitFault::Other => {
-                "check that what the message names is readable and, if it is a file, a regular one and not a link; a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree` (if it names nothing, run, from outside the repository, `git config --file <config> --unset core.worktree`), and run `git fsck`; an extension git does not know needs a newer git; then rerun `blindhunk snapshot`"
+                "check that what the message names is readable and, if it is a file, a regular one and not a link; a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree` (if it names nothing, run, from outside the repository, `git config --file <config> --unset core.worktree`), and run `git fsck`; an extension git does not know needs a newer git; then rerun {run}"
             }
         }),
         // HEAD's tree is read whatever is compared, so a HEAD that holds the path has to move.
         GitError::Repeated { tree: Some(_), .. } => Some(
-            "`git fsck` reports such a tree; compare commits that do not hold it. If HEAD holds it: name a detached HEAD first (`git branch <keep> HEAD`), then run `git branch <new> <commit>` for a commit that does not and `git symbolic-ref HEAD refs/heads/<new>` (files and staged changes stay, and HEAD is then on `<new>`), then rerun `blindhunk snapshot`",
+            "`git fsck` reports such a tree; compare commits that do not hold it. If HEAD holds it: name a detached HEAD first (`git branch <keep> HEAD`), then run `git branch <new> <commit>` for a commit that does not and `git symbolic-ref HEAD refs/heads/<new>` (files and staged changes stay, and HEAD is then on `<new>`), then rerun {run}",
         ),
         GitError::Repeated { tree: None, .. } => Some(
-            "keep a copy of the index (`cp \"$(git rev-parse --git-path index)\" <copy>`), then run `git -c core.fsmonitor=false --literal-pathspecs reset -- '<path>'` for that path from the top of the work tree (write a `'` of the path as `'\\''`): what is staged for it goes back to HEAD's version, other staged changes and all files stay; stage it again with `git -c core.fsmonitor=false --literal-pathspecs add -- '<path>'`, then rerun `blindhunk snapshot`",
+            "keep a copy of the index (`cp \"$(git rev-parse --git-path index)\" <copy>`), then run `git -c core.fsmonitor=false --literal-pathspecs reset -- '<path>'` for that path from the top of the work tree (write a `'` of the path as `'\\''`): what is staged for it goes back to HEAD's version, other staged changes and all files stay; stage it again with `git -c core.fsmonitor=false --literal-pathspecs add -- '<path>'`, then rerun {run}",
         ),
         // A commit cannot be edited: only what it names can come back.
         GitError::ParentNotACommit { .. } => Some(
-            "restore the object if it is missing, or compare two commits with `blindhunk snapshot --base <A> --head <B>`",
+            "restore the object if it is missing, or compare two commits with `blindhunk {command} --base <A> --head <B>`",
         ),
         GitError::ForeignWorkTree(_) => Some(
-            "unset `core.worktree` (`git config --unset core.worktree`) in that repository, then rerun `blindhunk snapshot`",
+            "unset `core.worktree` (`git config --unset core.worktree`) in that repository, then rerun {run}",
         ),
         // Only Git's own message tells this cause.
         GitError::Failed { stderr, .. } if stderr.contains("detected dubious ownership") => {
@@ -266,4 +266,99 @@ pub fn execute(args: &SnapshotArgs, out: &mut dyn Write) -> Result<u8, CliError>
         0
     };
     write_report(out, &body, "snapshot", code)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use blindhunk_repo::git::{DotGitFault, GitError};
+    use blindhunk_repo::snapshot::{Refusal, SnapshotError};
+
+    use crate::cli::CliError;
+
+    fn failures() -> Vec<(CliError, &'static str)> {
+        let git = |e: GitError| CliError::from(SnapshotError::Git(e));
+        let dot_git = |fault| {
+            git(GitError::UnusableDotGit {
+                path: PathBuf::from("/r/.git"),
+                fault,
+                why: "w".into(),
+            })
+        };
+        let repeated = |tree: Option<&str>| {
+            git(GitError::Repeated {
+                tree: tree.map(str::to_owned),
+                path: b"p".to_vec(),
+            })
+        };
+        vec![
+            (
+                Refusal::DamagedHead(None).into(),
+                "run `git fsck` in the repository and repair the HEAD file, the branch ref or the file git names, then rerun `blindhunk snapshot`",
+            ),
+            (
+                Refusal::InvalidRevision(":/x".into()).into(),
+                "search from a revision instead, as `<revision>^{/text}` (`HEAD^{/text}`), then rerun `blindhunk snapshot`",
+            ),
+            (
+                Refusal::InvalidRevision("HEAD:dir".into()).into(),
+                "give the revision alone, without `:<path>` (`--paths <path>`, relative to the repository root, limits the result to it); for the index (`:<path>`) use `--staged`; in a `^{/text}` search write `.` for a `{` or `}` of the text; then rerun `blindhunk snapshot`",
+            ),
+            (
+                Refusal::WarnedRevision {
+                    rev: "v1".into(),
+                    said: "ambiguous".into(),
+                }
+                .into(),
+                "give the ref by its full name (`refs/heads/<name>`, `refs/tags/<name>`, `refs/remotes/<remote>/<name>`), or give the full commit ID you mean, which works whatever the warning is about (a reflog, `<ref>@{…}`, for example); then rerun `blindhunk snapshot`",
+            ),
+            (
+                dot_git(DotGitFault::Inside),
+                "run `blindhunk snapshot` on a directory of the work tree",
+            ),
+            (
+                dot_git(DotGitFault::Other),
+                "check that what the message names is readable and, if it is a file, a regular one and not a link; a `.git` file (not a link to one) holds `gitdir: <path>` of an existing directory; in the repository check `HEAD`, `objects`, `refs` and `config`, also `core.worktree` (if it names nothing, run, from outside the repository, `git config --file <config> --unset core.worktree`), and run `git fsck`; an extension git does not know needs a newer git; then rerun `blindhunk snapshot`",
+            ),
+            (
+                repeated(Some("t")),
+                "`git fsck` reports such a tree; compare commits that do not hold it. If HEAD holds it: name a detached HEAD first (`git branch <keep> HEAD`), then run `git branch <new> <commit>` for a commit that does not and `git symbolic-ref HEAD refs/heads/<new>` (files and staged changes stay, and HEAD is then on `<new>`), then rerun `blindhunk snapshot`",
+            ),
+            (
+                repeated(None),
+                "keep a copy of the index (`cp \"$(git rev-parse --git-path index)\" <copy>`), then run `git -c core.fsmonitor=false --literal-pathspecs reset -- '<path>'` for that path from the top of the work tree (write a `'` of the path as `'\\''`): what is staged for it goes back to HEAD's version, other staged changes and all files stay; stage it again with `git -c core.fsmonitor=false --literal-pathspecs add -- '<path>'`, then rerun `blindhunk snapshot`",
+            ),
+            (
+                git(GitError::ParentNotACommit {
+                    commit: "c".into(),
+                    parent: "p".into(),
+                }),
+                "restore the object if it is missing, or compare two commits with `blindhunk snapshot --base <A> --head <B>`",
+            ),
+            (
+                git(GitError::ForeignWorkTree(PathBuf::from("/e"))),
+                "unset `core.worktree` (`git config --unset core.worktree`) in that repository, then rerun `blindhunk snapshot`",
+            ),
+        ]
+    }
+
+    #[test]
+    fn remedies_name_the_command_that_failed() {
+        for (error, printed) in failures() {
+            let snapshot = error.in_command("snapshot");
+            assert_eq!(snapshot.resolved_remedy(), printed, "{snapshot:?}");
+        }
+        for (error, printed) in failures() {
+            let impact = error.in_command("impact");
+            // Under `impact`, `--paths` picks targets and limits nothing.
+            let printed = printed
+                .replace("blindhunk snapshot", "blindhunk impact")
+                .replace(
+                    "limits the result to it",
+                    "selects the symbols in it as targets",
+                );
+            assert_eq!(impact.resolved_remedy(), printed, "{impact:?}");
+        }
+    }
 }

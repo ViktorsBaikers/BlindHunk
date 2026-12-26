@@ -1,0 +1,5 @@
+# Commits of the ts-mono fixture, oldest first; `rest` takes every file no other commit names.
+[[commit]]
+date = "2026-01-05T12:00:00Z"
+message = "build: start the workspace"
+rest = true

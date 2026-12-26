@@ -1,0 +1,1 @@
+//! CODEOWNERS in GitHub syntax.

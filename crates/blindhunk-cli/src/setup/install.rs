@@ -174,7 +174,7 @@ pub(super) fn select<'a>(
                 host => format!("unknown host `{}`", shown(host)),
             };
             let mut error = invalid(format!("{what}; the known hosts are {}", known.join(", ")));
-            error.details = Some(json!({"known_ids": known}));
+            error.details = Some(Box::new(json!({"known_ids": known})));
             return Err(error);
         };
         if !named.iter().any(|e| e.id == entry.id) {
@@ -198,7 +198,7 @@ pub(super) fn select<'a>(
             .iter()
             .map(|(id, owner)| json!({"id": id, "owner": owner}))
             .collect();
-        error.details = Some(json!({"unsupported": listed}));
+        error.details = Some(Box::new(json!({"unsupported": listed})));
         return Err(error);
     }
     if let Some(entry) = named.iter().find(|e| !e.scopes.contains(&scope)) {
@@ -1037,7 +1037,7 @@ pub(super) fn kept(
         (true, _) => done,
         (false, _) => preview,
     });
-    error.details = Some(json!({"files": files}));
+    error.details = Some(Box::new(json!({"files": files})));
     Err(error)
 }
 

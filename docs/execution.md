@@ -145,7 +145,7 @@ the file has the reason. A finding of an `isolated` run prints a reproduce comma
 | Refusal `code` | Cause | Remedy |
 | --- | --- | --- |
 | `tier_forbids_execution` | The plan asks the `inspect` tier to execute | library callers only: use an executing tier |
-| `runner_not_approved` | The program is not the approved runner, or an argument comes from tool output | library callers only: pass the approved runner and no tool output |
+| `runner_not_approved` | The program is not the approved runner, or an argument comes from tool output; for `impact`, `runners.toml` has no `python3` entry | `impact`: add the `[[runner]]` entry `python3` to `runners.toml`; library callers: pass the approved runner and no tool output |
 | `isolation_required` | An untrusted candidate or a preparation plan targets a tier other than `isolated` | library callers only: use the `isolated` tier |
 | `isolation_unavailable` | The isolated backend cannot meet its requirements | the report's `remedy`: meet the [prerequisites](#first-isolated-run), run `prepare --apply`, change the named cap, or fix what Docker reports for the failed step |
 | `unsupported_platform` | The operating system does not support the tier | run on Linux |

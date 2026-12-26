@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use blindhunk_core::report::RuntimeKind;
+use blindhunk_graph::model::{DEPTH_DEFAULT, DEPTH_MAX, HEURISTIC_V1, LIMIT_DEFAULT, LIMIT_MAX};
 use blindhunk_repo::store::RootError;
 use clap::error::{ContextKind, ErrorKind};
 use clap::{ArgAction, ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -45,10 +46,15 @@ pub enum ErrorCode {
     RollbackUnavailable,
     UserModified,
     UnsafePath,
+    SymbolNotFound,
+    SymbolAmbiguous,
+    InvalidCursor,
+    TierForbidsExecution,
+    EmbeddingUnavailable,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 30] = [
         Self::InvalidArgument,
         Self::UnknownArgument,
         Self::ConflictingArguments,
@@ -74,6 +80,11 @@ impl ErrorCode {
         Self::RollbackUnavailable,
         Self::UserModified,
         Self::UnsafePath,
+        Self::SymbolNotFound,
+        Self::SymbolAmbiguous,
+        Self::InvalidCursor,
+        Self::TierForbidsExecution,
+        Self::EmbeddingUnavailable,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -103,6 +114,11 @@ impl ErrorCode {
             Self::RollbackUnavailable => "rollback_unavailable",
             Self::UserModified => "user_modified",
             Self::UnsafePath => "unsafe_path",
+            Self::SymbolNotFound => "symbol_not_found",
+            Self::SymbolAmbiguous => "symbol_ambiguous",
+            Self::InvalidCursor => "invalid_cursor",
+            Self::TierForbidsExecution => "tier_forbids_execution",
+            Self::EmbeddingUnavailable => "embedding_unavailable",
         }
     }
 
@@ -183,6 +199,33 @@ impl ErrorCode {
             }
             (Some("data"), Self::StoreBusy) => {
                 "retry the `blindhunk data` command when the other blindhunk process using the store has finished"
+            }
+            (Some("impact"), Self::InvalidArgument | Self::UnknownArgument) => {
+                "`blindhunk impact --help` lists the accepted values and flags"
+            }
+            (Some("impact"), Self::ConflictingArguments) => {
+                "drop one of the conflicting options; see `blindhunk impact --help`"
+            }
+            (Some("impact"), Self::IoError) => {
+                "check that the path exists and is readable, then rerun `blindhunk impact`"
+            }
+            (Some("impact"), Self::InvalidRevision) => {
+                "check the spelling of the revision, then run `git fetch --no-prune --all --tags` if it is a remote revision, then rerun `blindhunk impact`"
+            }
+            (Some("impact"), Self::MissingMergeBase) => {
+                "compare two explicit revisions with `blindhunk impact --base <A> --head <B>`"
+            }
+            (Some("impact"), Self::ShallowHistory) => {
+                "check the spelling of the revision, then fetch the missing history with `git fetch --no-prune --unshallow`; a fetch brings no reflog entries (`<ref>@{<n>}`, `<ref>@{<date>}`): for one of those give the commit ID, then rerun `blindhunk impact`"
+            }
+            (Some("impact"), Self::StoreError) => {
+                "fix the store path or file named in the message, then rerun `blindhunk impact`"
+            }
+            (Some("impact"), Self::StoreBusy) => {
+                "retry `blindhunk impact` when the other blindhunk process using the store has finished"
+            }
+            (Some("impact"), Self::GitFailed) => {
+                "fix the `git` failure named in the message; if it names none, check that `git --version` reports 2.44 or newer; then rerun `blindhunk impact`, and see `blindhunk impact --help`"
             }
             (Some(c), _) if is_setup(c) => return self.setup_remedy(c, &run),
             _ => return self.default_remedy(&run),
@@ -293,6 +336,31 @@ impl ErrorCode {
                     "replace the path named in the message (a symlink, a hard link or a file with an ACL) with a plain regular file inside the scope root, then rerun {run}"
                 );
             }
+            Self::SymbolNotFound => {
+                return format!(
+                    "no symbol matched; pick a name from `details.nearest`, then rerun {run}"
+                );
+            }
+            Self::SymbolAmbiguous => {
+                return format!(
+                    "several symbols matched; pass one ID from `details.matches` as `--symbol`, then rerun {run}"
+                );
+            }
+            Self::InvalidCursor => {
+                return format!(
+                    "the snapshot changed since this cursor was issued; rerun {run} without `--cursor`"
+                );
+            }
+            Self::TierForbidsExecution => {
+                return format!(
+                    "`--observe` runs project tests and needs an execution tier; rerun {run} with `--tier trusted-local` or `--tier isolated`"
+                );
+            }
+            Self::EmbeddingUnavailable => {
+                return format!(
+                    "the model file named in the message is missing; fix `model` in the user `embedding.toml` or remove that file to disable embedding, then rerun {run}"
+                );
+            }
         };
         text.to_owned()
     }
@@ -339,11 +407,12 @@ fn is_setup(command: &str) -> bool {
 pub struct CliError {
     pub code: ErrorCode,
     pub message: String,
-    pub details: Option<Value>,
+    pub details: Option<Box<Value>>,
     /// The subcommand that failed (`snapshot`), `None` for the demo and for errors before one is known.
     pub command: Option<&'static str>,
     /// A remedy that fits this failure's cause; `None` takes the one of the command and code.
-    /// `{run}` stands for the failing command with its flags, `{flags}` for the flags alone.
+    /// `{run}` stands for the failing command with its flags, `{flags}` for the flags alone,
+    /// `{paths_effect}` for what `--paths` does in that command.
     pub remedy: Option<&'static str>,
     /// The `--host`, `--scope` and `--policy` flags of the failing run, printable; `None` until
     /// one is set.
@@ -384,18 +453,18 @@ impl CliError {
         match e {
             RootError::Store(e) => e.into(),
             RootError::NoRoot { selector, known } => Self {
-                details: Some(json!({"root": selector, "root_ids": ids(&known)})),
+                details: Some(Box::new(json!({"root": selector, "root_ids": ids(&known)}))),
                 ..Self::new(
                     ErrorCode::InvalidArgument,
                     format!("no {noun} matches `{}`", cell(&selector)),
                 )
             },
             RootError::Ambiguous { selector, roots } => Self {
-                details: Some(json!({
+                details: Some(Box::new(json!({
                     "root": selector,
                     "root_ids": ids(&roots),
                     "paths": roots.iter().map(|r| r.root_path.clone()).collect::<Vec<_>>(),
-                })),
+                }))),
                 ..Self::new(
                     ErrorCode::AmbiguousRoot,
                     format!(
@@ -449,7 +518,7 @@ impl CliError {
         Self {
             code,
             message,
-            details: (!details.is_empty()).then_some(Value::Object(details)),
+            details: (!details.is_empty()).then(|| Box::new(Value::Object(details))),
             command: None,
             remedy: None,
             flags: None,
@@ -468,7 +537,16 @@ impl CliError {
                 pending_remedy(flag, root, &run, self.unsure)
             }
             (None, Some(remedy)) => {
-                let mut text = remedy.replace("{run}", &run).replace("{flags}", flags);
+                let command = self.command.unwrap_or("snapshot");
+                let paths_effect = match command {
+                    "impact" => "selects the symbols in it as targets",
+                    _ => "limits the result to it",
+                };
+                let mut text = remedy
+                    .replace("{run}", &run)
+                    .replace("{command}", command)
+                    .replace("{paths_effect}", paths_effect)
+                    .replace("{flags}", flags);
                 // A directory to run a command in, as `details.root` has it.
                 if let Some(root) = self.details.as_ref().and_then(|d| d["root"].as_str()) {
                     let root = crate::render::cell(&crate::render::shell_word(root));
@@ -531,6 +609,8 @@ impl CliError {
             "txn_id",
             "paths",
             "files",
+            "matches",
+            "nearest",
         ] {
             if !remedy.contains(&format!("details.{key}")) {
                 continue;
@@ -595,6 +675,8 @@ pub enum Command {
     Demo(DemoArgs),
     /// Print the snapshot record of a directory
     Snapshot(SnapshotArgs),
+    /// Show what a change affects: callers, context, missed changes, reuse and tests
+    Impact(ImpactArgs),
     /// Inspect, prune and repair the disposable result cache
     Cache(CacheArgs),
     /// Export private run history or purge the user-private store
@@ -830,6 +912,138 @@ pub struct SnapshotArgs {
     /// Accepted for compatibility; snapshot output is never coloured
     #[arg(long)]
     pub no_color: bool,
+}
+
+const IMPACT_AFTER_HELP: &str = "\
+Exit codes:
+  0  record printed, also when it names files it could not analyse
+  2  inconclusive: store_busy, the only retryable error
+  3  invalid invocation or refusal; stderr carries the error code and its remedy
+  130  an --observe or --compare run was cancelled
+
+Error codes:
+  invalid_argument (exit 3)
+  unknown_argument (exit 3)
+  conflicting_arguments (exit 3)
+  io_error (exit 3)
+  invalid_revision (exit 3)
+  missing_merge_base (exit 3)
+  shallow_history (exit 3)
+  config_invalid (exit 3)
+  config_forbidden (exit 3)
+  config_relaxation_refused (exit 3)
+  store_error (exit 3)
+  store_busy (exit 2)
+  git_failed (exit 3)
+  symbol_not_found (exit 3)
+  symbol_ambiguous (exit 3)
+  invalid_cursor (exit 3)
+  tier_forbids_execution (exit 3)
+  embedding_unavailable (exit 3)";
+
+/// `--query`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum QueryArg {
+    Callers,
+    Callees,
+    Importers,
+    Consumers,
+    Context,
+    Missed,
+    Reuse,
+    Tests,
+    Graph,
+}
+
+/// `--tier` of `impact`: unlike the demo it may be `inspect`, which runs nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ImpactTierArg {
+    Inspect,
+    TrustedLocal,
+    Isolated,
+}
+
+/// A count in `1..=MAX`.
+fn up_to<const MAX: u32>(text: &str) -> Result<u32, String> {
+    text.parse()
+        .ok()
+        .filter(|n| (1..=MAX).contains(n))
+        .ok_or_else(|| format!("use a value in 1..={MAX}"))
+}
+
+#[derive(Args, Debug)]
+#[command(after_help = IMPACT_AFTER_HELP)]
+pub struct ImpactArgs {
+    /// Directory to analyse (default: the current directory)
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
+    /// Analyse the index against HEAD instead of the worktree
+    #[arg(long)]
+    pub staged: bool,
+    /// Compare against this revision instead of HEAD
+    #[arg(long, value_name = "REV")]
+    pub base: Option<String>,
+    /// Compare with this revision instead of the worktree (needs --base)
+    #[arg(long, value_name = "REV")]
+    pub head: Option<String>,
+    /// Use the merge base of --base and the head (or HEAD) as the base
+    #[arg(long)]
+    pub merge_base: bool,
+    /// Compare this commit with its first parent
+    #[arg(long, value_name = "REV")]
+    pub commit: Option<String>,
+    /// List untracked files that are not ignored as added
+    #[arg(long)]
+    pub include_untracked: bool,
+    /// Ask about the symbols of files at or below P (repeatable); the whole root is analysed
+    #[arg(long, value_name = "P")]
+    pub paths: Vec<String>,
+    /// Ask about this symbol, by name or ID
+    #[arg(long, value_name = "NAME|BH-SYM-…")]
+    pub symbol: Option<String>,
+    /// What to ask; without it, the sections of the change
+    #[arg(long, value_enum)]
+    pub query: Option<QueryArg>,
+    /// Hops to follow, at most 10
+    #[arg(long, value_name = "N", default_value_t = DEPTH_DEFAULT, value_parser = up_to::<DEPTH_MAX>)]
+    pub depth: u32,
+    /// Items a page, at most 500
+    #[arg(long, value_name = "N", default_value_t = LIMIT_DEFAULT, value_parser = up_to::<LIMIT_MAX>)]
+    pub limit: u32,
+    /// The next_cursor of the page before
+    #[arg(long, value_name = "TOKEN")]
+    pub cursor: Option<String>,
+    /// Commits of history to read, at most 5000
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = HEURISTIC_V1.history_default,
+        value_parser = up_to::<{ HEURISTIC_V1.history_max }>
+    )]
+    pub history: u32,
+    /// Run the selected tests and record the calls they make (needs --tier)
+    #[arg(long)]
+    pub observe: bool,
+    /// Run reuse candidates against each other (needs --query reuse)
+    #[arg(long)]
+    pub compare: bool,
+    /// Execution tier of --observe and --compare
+    #[arg(long, value_enum, value_name = "TIER")]
+    pub tier: Option<ImpactTierArg>,
+    #[arg(long, value_enum, default_value = "text")]
+    pub format: Format,
+    /// Same as `--format json`
+    #[arg(long, conflicts_with = "format")]
+    pub json: bool,
+    /// Plain text without colour, as with a non-empty NO_COLOR
+    #[arg(long)]
+    pub no_color: bool,
+}
+
+impl ImpactArgs {
+    pub fn format(&self) -> Format {
+        if self.json { Format::Json } else { self.format }
+    }
 }
 
 const CACHE_AFTER_HELP: &str = "\
@@ -1307,6 +1521,98 @@ mod tests {
     }
 
     #[test]
+    fn impact_codes_exit_three_with_command_remedies() {
+        let new = [
+            (
+                SymbolNotFound,
+                "symbol_not_found",
+                "no symbol matched; pick a name from `details.nearest`, then rerun `blindhunk <cmd>`",
+            ),
+            (
+                SymbolAmbiguous,
+                "symbol_ambiguous",
+                "several symbols matched; pass one ID from `details.matches` as `--symbol`, then rerun `blindhunk <cmd>`",
+            ),
+            (
+                InvalidCursor,
+                "invalid_cursor",
+                "the snapshot changed since this cursor was issued; rerun `blindhunk <cmd>` without `--cursor`",
+            ),
+            (
+                TierForbidsExecution,
+                "tier_forbids_execution",
+                "`--observe` runs project tests and needs an execution tier; rerun `blindhunk <cmd>` with `--tier trusted-local` or `--tier isolated`",
+            ),
+            (
+                EmbeddingUnavailable,
+                "embedding_unavailable",
+                "the model file named in the message is missing; fix `model` in the user `embedding.toml` or remove that file to disable embedding, then rerun `blindhunk <cmd>`",
+            ),
+        ];
+        // What `impact` says of the codes it shares with other commands.
+        let shared = [
+            (
+                InvalidArgument,
+                "`blindhunk impact --help` lists the accepted values and flags",
+            ),
+            (
+                UnknownArgument,
+                "`blindhunk impact --help` lists the accepted values and flags",
+            ),
+            (
+                ConflictingArguments,
+                "drop one of the conflicting options; see `blindhunk impact --help`",
+            ),
+            (
+                IoError,
+                "check that the path exists and is readable, then rerun `blindhunk impact`",
+            ),
+            (
+                InvalidRevision,
+                "check the spelling of the revision, then run `git fetch --no-prune --all --tags` if it is a remote revision, then rerun `blindhunk impact`",
+            ),
+            (
+                MissingMergeBase,
+                "compare two explicit revisions with `blindhunk impact --base <A> --head <B>`",
+            ),
+            (
+                ShallowHistory,
+                "check the spelling of the revision, then fetch the missing history with `git fetch --no-prune --unshallow`; a fetch brings no reflog entries (`<ref>@{<n>}`, `<ref>@{<date>}`): for one of those give the commit ID, then rerun `blindhunk impact`",
+            ),
+            (
+                ConfigInvalid,
+                "fix the key named in the message, then rerun `blindhunk impact`",
+            ),
+            (
+                StoreError,
+                "fix the store path or file named in the message, then rerun `blindhunk impact`",
+            ),
+            (
+                StoreBusy,
+                "retry `blindhunk impact` when the other blindhunk process using the store has finished",
+            ),
+            (
+                GitFailed,
+                "fix the `git` failure named in the message; if it names none, check that `git --version` reports 2.44 or newer; then rerun `blindhunk impact`, and see `blindhunk impact --help`",
+            ),
+        ];
+        for (code, name, remedy) in new {
+            assert!(ErrorCode::ALL.contains(&code), "{name}");
+            let error = CliError::new(code, "m").in_command("impact");
+            let body: Value = serde_json::from_str(&printed(&error, true)).unwrap();
+            assert_eq!(
+                body["error"],
+                json!({"code": name, "message": "m", "exit_code": 3, "retryable": false,
+                    "details": null, "remedy": remedy.replace("<cmd>", "impact")}),
+            );
+        }
+        for (code, remedy) in shared {
+            let error = CliError::new(code, "m").in_command("impact");
+            assert_eq!(error.resolved_remedy(), remedy, "{code:?}");
+        }
+    }
+
+    #[test]
     fn setup_codes_exit_three_with_command_remedies() {
         let new = [
             (
@@ -1432,7 +1738,7 @@ mod tests {
 
         let text = |code, details| {
             let mut error = CliError::new(code, "m").in_command("install");
-            error.details = Some(details);
+            error.details = Some(Box::new(details));
             let printed = printed(&error, false);
             let (listed, _) = printed.split_once("\nremedy: ").unwrap();
             listed.to_owned()

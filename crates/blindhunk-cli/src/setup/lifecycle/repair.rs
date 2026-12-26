@@ -122,7 +122,7 @@ impl<'a> Plans<'a> {
                     error.message
                 );
                 let rows: Vec<FileRow> = txn.parts.iter().flat_map(|(_, r)| r.clone()).collect();
-                error.details = Some(json!({"txn_id": id, "paths": shown_paths(&rows)}));
+                error.details = Some(Box::new(json!({"txn_id": id, "paths": shown_paths(&rows)})));
                 error.pending = Some(flag);
                 // The abort may have reached the disk in spite of the error.
                 error.unsure = true;
@@ -535,7 +535,7 @@ pub(super) fn stuck(pending: &[String], faults: Vec<CliError>) -> CliError {
             error.message
         );
     }
-    error.details = Some(json!({"txn_id": pending.first()}));
+    error.details = Some(Box::new(json!({"txn_id": pending.first()})));
     // A fault that knows its own way out keeps it, and a lost race needs a rerun only.
     if error.code != ErrorCode::ConcurrentEdit {
         error.remedy.get_or_insert(MAKE_WRITABLE);

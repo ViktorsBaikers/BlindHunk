@@ -651,7 +651,7 @@ pub(super) fn apply(
                     "the files are written, but transaction {id} of the {name} scope could not be marked committed, so it may be pending (`blindhunk install repair{flag} --yes` returns them if it is): {}",
                     error.message
                 );
-                error.details = Some(json!({"txn_id": id, "paths": paths()}));
+                error.details = Some(Box::new(json!({"txn_id": id, "paths": paths()})));
                 error.pending = Some(flag);
                 // The commit may have reached the disk in spite of the error.
                 error.unsure = true;
@@ -685,7 +685,7 @@ pub(super) fn apply(
         if why.is_empty() { "" } else { ": " },
         why.join("; ")
     );
-    error.details = Some(json!({"txn_id": id, "paths": paths()}));
+    error.details = Some(Box::new(json!({"txn_id": id, "paths": paths()})));
     error.pending = Some(flag);
     Err(error)
 }
@@ -763,7 +763,7 @@ pub(super) fn refuse_if_pending(
     if let Some(go) = go {
         details["root"] = go.into();
     }
-    error.details = Some(details);
+    error.details = Some(Box::new(details));
     Err(error)
 }
 

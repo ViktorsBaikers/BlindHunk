@@ -6,6 +6,7 @@ pub mod data_cmd;
 pub mod demo;
 pub mod expect;
 pub mod fixture;
+pub mod impact_cmd;
 pub mod native;
 pub mod prepare;
 pub mod render;
@@ -345,7 +346,7 @@ pub fn run() -> ExitCode {
         }
         Err(e) => {
             let mut error = CliError::from_clap(&e);
-            for command in ["snapshot", "cache", "data"] {
+            for command in ["snapshot", "impact", "cache", "data"] {
                 if argv.get(1).is_some_and(|a| a == command) {
                     error = error.in_command(command);
                 }
@@ -379,6 +380,10 @@ pub fn run() -> ExitCode {
         }
         Command::Snapshot(args) => (
             snapshot_cmd::execute(args, &mut out).map_err(|e| e.in_command("snapshot")),
+            args.format(),
+        ),
+        Command::Impact(args) => (
+            impact_cmd::execute(args, &mut out, &mut err).map_err(|e| named(e, "impact")),
             args.format(),
         ),
         Command::Cache(args) => (

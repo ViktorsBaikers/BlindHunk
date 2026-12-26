@@ -1,0 +1,8 @@
+{
+  "name": "@acme/web",
+  "version": "1.0.0",
+  "private": true,
+  "exports": { ".": "./src/view.ts" },
+  "dependencies": { "@acme/shared": "1.0.0" },
+  "devDependencies": { "vitest": "^3" }
+}

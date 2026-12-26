@@ -1,0 +1,1732 @@
+{
+  "$defs": {
+    "Advice": {
+      "enum": [
+        "keep_separate",
+        "boundary_blocked",
+        "suggest_reuse"
+      ],
+      "type": "string"
+    },
+    "Asked": {
+      "additionalProperties": false,
+      "description": "The `query` object.",
+      "properties": {
+        "depth": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QueryKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "depth",
+        "kind",
+        "limit",
+        "paths",
+        "symbol"
+      ],
+      "type": "object"
+    },
+    "Boundaries": {
+      "additionalProperties": false,
+      "properties": {
+        "cross_owner_edges": {
+          "items": {
+            "$ref": "#/$defs/Item"
+          },
+          "type": "array"
+        },
+        "owners": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "package": {
+          "type": "string"
+        },
+        "paths": {
+          "description": "The files of the targets of this entry, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "public": {
+          "description": "The public targets; a target that is not here is not public.",
+          "items": {
+            "$ref": "#/$defs/PublicTarget"
+          },
+          "type": "array"
+        },
+        "undeclared_dependency": {
+          "items": {
+            "$ref": "#/$defs/Item"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "cross_owner_edges",
+        "owners",
+        "package",
+        "paths",
+        "public",
+        "undeclared_dependency"
+      ],
+      "type": "object"
+    },
+    "Comparison": {
+      "additionalProperties": false,
+      "properties": {
+        "first_difference": {
+          "items": true,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "inputs": {
+          "items": {
+            "items": true,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "invalid_inputs": {
+          "description": "The inputs on which a helper raised; they are not compared.",
+          "items": {
+            "items": true,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "description": "`tier_inspect`, `input_domain_unknown`, a runner refusal code or the like.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ComparisonStatus"
+        }
+      },
+      "required": [
+        "first_difference",
+        "inputs",
+        "invalid_inputs",
+        "reason",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ComparisonStatus": {
+      "enum": [
+        "agree",
+        "differ",
+        "not_run",
+        "inconclusive"
+      ],
+      "type": "string"
+    },
+    "Context": {
+      "additionalProperties": false,
+      "properties": {
+        "boundaries": {
+          "description": "One entry for each pair of package and owner set of the targets, sorted by package path, then owners.",
+          "items": {
+            "$ref": "#/$defs/Boundaries"
+          },
+          "type": "array"
+        },
+        "callers": {
+          "items": {
+            "$ref": "#/$defs/Item"
+          },
+          "type": "array"
+        },
+        "regressions": {
+          "items": {
+            "$ref": "#/$defs/Regression"
+          },
+          "type": "array"
+        },
+        "test_plan": {
+          "$ref": "#/$defs/TestPlan"
+        },
+        "utilities": {
+          "items": {
+            "$ref": "#/$defs/ReuseCandidate"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "boundaries",
+        "callers",
+        "regressions",
+        "test_plan",
+        "utilities"
+      ],
+      "type": "object"
+    },
+    "Discounted": {
+      "additionalProperties": false,
+      "description": "Commits that add nothing to support, by why.",
+      "properties": {
+        "formatting": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mass_rename": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vendored": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "formatting",
+        "mass_rename",
+        "vendored"
+      ],
+      "type": "object"
+    },
+    "EdgeKind": {
+      "enum": [
+        "contains",
+        "imports",
+        "calls",
+        "references",
+        "inherits",
+        "implements",
+        "aliases",
+        "re_exports",
+        "exports_public",
+        "depends_on",
+        "routes_to",
+        "enqueues",
+        "handles",
+        "reads_data",
+        "writes_data",
+        "implements_contract",
+        "reads_config",
+        "tests",
+        "documents"
+      ],
+      "type": "string"
+    },
+    "Embedding": {
+      "additionalProperties": false,
+      "properties": {
+        "ignored_repo_config": {
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmbeddingReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/EmbeddingStatus"
+        }
+      },
+      "required": [
+        "ignored_repo_config",
+        "reason",
+        "status"
+      ],
+      "type": "object"
+    },
+    "EmbeddingReason": {
+      "enum": [
+        "malformed_output",
+        "isolation_unavailable",
+        "model_copy_failed"
+      ],
+      "type": "string"
+    },
+    "EmbeddingStatus": {
+      "enum": [
+        "disabled",
+        "not_requested",
+        "ran",
+        "unavailable"
+      ],
+      "type": "string"
+    },
+    "Extractors": {
+      "additionalProperties": false,
+      "properties": {
+        "py": {
+          "type": "string"
+        },
+        "recognizers": {
+          "type": "string"
+        },
+        "ts": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "py",
+        "recognizers",
+        "ts"
+      ],
+      "type": "object"
+    },
+    "Graph": {
+      "additionalProperties": false,
+      "properties": {
+        "calibrated": {
+          "const": false,
+          "type": "boolean"
+        },
+        "classification_version": {
+          "const": "v1",
+          "type": "string"
+        },
+        "confidence_table": {
+          "const": "v1",
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "extractors": {
+          "$ref": "#/$defs/Extractors"
+        },
+        "heuristic": {
+          "const": "heuristic_v1",
+          "type": "string"
+        }
+      },
+      "required": [
+        "calibrated",
+        "classification_version",
+        "confidence_table",
+        "digest",
+        "extractors",
+        "heuristic"
+      ],
+      "type": "object"
+    },
+    "History": {
+      "additionalProperties": false,
+      "properties": {
+        "commits_read": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "discounted": {
+          "$ref": "#/$defs/Discounted"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remedy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/HistoryStatus"
+        }
+      },
+      "required": [
+        "commits_read",
+        "discounted",
+        "reason",
+        "remedy",
+        "status"
+      ],
+      "type": "object"
+    },
+    "HistoryStatus": {
+      "enum": [
+        "complete",
+        "incomplete",
+        "not_requested"
+      ],
+      "type": "string"
+    },
+    "Hop": {
+      "additionalProperties": false,
+      "description": "One entry of an edge's `evidence`.",
+      "properties": {
+        "detail": {
+          "description": "Names only, never a literal value.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hop": {
+          "$ref": "#/$defs/HopKind"
+        },
+        "path": {
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "detail",
+        "hop",
+        "path",
+        "span"
+      ],
+      "type": "object"
+    },
+    "HopKind": {
+      "description": "One step of a resolver chain.",
+      "enum": [
+        "tsconfig_paths",
+        "package_exports",
+        "import_alias",
+        "re_exports",
+        "named_import",
+        "glob_import",
+        "conditional",
+        "relative_import",
+        "init_reexport"
+      ],
+      "type": "string"
+    },
+    "Incomplete": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Set, with `name`, when the row is about one node.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "owner",
+        "path",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "Item": {
+      "additionalProperties": false,
+      "description": "One node or edge: `node_kind` or `edge_kind` is set, as `kind` says.",
+      "properties": {
+        "confidence": {
+          "format": "double",
+          "type": "number"
+        },
+        "crosses_package": {
+          "type": "boolean"
+        },
+        "edge_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EdgeKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entry": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/Hop"
+          },
+          "type": "array"
+        },
+        "external_consumers": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "from": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hop": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ItemKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "node_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observed_by": {
+          "description": "The observation IDs of a `runtime_observed` edge, or those that resolved an `unresolved` site.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "path": {
+          "type": "string"
+        },
+        "public": {
+          "description": "This, `entry` and `external_consumers` describe the `to` node of an edge, and a node itself.",
+          "type": "boolean"
+        },
+        "reasons": {
+          "items": {
+            "$ref": "#/$defs/Reason"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "to": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "confidence",
+        "crosses_package",
+        "edge_kind",
+        "entry",
+        "evidence",
+        "external_consumers",
+        "from",
+        "hop",
+        "id",
+        "kind",
+        "name",
+        "node_kind",
+        "observed_by",
+        "origin",
+        "path",
+        "public",
+        "reasons",
+        "run_id",
+        "span",
+        "stale",
+        "tier",
+        "to"
+      ],
+      "type": "object"
+    },
+    "ItemKind": {
+      "enum": [
+        "node",
+        "edge"
+      ],
+      "type": "string"
+    },
+    "ItemSection": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Item"
+          },
+          "type": "array"
+        },
+        "page": {
+          "$ref": "#/$defs/Page"
+        }
+      },
+      "required": [
+        "items",
+        "page"
+      ],
+      "type": "object"
+    },
+    "Match": {
+      "enum": [
+        "exact",
+        "similar"
+      ],
+      "type": "string"
+    },
+    "Missed": {
+      "additionalProperties": false,
+      "properties": {
+        "advisory": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "node_kind": {
+          "$ref": "#/$defs/NodeKind"
+        },
+        "path": {
+          "type": "string"
+        },
+        "score": {
+          "format": "double",
+          "type": "number"
+        },
+        "signals": {
+          "items": {
+            "$ref": "#/$defs/Signal"
+          },
+          "type": "array"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "advisory",
+        "id",
+        "name",
+        "node_kind",
+        "path",
+        "score",
+        "signals",
+        "span"
+      ],
+      "type": "object"
+    },
+    "MissedSection": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Missed"
+          },
+          "type": "array"
+        },
+        "page": {
+          "$ref": "#/$defs/Page"
+        }
+      },
+      "required": [
+        "items",
+        "page"
+      ],
+      "type": "object"
+    },
+    "NodeKind": {
+      "enum": [
+        "repository",
+        "package",
+        "file",
+        "symbol",
+        "type",
+        "import",
+        "route",
+        "job",
+        "data_access",
+        "contract",
+        "config_key",
+        "test",
+        "doc"
+      ],
+      "type": "string"
+    },
+    "NodeRef": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/NodeKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "path",
+        "span"
+      ],
+      "type": "object"
+    },
+    "Origin": {
+      "enum": [
+        "proven",
+        "inferred",
+        "runtime_observed",
+        "unresolved"
+      ],
+      "type": "string"
+    },
+    "Page": {
+      "additionalProperties": false,
+      "properties": {
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "next_cursor",
+        "total"
+      ],
+      "type": "object"
+    },
+    "PlanStatus": {
+      "enum": [
+        "planned",
+        "no_test_reaches"
+      ],
+      "type": "string"
+    },
+    "PublicTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "entry": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "external_consumers": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entry",
+        "external_consumers",
+        "id",
+        "name",
+        "path"
+      ],
+      "type": "object"
+    },
+    "QueryKind": {
+      "enum": [
+        "callers",
+        "callees",
+        "importers",
+        "consumers",
+        "context",
+        "missed",
+        "reuse",
+        "tests",
+        "graph"
+      ],
+      "type": "string"
+    },
+    "Reason": {
+      "description": "Why an edge is not `proven`, why something is incomplete or why advice was given.",
+      "enum": [
+        "glob_import",
+        "conditional",
+        "macro_generated",
+        "name_match",
+        "convention_match",
+        "dynamic_dispatch",
+        "reflection",
+        "outside_root",
+        "missing_module",
+        "language_unsupported",
+        "too_large",
+        "parse_error",
+        "opaque_content",
+        "changed_during_read",
+        "packages_unlisted",
+        "graph_limit",
+        "caller_cap",
+        "shallow_history",
+        "no_history",
+        "undeclared_dependency",
+        "widened:dynamic_dispatch",
+        "different_domain_owner",
+        "dependency_cycle"
+      ],
+      "type": "string"
+    },
+    "Refusal": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "remedy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "remedy"
+      ],
+      "type": "object"
+    },
+    "Regression": {
+      "additionalProperties": false,
+      "properties": {
+        "advisory": {
+          "type": "boolean"
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "$ref": "#/$defs/RegressionSource"
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "advisory",
+        "commit",
+        "date",
+        "paths",
+        "source",
+        "subject"
+      ],
+      "type": "object"
+    },
+    "RegressionSource": {
+      "enum": [
+        "commit",
+        "finding"
+      ],
+      "type": "string"
+    },
+    "ReuseCandidate": {
+      "additionalProperties": false,
+      "properties": {
+        "advice": {
+          "$ref": "#/$defs/Advice"
+        },
+        "comparison": {
+          "$ref": "#/$defs/Comparison"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "node_kind": {
+          "$ref": "#/$defs/NodeKind"
+        },
+        "owners": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "package": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "public": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "items": {
+            "$ref": "#/$defs/Reason"
+          },
+          "type": "array"
+        },
+        "signals": {
+          "items": {
+            "$ref": "#/$defs/ReuseSignal"
+          },
+          "type": "array"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/NodeRef",
+          "description": "The symbol this candidate was found for; one found for two symbols is two rows."
+        },
+        "target_owners": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "advice",
+        "comparison",
+        "id",
+        "name",
+        "node_kind",
+        "owners",
+        "package",
+        "path",
+        "public",
+        "reasons",
+        "signals",
+        "span",
+        "target",
+        "target_owners"
+      ],
+      "type": "object"
+    },
+    "ReuseCandidateSection": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/ReuseCandidate"
+          },
+          "type": "array"
+        },
+        "page": {
+          "$ref": "#/$defs/Page"
+        }
+      },
+      "required": [
+        "items",
+        "page"
+      ],
+      "type": "object"
+    },
+    "ReuseSignal": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ReuseSignalKind"
+        },
+        "match": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Match"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "score": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "kind",
+        "match",
+        "score"
+      ],
+      "type": "object"
+    },
+    "ReuseSignalKind": {
+      "enum": [
+        "normalized_syntax",
+        "semantic_symbols",
+        "signature",
+        "dependencies",
+        "embedding"
+      ],
+      "type": "string"
+    },
+    "Root": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RootKind"
+        },
+        "root_alias": {
+          "type": "string"
+        },
+        "root_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "root_alias",
+        "root_id"
+      ],
+      "type": "object"
+    },
+    "RootKind": {
+      "enum": [
+        "git",
+        "directory"
+      ],
+      "type": "string"
+    },
+    "Runtime": {
+      "additionalProperties": false,
+      "properties": {
+        "observed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "description": "Why the run is `inconclusive`, `malformed_output` for one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refusals": {
+          "items": {
+            "$ref": "#/$defs/Refusal"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/RuntimeStatus"
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "observed",
+        "reason",
+        "refusals",
+        "run_id",
+        "status",
+        "tier"
+      ],
+      "type": "object"
+    },
+    "RuntimeStatus": {
+      "enum": [
+        "not_requested",
+        "ran",
+        "refused",
+        "inconclusive"
+      ],
+      "type": "string"
+    },
+    "Sections": {
+      "additionalProperties": false,
+      "properties": {
+        "changed_graph": {
+          "$ref": "#/$defs/ItemSection"
+        },
+        "missed": {
+          "$ref": "#/$defs/MissedSection"
+        },
+        "reuse": {
+          "$ref": "#/$defs/ReuseCandidateSection"
+        },
+        "tests": {
+          "$ref": "#/$defs/TestSection"
+        },
+        "unmodified_consumers": {
+          "$ref": "#/$defs/ItemSection"
+        }
+      },
+      "required": [
+        "changed_graph",
+        "missed",
+        "reuse",
+        "tests",
+        "unmodified_consumers"
+      ],
+      "type": "object"
+    },
+    "Selected": {
+      "additionalProperties": false,
+      "properties": {
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/SelectionMode"
+        }
+      },
+      "required": [
+        "base",
+        "head",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "SelectionMode": {
+      "enum": [
+        "worktree",
+        "staged",
+        "revisions",
+        "merge_base",
+        "commit",
+        "task_start",
+        "directory"
+      ],
+      "type": "string"
+    },
+    "Signal": {
+      "additionalProperties": false,
+      "description": "Why a change probably missed a node.",
+      "properties": {
+        "detail": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/SignalKind"
+        },
+        "last_seen": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recency_weight": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "sample": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "support": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "detail",
+        "kind",
+        "last_seen",
+        "recency_weight",
+        "sample",
+        "support"
+      ],
+      "type": "object"
+    },
+    "SignalKind": {
+      "enum": [
+        "dependency",
+        "convention",
+        "schema_link",
+        "co_change"
+      ],
+      "type": "string"
+    },
+    "Span": {
+      "additionalProperties": false,
+      "description": "A source range; lines and UTF-8 columns are 1-based.",
+      "properties": {
+        "end_col": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "end_line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "start_col": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start_line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "end_col",
+        "end_line",
+        "path",
+        "start_col",
+        "start_line"
+      ],
+      "type": "object"
+    },
+    "Stats": {
+      "additionalProperties": false,
+      "properties": {
+        "discounted": {
+          "$ref": "#/$defs/Discounted"
+        },
+        "incomplete_by_reason": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "timings_ms": {
+          "$ref": "#/$defs/Timings",
+          "description": "The only value that differs between two runs on the same input."
+        }
+      },
+      "required": [
+        "discounted",
+        "incomplete_by_reason",
+        "timings_ms"
+      ],
+      "type": "object"
+    },
+    "Test": {
+      "additionalProperties": false,
+      "properties": {
+        "confidence": {
+          "format": "double",
+          "type": "number"
+        },
+        "covers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin",
+          "description": "That of the weakest edge by which the test reaches what it covers, as `confidence` is."
+        },
+        "path": {
+          "type": "string"
+        },
+        "reasons": {
+          "description": "`widened:dynamic_dispatch` for a test that only a dynamic site can reach.",
+          "items": {
+            "$ref": "#/$defs/Reason"
+          },
+          "type": "array"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "confidence",
+        "covers",
+        "id",
+        "name",
+        "origin",
+        "path",
+        "reasons",
+        "span"
+      ],
+      "type": "object"
+    },
+    "TestPlan": {
+      "additionalProperties": false,
+      "properties": {
+        "incomplete": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nearest_test_dir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/PlanStatus"
+        },
+        "tests": {
+          "items": {
+            "$ref": "#/$defs/Test"
+          },
+          "type": "array"
+        },
+        "widened": {
+          "items": {
+            "$ref": "#/$defs/Test"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "incomplete",
+        "nearest_test_dir",
+        "status",
+        "tests",
+        "widened"
+      ],
+      "type": "object"
+    },
+    "TestSection": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Test"
+          },
+          "type": "array"
+        },
+        "page": {
+          "$ref": "#/$defs/Page"
+        }
+      },
+      "required": [
+        "items",
+        "page"
+      ],
+      "type": "object"
+    },
+    "Tier": {
+      "enum": [
+        "inspect",
+        "trusted-local",
+        "isolated"
+      ],
+      "type": "string"
+    },
+    "Timings": {
+      "additionalProperties": false,
+      "properties": {
+        "history": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "parse": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "resolve": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "walk": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "history",
+        "parse",
+        "resolve",
+        "walk"
+      ],
+      "type": "object"
+    },
+    "Widening": {
+      "additionalProperties": false,
+      "description": "A dynamic site that widens the analysis.",
+      "properties": {
+        "candidates": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "candidates",
+        "id",
+        "path",
+        "reason",
+        "span"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "context": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Context"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "embedding": {
+      "$ref": "#/$defs/Embedding"
+    },
+    "graph": {
+      "$ref": "#/$defs/Graph"
+    },
+    "history": {
+      "$ref": "#/$defs/History"
+    },
+    "incomplete": {
+      "items": {
+        "$ref": "#/$defs/Incomplete"
+      },
+      "type": "array"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/Item"
+      },
+      "type": "array"
+    },
+    "missed": {
+      "items": {
+        "$ref": "#/$defs/Missed"
+      },
+      "type": "array"
+    },
+    "page": {
+      "$ref": "#/$defs/Page"
+    },
+    "query": {
+      "$ref": "#/$defs/Asked"
+    },
+    "reuse": {
+      "items": {
+        "$ref": "#/$defs/ReuseCandidate"
+      },
+      "type": "array"
+    },
+    "root": {
+      "$ref": "#/$defs/Root"
+    },
+    "runtime": {
+      "$ref": "#/$defs/Runtime"
+    },
+    "schema_version": {
+      "const": "impact.v1",
+      "type": "string"
+    },
+    "sections": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Sections"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The default view, `null` for a named query; beside it the top-level lists are empty and `page.total` is 0.\nA section cursor fills its own section; the others have empty `items`, their true `total` and no cursor."
+    },
+    "selection": {
+      "$ref": "#/$defs/Selected"
+    },
+    "stats": {
+      "$ref": "#/$defs/Stats"
+    },
+    "target": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NodeRef"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tests": {
+      "description": "The answer of `--query tests`; `page` belongs to the list of the named query.",
+      "items": {
+        "$ref": "#/$defs/Test"
+      },
+      "type": "array"
+    },
+    "tool_version": {
+      "type": "string"
+    },
+    "widening": {
+      "items": {
+        "$ref": "#/$defs/Widening"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "context",
+    "embedding",
+    "graph",
+    "history",
+    "incomplete",
+    "items",
+    "missed",
+    "page",
+    "query",
+    "reuse",
+    "root",
+    "runtime",
+    "schema_version",
+    "sections",
+    "selection",
+    "stats",
+    "target",
+    "tests",
+    "tool_version",
+    "widening"
+  ],
+  "title": "ImpactRecord",
+  "type": "object"
+}

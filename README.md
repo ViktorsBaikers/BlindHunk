@@ -42,6 +42,11 @@ blindhunk demo [--runtime native|python|typescript] [--tier trusted-local|isolat
 blindhunk snapshot [PATH] [--staged] [--base REV] [--head REV] [--merge-base] [--commit REV]
                    [--paths PATH]... [--include-untracked] [--capture-task-start | --task-start ID]
                    [--format text|json | --json] [--no-color]
+blindhunk impact [PATH] [--staged] [--base REV] [--head REV] [--merge-base] [--commit REV]
+                 [--include-untracked] [--paths P]... [--symbol NAME|ID] [--query KIND]
+                 [--depth N] [--limit N] [--cursor TOKEN] [--history N]
+                 [--observe] [--compare] [--tier inspect|trusted-local|isolated]
+                 [--format text|json | --json] [--no-color]
 blindhunk cache stats [--root ID|ALIAS] [--format text|json | --json] [--no-color]
 blindhunk cache prune [--root ID|ALIAS] [--retain-days N] [--max-bytes N] [--yes]
                       [--format text|json | --json] [--no-color]
@@ -146,6 +151,148 @@ blindhunk does not read the user's or the system's git configuration, so a `safe
 a checkout owned by another user exits 3 `git_failed` with Git's `dubious ownership` message. Run blindhunk as the
 owner of the checkout, or give the checkout to the user who runs it.
 
+## Impact
+
+`blindhunk impact` builds a graph of the project at PATH and answers what a change affects: who calls a symbol, what an
+edit probably missed, which helpers already exist and which tests to run. Without `--observe` or `--compare` at an
+execution tier it runs nothing but git, and it never writes to the repository.
+
+```text
+Show what a change affects: callers, context, missed changes, reuse and tests
+
+Usage: blindhunk impact [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]  Directory to analyse (default: the current directory)
+
+Options:
+      --staged                  Analyse the index against HEAD instead of the worktree
+      --base <REV>              Compare against this revision instead of HEAD
+      --head <REV>              Compare with this revision instead of the worktree (needs --base)
+      --merge-base              Use the merge base of --base and the head (or HEAD) as the base
+      --commit <REV>            Compare this commit with its first parent
+      --include-untracked       List untracked files that are not ignored as added
+      --paths <P>               Ask about the symbols of files at or below P (repeatable); the whole root is analysed
+      --symbol <NAME|BH-SYM-…>  Ask about this symbol, by name or ID
+      --query <QUERY>           What to ask; without it, the sections of the change [possible values: callers, callees, importers, consumers, context, missed, reuse, tests, graph]
+      --depth <N>               Hops to follow, at most 10 [default: 3]
+      --limit <N>               Items a page, at most 500 [default: 50]
+      --cursor <TOKEN>          The next_cursor of the page before
+      --history <N>             Commits of history to read, at most 5000 [default: 200]
+      --observe                 Run the selected tests and record the calls they make (needs --tier)
+      --compare                 Run reuse candidates against each other (needs --query reuse)
+      --tier <TIER>             Execution tier of --observe and --compare [possible values: inspect, trusted-local, isolated]
+      --format <FORMAT>         [default: text] [possible values: text, json]
+      --json                    Same as `--format json`
+      --no-color                Plain text without colour, as with a non-empty NO_COLOR
+  -h, --help                    Print help
+
+Exit codes:
+  0  record printed, also when it names files it could not analyse
+  2  inconclusive: store_busy, the only retryable error
+  3  invalid invocation or refusal; stderr carries the error code and its remedy
+  130  an --observe or --compare run was cancelled
+
+Error codes:
+  invalid_argument (exit 3)
+  unknown_argument (exit 3)
+  conflicting_arguments (exit 3)
+  io_error (exit 3)
+  invalid_revision (exit 3)
+  missing_merge_base (exit 3)
+  shallow_history (exit 3)
+  config_invalid (exit 3)
+  config_forbidden (exit 3)
+  config_relaxation_refused (exit 3)
+  store_error (exit 3)
+  store_busy (exit 2)
+  git_failed (exit 3)
+  symbol_not_found (exit 3)
+  symbol_ambiguous (exit 3)
+  invalid_cursor (exit 3)
+  tier_forbids_execution (exit 3)
+  embedding_unavailable (exit 3)
+```
+
+| `--query` | Answer |
+| --- | --- |
+| `callers`, `callees` | Who calls the target, and what the target calls |
+| `importers`, `consumers` | Who imports the target's files, and the unchanged code that depends on the target |
+| `context` | Before an edit: callers, utilities, boundaries, past fixes and a small test plan; needs `--symbol` or `--paths` |
+| `missed` | Unchanged code that the change probably missed |
+| `reuse` | Existing helpers like the target |
+| `tests` | Tests that reach the target |
+| `graph` | Every node and edge |
+
+The target is `--symbol`, or every symbol in the files that `--paths` selects. Without either it is the symbols that
+the change touches; `context` needs one of the two, `graph` takes every node, and `--observe` then runs every test of
+the graph. Without `--query` the output has one
+section each for the changed graph, unmodified consumers, reuse candidates, missed changes and tests. Every edge
+carries an `origin` (`proven`, `inferred`, `runtime_observed` or `unresolved`) and a `confidence`; JSON follows
+`schemas/impact.v1.schema.json`.
+
+```sh
+blindhunk impact
+blindhunk impact --symbol handle_refund --query callers
+blindhunk impact --symbol User --query consumers --depth 2 --json
+blindhunk impact --paths models --query importers
+blindhunk impact --query graph --limit 1 --json
+```
+
+**Paging.** `--limit` applies to each section on its own, and each page has `total` and `next_cursor`. Pass the cursor
+to `--cursor` with the same flags; it is valid only while the repository is unchanged. To count a large graph without
+paging through it, read `page.total` of `--limit 1`.
+
+**Tiers.** The default, `inspect`, runs no project code. `--observe` runs the selected tests and records the calls
+they make; `--compare` runs reuse candidates against each other on the same inputs. Both need `--tier trusted-local`
+or `--tier isolated` and the `python3` entry of your `runners.toml`, below.
+They differ without a tier: `--observe` exits 3 `tier_forbids_execution`, while `--compare` still prints the reuse
+advice, with each comparison `not_run` for the reason `tier_inspect`.
+
+```sh no-run
+blindhunk impact --observe --tier trusted-local
+blindhunk impact --symbol is_adult --query reuse --compare --tier isolated
+```
+
+**Runner.** `runners.toml` lies in the directory of your `config.toml` (see [Setup](#setup)); nothing in a repository
+can set it. This entry serves `--compare` at the isolated tier:
+
+```toml
+schema_version = 1
+
+[[runner]]
+id = "python3"
+program = "/usr/local/bin/python3"
+image = "docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534"
+remedy = "docker pull docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534"
+```
+
+`program` is the absolute path of the interpreter where it runs: in `image` at `isolated`, on your machine at
+`trusted-local`, where `image` is not used. `remedy` is the command that a refusal of the isolated tier prints. Without
+an entry `python3` the run is refused as `runner_not_approved`.
+
+`--observe` runs pytest, so at both tiers the interpreter must hold pytest and what the tests import. For `isolated`,
+use a pinned image of your own that has them, or keep this one with `program = "/deps/venv/bin/python"` and `deps`, a
+directory mounted read-only at `/deps` that holds a `venv/` made as `/deps/venv` in this image, readable by every user,
+and a file `.blindhunk-prepared`. `demo prepare --runtime python` names such a directory as `target`; `--apply` fills
+it with pytest and the demo's packages only.
+
+**Embedding (optional).** A local model adds one more reuse signal. It is configured only in your own
+`$XDG_CONFIG_HOME/blindhunk/embedding.toml` (a file of that name in a repository is ignored), and it runs only with
+`--tier isolated`:
+
+```toml
+schema_version = 1
+runner = "python3"
+model = "/home/you/models/embed.py"
+dimensions = 384
+```
+
+**Residual risks.** The confidence table and the thresholds are uncalibrated heuristics (`calibrated: false`): read
+`inferred` results and missed changes as hints. At `trusted-local`, `--observe` and `--compare` run project code with
+your permissions, so it can reach the network and read any file you can. The embedding container has no network, and
+the user it runs as can read the model file you named.
+
 ## Setup
 
 These commands check a repository and machine and wire BlindHunk into a coding host. Start in this order:
@@ -233,11 +380,11 @@ report=$(blindhunk doctor --json) && printf '%s\n' "$report" | jq -e 'all(.domai
 
 | Code | Meaning |
 | --- | --- |
-| 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay, and a successful `snapshot`, `cache`, `data` or setup (`doctor`, `init`, `config`, `install`) command, previews included; `doctor` exits 0 whenever it prints its report, except `--fix … --yes`, where a fix that failed gives its own code |
+| 0 | The demonstration matched its expectations (per-stage verdicts are data, not the exit code); also every replay, and a successful `snapshot`, `impact`, `cache`, `data` or setup (`doctor`, `init`, `config`, `install`) command, previews included; `doctor` exits 0 whenever it prints its report, except `--fix … --yes`, where a fix that failed gives its own code |
 | 1 | The demonstration did not match its expectations |
-| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, a run ended as `budget_exhausted` (for capped runs see [Errors](#errors)), `budget_unobservable`, `malformed_output` or `refused`, `demo prepare --apply` or `doctor --fix prepare-<rt> --yes` failed, `snapshot`, `cache`, `data` or a setup command found the store busy (for `install` also: its lock held), or `snapshot` found no git 2.44 or newer and printed a directory snapshot |
+| 2 | Inconclusive: a required runner (pytest, node or Vitest) was unavailable or a runner failed, a run ended as `budget_exhausted` (for capped runs see [Errors](#errors)), `budget_unobservable`, `malformed_output` or `refused`, `demo prepare --apply` or `doctor --fix prepare-<rt> --yes` failed, `snapshot`, `impact`, `cache`, `data` or a setup command found the store busy (for `install` also: its lock held), or `snapshot` found no git 2.44 or newer and printed a directory snapshot |
 | 3 | Invalid invocation or refusal (see Errors) |
-| 130 | Cancelled by SIGINT, or for `demo` and `doctor --fix prepare-<rt> --yes` also SIGTERM. For the demonstration stdout stays empty, stderr says `cancelled; N cells not run` and no `--output` file is left behind. `demo prepare --apply` and `doctor --fix prepare-<rt> --yes` clean up, say `cancelled; nothing was prepared` on stderr and exit 130; with `--json` `doctor` still prints its report. Commands other than `demo` and this form of `doctor` end by the signal, without a message, and an interrupted `data export` can leave `<output>.tmp-<hex>`, which is safe to delete. |
+| 130 | Cancelled by SIGINT, or for `demo`, `doctor --fix prepare-<rt> --yes` and `impact --observe` or `--compare` also SIGTERM. For the demonstration stdout stays empty, stderr says `cancelled; N cells not run` and no `--output` file is left behind. `demo prepare --apply` and `doctor --fix prepare-<rt> --yes` clean up, say `cancelled; nothing was prepared` on stderr and exit 130; with `--json` `doctor` still prints its report. An `impact --observe` or `--compare` run exits 130. Other commands, and `impact` without those flags, end by the signal, without a message, and an interrupted `data export` can leave `<output>.tmp-<hex>`, which is safe to delete. |
 
 ## Errors
 
@@ -251,11 +398,11 @@ capped call, which `--stage` allows. Everything else below is the `error` object
 Every invalid invocation exits 3, except `store_busy`, which exits 2. With `--format json` or `--json`, the last line of
 stderr is one JSON object (`doctor --fix` writes its repair and preparation reports, and the errors of later fixes,
 before it); otherwise one plain `error:` line followed by a `remedy:` line. When the remedy names
-`details.root_ids`, `details.task_start_ids`, `details.unsupported`, `details.txn_id`, `details.paths` or
-`details.files`, the text form lists those values (root IDs with their paths) between the two.
+`details.root_ids`, `details.task_start_ids`, `details.unsupported`, `details.txn_id`, `details.paths`,
+`details.files`, `details.matches` or `details.nearest`, the text form lists those values (root IDs with their paths) between the two.
 
 ```json
-{"error":{"code":"invalid_argument","details":{"argument":"--runtime <RUNTIME>","value":"ruby"},"exit_code":3,"message":"invalid value 'ruby' for '--runtime <RUNTIME>'; accepted: native, python, typescript","remedy":"`blindhunk demo --help` lists the accepted values and flags","retryable":false}}
+{"error":{"code":"invalid_argument","message":"invalid value 'ruby' for '--runtime <RUNTIME>'; accepted: native, python, typescript","exit_code":3,"remedy":"`blindhunk demo --help` lists the accepted values and flags","retryable":false,"details":{"argument":"--runtime <RUNTIME>","value":"ruby"}}}
 ```
 
 `remedy` is a string, `details` an object or `null` and `retryable` a boolean that is true only for `store_busy`.
@@ -263,24 +410,24 @@ before it); otherwise one plain `error:` line followed by a `remedy:` line. When
 
 | Code | Exit | When |
 | --- | --- | --- |
-| `invalid_argument` | 3 | A flag value is not accepted (`--runtime`, `--tier`, `--stage`, `--variant`, `--format`, `--scope`, `--fix`), or `--host` names an unknown adapter or one without that scope |
+| `invalid_argument` | 3 | A flag value is not accepted (`--runtime`, `--tier`, `--stage`, `--variant`, `--format`, `--scope`, `--fix`, `--query`, `--depth`, `--limit`, `--history`), `--tier` of `impact` without `--observe` or `--compare`, `--query context` without a target, or `--host` names an unknown adapter or one without that scope |
 | `unknown_argument` | 3 | An unknown flag or command |
-| `conflicting_arguments` | 3 | Options that exclude each other: `--json` with `--format`, `--replay` with an execution flag, `--fixture-dir` with `python` or `typescript`, a flag given both before and after an `install` or `config` subcommand |
+| `conflicting_arguments` | 3 | Options that exclude each other: `--json` with `--format`, `--replay` with an execution flag, `--fixture-dir` with `python` or `typescript`, a flag given both before and after an `install` or `config` subcommand, `impact --compare` without `--query reuse` |
 | `invalid_fixture` | 3 | `--fixture-dir` is missing, unreadable, over a size limit, holds symlinks or special files, or its manifest or TOML is wrong |
 | `invalid_replay` | 3 | The `--replay` file is unreadable, over 16 MiB, not JSON, `schema_version` is not 1, or it is not a report v1 |
 | `output_exists` | 3 | The `--output` path, or the `.blindhunk.toml` that `init` would write, already exists (even as a dangling symlink); its bytes stay unchanged |
-| `io_error` | 3 | Writing the report failed (missing directory, permissions, closed disk), the `snapshot` PATH cannot be read, or a setup command cannot read or write a file (a read-only or foreign install target included) |
-| `invalid_revision` | 3 | A revision given to `snapshot` does not resolve to a commit or git warns about it, or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said, when it said anything) |
-| `missing_merge_base` | 3 | `snapshot --merge-base` found no common ancestor of the two revisions |
+| `io_error` | 3 | Writing the report failed (missing directory, permissions, closed disk), the `snapshot` or `impact` PATH cannot be read, or a setup command cannot read or write a file (a read-only or foreign install target included) |
+| `invalid_revision` | 3 | A revision given to `snapshot` or `impact` does not resolve to a commit or git warns about it, or HEAD names no commit although its branch exists (the branch ref or the commit is damaged; the message holds what git said, when it said anything) |
+| `missing_merge_base` | 3 | `snapshot` or `impact` with `--merge-base` found no common ancestor of the two revisions |
 | `shallow_history` | 3 | The clone is shallow and a revision, parent or merge base is missing or cannot be proven, or a revision searches history |
 | `unknown_task_start` | 3 | `snapshot --task-start` names an ID that was never captured for this worktree |
 | `ambiguous_root` | 3 | A root alias matches more than one stored root; `details.root_ids` lists them |
 | `store_error` | 3 | The user-private store cannot be created, opened or migrated, or `data purge` found a pending install; the message names the value or backup |
 | `store_busy` | 2 | Another blindhunk process holds the store past the 5 s wait, or the install lock of the scope, which fails at once without that wait; retryable |
-| `git_failed` | 3 | A `git` run of `snapshot` or of a setup command timed out (120 s), was killed, failed or broke the plumbing output format; git does not accept the `.git` found (a damaged `HEAD` file included), it is unreadable or a link to a `.git` file, or the request is inside it; a commit's first parent is not a commit; a tree or the index holds one path twice; the checkout belongs to another user; the work tree root is not the directory that holds `.git`; or a revision or task start selection found no git 2.44 or newer. Where a `.git` is at or above the directory, `init`, `config approve` and every `install` command, previews included, also refuse without a usable git 2.44 or newer, or when git finds no work tree there. Other `snapshot` selections without git 2.44 or newer (older git would lazily fetch from a partial-clone remote) are not an error: exit 2, `comparison.reason` `git unavailable` |
+| `git_failed` | 3 | A `git` run of `snapshot`, `impact` or a setup command timed out (120 s), was killed, failed or broke the plumbing output format; git does not accept the `.git` found (a damaged `HEAD` file included), it is unreadable or a link to a `.git` file, or the request is inside it; a commit's first parent is not a commit; a tree or the index holds one path twice; the checkout belongs to another user; the work tree root is not the directory that holds `.git`; or a revision or task start selection found no git 2.44 or newer. Where a `.git` is at or above the directory, `init`, `config approve` and every `install` command, previews included, also refuse without a usable git 2.44 or newer, or when git finds no work tree there. Other `snapshot` selections without git 2.44 or newer (older git would lazily fetch from a partial-clone remote) are not an error: exit 2, `comparison.reason` `git unavailable` |
 | `tier_not_applicable` | 3 | `--tier` with the native runtime: ``add `--runtime python` or `--runtime typescript`, or drop `--tier` to run the native demo`` |
 | `adapter_unsupported` | 3 | A selected host has no supported adapter; `details.unsupported` names each with the workspace that owns it; nothing is written |
-| `config_invalid` | 3 | A `.blindhunk.toml`, `--policy` file, `config.toml` or `runners.toml` holds an unknown key or an unaccepted value, or a file to install would not parse; the message names the key or block |
+| `config_invalid` | 3 | A `.blindhunk.toml`, `--policy` file, `config.toml`, `runners.toml` or `embedding.toml` holds an unknown key or an unaccepted value, or a file to install would not parse; the message names the key or block |
 | `config_forbidden` | 3 | A layer sets a direct or paid AI setting (`ai.*`) or `core.telemetry` |
 | `config_relaxation_refused` | 3 | A user setting, or a repository setting beyond the `--policy` bound, loosens what a lower layer set |
 | `concurrent_edit` | 3 | A target changed between the plan and its write; the files already replaced are put back |
@@ -288,6 +435,11 @@ before it); otherwise one plain `error:` line followed by a `remedy:` line. When
 | `rollback_unavailable` | 3 | `install rollback` right after a rollback or an uninstall |
 | `user_modified` | 3 | A managed block or file no longer matches what BlindHunk wrote; it is kept, the other files are processed and `details.files` lists the kept ones |
 | `unsafe_path` | 3 | A target is a symlink, resolves outside the scope root, has more than one hard link or carries an ACL; nothing is written |
+| `symbol_not_found` | 3 | `impact --symbol` names no symbol; `details.nearest` lists the closest names |
+| `symbol_ambiguous` | 3 | `impact --symbol` names more than one symbol; `details.matches` lists the `id` and `path` of each |
+| `invalid_cursor` | 3 | The `impact --cursor` was not written by this query on this snapshot |
+| `tier_forbids_execution` | 3 | `impact --observe` without `--tier`, or with `--tier inspect` |
+| `embedding_unavailable` | 3 | The `model` file that the user `embedding.toml` names is missing |
 
 ## Local store
 
@@ -328,7 +480,8 @@ task start, per root; `--root ID|ALIAS` limits it to one root. The archive holds
 variable names with keyed hashes of their values, and task-start file digests re-keyed under the store key
 (`BLAKE3-keyed(key, "task-start\0" || stored digest)`, so a plain BLAKE3 of a guessable file such as `.env` cannot be
 confirmed). Every file digest in a run's component proofs, and the component keys
-derived from them, are re-keyed the same way. It never holds the hash key, cache payloads,
+derived from them, are re-keyed the same way. Each root also has `observations`, the calls that `impact --observe`
+recorded; the digests of their two files leave only re-keyed in the same way. It never holds the hash key, cache payloads,
 the roots' stored canonical paths, environment values or file contents; recorded argv keeps whatever paths the user
 typed. An archive can still hold a URL login: see
 [where one is redacted](docs/execution.md#redaction-and-untrusted-data).

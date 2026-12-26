@@ -1,0 +1,6 @@
+{
+  "name": "@acme/api",
+  "private": true,
+  "dependencies": { "@acme/shared": "1.0.0", "@acme/web": "1.0.0", "bullmq": "^5", "express": "^5" },
+  "devDependencies": { "vitest": "^3" }
+}

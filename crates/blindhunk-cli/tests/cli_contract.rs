@@ -303,10 +303,34 @@ fn every_error_code_has_its_exact_remedy() {
             "replace the path named in the message (a symlink, a hard link or a file with an ACL) with a plain regular file inside the scope root, then rerun `blindhunk install`",
         ),
     ];
-    for (code, remedy) in setup {
+    // The five `impact` codes, printed as its handler would.
+    let impact = [
+        (
+            ErrorCode::SymbolNotFound,
+            "no symbol matched; pick a name from `details.nearest`, then rerun `blindhunk impact`",
+        ),
+        (
+            ErrorCode::SymbolAmbiguous,
+            "several symbols matched; pass one ID from `details.matches` as `--symbol`, then rerun `blindhunk impact`",
+        ),
+        (
+            ErrorCode::InvalidCursor,
+            "the snapshot changed since this cursor was issued; rerun `blindhunk impact` without `--cursor`",
+        ),
+        (
+            ErrorCode::TierForbidsExecution,
+            "`--observe` runs project tests and needs an execution tier; rerun `blindhunk impact` with `--tier trusted-local` or `--tier isolated`",
+        ),
+        (
+            ErrorCode::EmbeddingUnavailable,
+            "the model file named in the message is missing; fix `model` in the user `embedding.toml` or remove that file to disable embedding, then rerun `blindhunk impact`",
+        ),
+    ];
+    let printed = setup.into_iter().map(|case| ("install", case));
+    for (command, (code, remedy)) in printed.chain(impact.map(|case| ("impact", case))) {
         let mut err = Vec::new();
         CliError::new(code, "m")
-            .in_command("install")
+            .in_command(command)
             .print(true, &mut err);
         let v: Value = serde_json::from_slice(&err).unwrap();
         assert_eq!(
